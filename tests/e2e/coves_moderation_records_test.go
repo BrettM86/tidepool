@@ -27,9 +27,8 @@ const (
 // covesSignInTimeout bounds one OAuth web sign-in against the stack.
 const covesSignInTimeout = 60 * time.Second
 
-// PRD moderation gaps, task T4 (D8): the removal and ban records Tidepool
-// writes for a Lemmy moderator's actions reach Coves' served views through the
-// relay and Jetstream. A bridged Lemmy comment is removed and restored, and
+// Removal and ban records Tidepool writes for a Lemmy moderator's actions reach
+// Coves' served views through the relay and Jetstream. A bridged Lemmy comment is removed and restored, and
 // the native persona native-alice is banned from the community and unbanned;
 // native-alice and the instance admin act through sessions from the AppView's
 // real OAuth web sign-in.

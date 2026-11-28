@@ -13,7 +13,7 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
-// PRD moderation gaps, task 02: a Lemmy moderator's comment removal is a
+// A Lemmy moderator's comment removal is written as a
 // social.coves.community.removal record in the community's repo, at the
 // digest rkey of the comment's at-uri, and the restore deletes it. Two
 // comments are moderated: a NATIVE Coves comment, written into the reference

@@ -14,8 +14,8 @@ import (
 // Fixture provenance: group_lemmy_world.json, person_lemmy_world.json,
 // page_lemmy_world.json, note_lemmy_zip.json, outbox_lemmy_world.json
 // (truncated to 2 items), announce_create_page_lemmy_world.json, and
-// webfinger_group.json were captured live from lemmy.world / lemmy.zip on
-// 2026-07-06 with `curl -H 'Accept: application/activity+json'`.
+// webfinger_group.json were captured live from lemmy.world / lemmy.zip with
+// `curl -H 'Accept: application/activity+json'`.
 // announce_create_note.json and announce_like.json are constructed: the
 // Announce/Create wrapper shapes are copied verbatim from the live outbox
 // items, the inner Note is the live comment, and the inner Like follows

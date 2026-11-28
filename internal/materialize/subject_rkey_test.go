@@ -37,9 +37,8 @@ const (
 	goldenSiblingRKey = "iyhgczhg7xsbrayzrrs2qa4fks6amctx7ghyjakqyrlhxztbbl5a"
 )
 
-// subjectRKeyLength is what the PRD's §3.2 promises: SHA-256 is 256 bits,
-// base32 packs 5 bits per character, and 256/5 rounds up to 52 characters
-// (with the padding stripped, which is why 52 and not 56).
+// subjectRKeyLength is the unpadded base32 length of a SHA-256 digest: 256 bits
+// packed at 5 bits per character rounds up to 52 characters (56 with padding).
 const subjectRKeyLength = 52
 
 // rkeyCharset is the set base32 draws from once lowercased. It is also a

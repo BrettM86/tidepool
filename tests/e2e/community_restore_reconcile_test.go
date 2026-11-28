@@ -9,15 +9,14 @@ import (
 	"testing"
 )
 
-// PRD moderation gaps, chunk 06 (B7): the Coves instance admin removes a
-// bridged community and later restores it. While Tidepool does not follow the
-// community, a Lemmy moderator restores a comment removed before the
-// community removal and a Lemmy admin purges a post; neither reaches Tidepool.
-// After restoreCommunity, Tidepool follows the community again and its
-// reconcile re-fetches every kept object from Lemmy: the restored comment's
-// removal record is deleted and Coves shows it live, the purged post ends in
-// the outcome for the answer Lemmy gives for it (recorded by this test), and
-// a post the admin labelled `!takedown` stays withheld.
+// When the Coves instance admin removes a bridged community and later restores
+// it, while Tidepool does not follow the community, a Lemmy moderator restores
+// a comment removed before the community removal and a Lemmy admin purges a
+// post; neither reaches Tidepool. After restoreCommunity, Tidepool follows the
+// community again and its reconcile re-fetches every kept object from Lemmy:
+// the restored comment's removal record is deleted and Coves shows it live,
+// the purged post ends in the outcome for the answer Lemmy gives for it, and a
+// post the admin labelled `!takedown` stays withheld.
 func TestCommunityRestore_ReconcilesKeptObjectsWithLemmy(t *testing.T) {
 	parallel(t)
 	h := newHarness(t)

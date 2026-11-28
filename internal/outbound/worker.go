@@ -1307,9 +1307,8 @@ const (
 	causalLookupFailed
 	causalPoisonUnaccepted
 	causalPoisonParent
-	// causalPoisonParentCancelled is the THIRD way a parent goes terminal, and
-	// the one the gate used to have no verdict for: cancelled. See
-	// store.PoisonClassParentCancelled.
+	// causalPoisonParentCancelled handles the third terminal parent state:
+	// cancelled (see store.PoisonClassParentCancelled).
 	causalPoisonParentCancelled
 )
 

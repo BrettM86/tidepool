@@ -14,23 +14,17 @@ import (
 	"tidepool/internal/store"
 )
 
-// THE CAUSAL GATE HAS A THIRD TERMINAL PARENT, and it used to have no verdict
-// for it.
-//
-// The gate reads three outcomes off a bridge-origin parent: accepted → the child
-// is eligible, its delivery poisoned → the child is poisoned, anything else →
-// wait. But a parent delivery can go terminal a THIRD way — CANCELLED, by the
+// A bridge-origin parent delivery can go terminal in three ways: accepted
+// (child is eligible), poisoned (child is poisoned), or cancelled (by a
 // consent recheck at claim time, an operator cancel, or an actor/community
-// sweep. A cancelled parent leaves the pending index, never gets accepted_at,
-// and is not poisoned, so it fell into "anything else": wait forever.
-//
-// Forever is the cheap word for it. parkCausal released the child at
-// next_attempt_at = now(), which makes it INSTANTLY re-claimable, and DeliverNext
-// reports worked=true so Run never sleeps — a claim/park loop of two UPDATEs and
-// two or three SELECTs per iteration, hammering Postgres at whatever rate the
-// round trip allows, for the whole six-hour CausalWaitBudget. The trigger is
-// ordinary: author A's comment is consent-cancelled at claim time while B's
-// reply sits behind it on the same ordering key.
+// sweep). Because a cancelled parent leaves the pending index without
+// accepted_at or poisoned state, the causal gate must treat it as terminal and
+// poison the child rather than parking it: parkCausal releases the child at
+// next_attempt_at = now() and DeliverNext reports worked=true, which would
+// otherwise spin in a claim/park loop against Postgres for the entire six-hour
+// CausalWaitBudget. The trigger is ordinary: author A's comment is
+// consent-cancelled at claim time while B's reply sits behind it on the same
+// ordering key.
 //
 // The child is POISONED rather than cancelled, and the choice is about recovery
 // rather than about tone. Cancelled is the queue's terminal state for "this must

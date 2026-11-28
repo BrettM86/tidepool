@@ -13,7 +13,7 @@ import (
 	"tidepool/internal/store"
 )
 
-// PRD MODERATION GAPS, TASK 02, BATCH 2 — BRIDGED LEMMY COMMENTS.
+// Bridged Lemmy comment moderation:
 //
 // A moderator's removal of a bridged Lemmy comment leaves the comment's record
 // in its author's repo and writes a social.coves.community.removal record into

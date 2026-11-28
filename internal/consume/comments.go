@@ -288,8 +288,8 @@ func (d *Dispatcher) refuseInLockedThread(ctx context.Context, atURI string, thr
 }
 
 // refuseUnderRemovedComment refuses a native reply whose PARENT is a comment a
-// community has removed, and an EDIT of a removed comment (task 02 of the
-// moderation-gaps PRD). It is the read half of a native comment removal: the
+// community has removed, and an EDIT of a removed comment. It is the read half
+// of a native comment removal: the
 // moderators withdrew the comment on Lemmy, so a reply sent beneath it lands
 // under content the community took down, and an edit pushes the removed content
 // back at the moderators who removed it.

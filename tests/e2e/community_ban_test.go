@@ -15,7 +15,7 @@ import (
 // colBan is the community-repo ban record Coves enforces community bans from.
 const colBan = "social.coves.moderation.ban"
 
-// PRD moderation gaps, task 04: a Lemmy moderator's community ban is a
+// A Lemmy moderator's community ban is written as a
 // social.coves.moderation.ban record in the community's repo, at the digest
 // rkey of the banned account's DID, and the unban deletes it. Two accounts are
 // banned without "remove content": a BRIDGED Lemmy person, minted by posting

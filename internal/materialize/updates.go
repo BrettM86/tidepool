@@ -113,12 +113,12 @@ func (m *Materializer) HandleDeleteRecord(ctx context.Context, apID string) erro
 // classified as the author's own (ingest's deleteIsByAuthor on a summary-less
 // announced Delete). For a postv2 or a comment the record delete's own commit
 // also deletes the bytes of every blob the subject used that no other record
-// in the same repo still references (see deleteAuthorRecord). Decision
-// 2026-11-07: no bytes are kept for a later restore; an author's undelete
-// re-materializes the record from the origin. Decision 2026-11-08: while a
-// community removal of the subject stands, the delete keeps every byte and
-// every community-removal row, so an uploader cannot wipe a removed image
-// before an operator withholds it. Absent a standing removal, a standing Coves
+// in the same repo still references (see deleteAuthorRecord). No bytes are
+// kept for a later restore; an author's undelete re-materializes the record
+// from the origin. While a community removal of the subject stands, however,
+// the delete keeps every byte and every community-removal row, so an uploader
+// cannot wipe a removed image before an operator withholds it. Absent a standing
+// removal, a standing Coves
 // `!takedown` label keeps them the same way, and marks the subject's label
 // rows author-deleted so a later negation keeps them while the record is gone;
 // an undelete's commit clears the marks (see label_withholds.go).
@@ -151,7 +151,7 @@ func (m *Materializer) HandleAuthorDeleteRecord(ctx context.Context, apID string
 // row of another record of the author that shared the image and was deleted
 // under a `!takedown` first.
 //
-// A removed or labeled subject keeps everything (decision 2026-11-08): when
+// A removed or labeled subject keeps everything: when
 // its community's removal record stands, or a Coves `!takedown` label stands
 // for its at-uri, read in the commit's transaction, the commit deletes no
 // bytes and lifts no withhold row, so an uploader cannot wipe the bridge's
@@ -593,8 +593,8 @@ func (m *Materializer) deleteMappingWith(ctx context.Context, mapping *store.APO
 		}
 	}
 	// A removed postv2 or comment's community-removal withholds are NOT
-	// lifted here: a removed subject's bytes stay stored, also after the
-	// author's own delete (HandleAuthorDeleteRecord, decision 2026-11-08), so
+	// lifted here: a removed subject's bytes stay stored, even after the
+	// author's own delete (HandleAuthorDeleteRecord), so
 	// lifting would serve the removed image through getBlob. Only a restore
 	// lifts them. The documented trade-off: after any delete the CID stays
 	// refused for the owner, also for the owner's other live records that

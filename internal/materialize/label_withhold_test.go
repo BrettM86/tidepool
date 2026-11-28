@@ -830,11 +830,11 @@ func TestLabelTakedown_UnusableSubjectURIIsStoredAndSkipped(t *testing.T) {
 	}
 }
 
-// TestLabelTakedown_AuthorDeleteUnderAStandingTakedownKeepsTheBytes: the
-// 2026-11-08 rule for a standing removal applies to a standing `!takedown`:
-// the author's delete keeps the image's bytes and getBlob keeps refusing
-// them; a later negation finds no record, so the label rows stay and the
-// bytes stay refused until an operator's delete-bytes removes them.
+// TestLabelTakedown_AuthorDeleteUnderAStandingTakedownKeepsTheBytes verifies
+// that a standing `!takedown` behaves like a standing removal on author delete:
+// the author's delete keeps the image's bytes and getBlob keeps refusing them;
+// a later negation finds no record, so the label rows stay and the bytes stay
+// refused until an operator's delete-bytes removes them.
 func TestLabelTakedown_AuthorDeleteUnderAStandingTakedownKeepsTheBytes(t *testing.T) {
 	h := newHarness(t)
 	h.serveLemmyWorldFixtures()

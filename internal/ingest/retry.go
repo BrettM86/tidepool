@@ -10,13 +10,12 @@ import (
 	"tidepool/internal/store"
 )
 
-// Follow-retry defaults (task 11). The Lemmy first-contact Accept race:
+// Follow-retry defaults. Works around the Lemmy first-contact Accept race:
 // Lemmy initializes a newly-seen instance's federation cursor at the
-// current max activity id, so the Accept answering the very FIRST Follow to
+// current max activity id, so the Accept answering the very first Follow to
 // a given Lemmy instance is usually skipped — the subscription sits in
-// pending forever unless someone re-sends the Follow (fresh activity id →
-// fresh Accept). The retrier automates what operators previously did by
-// hand (and what the e2e harness does in subscribeCommunity).
+// pending forever unless the Follow is re-sent (fresh activity id →
+// fresh Accept).
 const (
 	// defaultFollowResendAfter is how long a subscription may sit pending
 	// before its Follow is re-sent. Accepts normally arrive within seconds;

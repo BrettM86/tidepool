@@ -14,13 +14,12 @@ import (
 	"time"
 )
 
-// PRD moderation gaps, chunk 05 (B8): the Coves instance admin removes a
-// bridged community that Tidepool follows through a whole-instance entry of
-// the follow list. The removal reaches Tidepool as a `!takedown` label on the
-// community's bare DID: Tidepool unfollows the community, a later sweep of the
-// same instance entry does not follow it again, and Tidepool's getBlob refuses
-// the community's bridged image. The restore is cleanup only (task 06 owns
-// what it reconciles).
+// When the Coves instance admin removes a bridged community that Tidepool
+// follows through a whole-instance entry of the follow list, the removal
+// reaches Tidepool as a `!takedown` label on the community's bare DID:
+// Tidepool unfollows the community, a later sweep of the same instance entry
+// does not follow it again, and Tidepool's getBlob refuses the community's
+// bridged image. The restore at the end is cleanup only.
 func TestCommunityRemoval_RemovedCommunityIsUnfollowedThroughAWholeInstanceSweep(t *testing.T) {
 	h := newHarness(t)
 	db := openTidepoolDB(t)

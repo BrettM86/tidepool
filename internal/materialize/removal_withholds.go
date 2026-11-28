@@ -24,8 +24,8 @@ import (
 // deleted, because neither an edit, a failed image fetch, nor a plain delete
 // deletes the bytes, and lifting would serve the removed image. A restore (the
 // removal record's delete) lifts them all. The author's own delete of a
-// removed subject deletes no bytes and lifts no row (HandleAuthorDeleteRecord,
-// decision 2026-11-08). The rule is applied inside the
+// removed subject deletes no bytes and lifts no row (see
+// HandleAuthorDeleteRecord). The rule is applied inside the
 // commit that changes either side of it — the removal write, the restore, and
 // every re-materialization of a subject — so a failed withhold write rolls the
 // change back and the activity's retry converges.
@@ -121,7 +121,7 @@ var errRestoreSubjectGone = stderrors.New("materialize: restore subject record i
 // record deleted since the restore read it fails the commit with
 // errRestoreSubjectGone, so the removal record stands and no acceptance or
 // lift lands: an author delete of a removed subject keeps its bytes refused
-// until an operator acts (decision 2026-11-08), and a restore racing it must
+// until an operator acts, and a restore racing it must
 // not serve them. A record edited since fails with a plain error, so a retry
 // pins the new version.
 func (m *Materializer) hostedRestoreLift(subjectURI, pinnedCID string) repo.TxSideEffect {

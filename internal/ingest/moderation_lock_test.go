@@ -799,8 +799,7 @@ func TestAFediverseThreadIsUnaffectedByALockElsewhere(t *testing.T) {
 // The state goes in two places. The bridge records it in object_moderation
 // (which the reply and edit gates read), and publishes it Coves-side as a
 // social.coves.community.removal record in the community's repo, at the digest
-// rkey of the comment's at-uri; the restore deletes that record (task 02 of the
-// moderation-gaps PRD).
+// rkey of the comment's at-uri; the restore deletes that record.
 
 // nativeCommentRemoval is the fixture: one native comment, federated into
 // community A through the real path, that a moderator then removes.

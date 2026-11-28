@@ -83,8 +83,7 @@ type QueueOptions struct {
 // one dead or broken origin does not stall the events behind it. *Backfill
 // implements it. Only announced content is deferrable: a vote, delete or undo
 // that depends on deferred content is not, and can be poisoned at the
-// attempt cap while that content waits for its retry (accepted in
-// docs/PRD_INBOX_DEFER.md).
+// attempt cap while that content waits for its retry (intentional trade-off).
 type EventDeferrer interface {
 	// DeferEvent keeps event's content for a later retry outside the queue.
 	// deferred is false when the event is not deferrable; it is true also

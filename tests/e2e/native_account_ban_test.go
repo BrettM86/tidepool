@@ -16,9 +16,8 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
-// PRD moderation gaps, chunk 04 (B14): an instance-admin account ban of
-// native-alice reaches Lemmy as the author's Delete of every delivered object
-// and the unban as Undo{Delete}, except for an object that has its own
+// An instance-admin account ban of native-alice reaches Lemmy as the author's
+// Delete of every delivered object and the unban as Undo{Delete}, except for an
 // instance removal: that one stays deleted until its own restore, whichever
 // of the two lifts comes first. Her deactivating and reactivating on the stack
 // PDS during the ban changes nothing on Lemmy: a status pause and the ban are

@@ -100,8 +100,8 @@ func TestVoteHammer_ConcurrentVotersExactAggregates(t *testing.T) {
 	// The stats sweep folds the settled counts onto the POST record (author
 	// repo), which moves its CID — so the community's acceptance must be
 	// re-pinned to the version that now exists. This is the bridgedStats
-	// exception to the acceptance flow (PRD §5.5: we are the engine for our
-	// own communities, so a stats stamp repins synchronously rather than
+	// exception to the acceptance flow (Tidepool is the engine for its own
+	// communities, so a stats stamp repins synchronously rather than
 	// re-running admission), and it is the one cross-repo write a vote sweep
 	// performs. Left unpinned, every sweep would drop the post out of its
 	// community until somebody edited it.

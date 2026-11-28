@@ -43,8 +43,8 @@ func parseMigrateBlobsArgs(args []string) (int, error) {
 }
 
 // runMigrateBlobs copies every blobs row still holding its bytes into the
-// configured bucket (the runbook is in docs/PRD_BLOB_OBJECT_STORAGE.md). It
-// reads DATABASE_URL, ENVIRONMENT, BLOB_STORE and BLOB_S3_* only and never
+// configured bucket. It reads DATABASE_URL, ENVIRONMENT, BLOB_STORE and
+// BLOB_S3_* only and never
 // calls config.Load, so a maintenance shell with just those variables can run
 // it. Anything but BLOB_STORE=s3 is refused before the database is dialled.
 // Transport nil means the guarded production transport. It logs one line per

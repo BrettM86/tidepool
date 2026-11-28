@@ -14,20 +14,19 @@ import (
 	"tidepool/internal/materialize"
 )
 
-// AN AUTHOR'S DELETE DELETES THE IMAGE BYTES OF A SUBJECT NOBODY REMOVED.
+// An author's delete removes image bytes only for subjects not under a removal.
 //
-// Decision 2026-11-07: when the author deletes their bridged post or comment
-// (the announced, summary-less Delete attributed to the author), the bytes of
-// every blob the subject used that no other live record in the author's repo
-// still references are deleted with it. A CID another live record still
-// references keeps its bytes. An operator-withheld CID keeps its bytes.
+// When the author deletes their bridged post or comment (the announced,
+// summary-less Delete attributed to the author), the bytes of every blob the
+// subject used that no other live record in the author's repo still references
+// are deleted with it. A CID another live record still references keeps its
+// bytes. An operator-withheld CID keeps its bytes.
 //
-// Decision 2026-11-08: while a community removal of the subject stands, the
-// author's delete deletes none of its bytes and lifts none of its
-// community-removal rows, so an uploader cannot wipe the bridge's copy of a
-// removed image before an operator withholds it; getBlob keeps refusing the
-// CIDs. Every other delete — the delete sweep, a ban's scrub — and every
-// moderator removal keeps the bytes.
+// While a community removal of the subject stands, the author's delete deletes
+// none of its bytes and lifts none of its community-removal rows, so an
+// uploader cannot wipe the bridge's copy of a removed image before an operator
+// withholds it; getBlob keeps refusing the CIDs. Every other delete — the
+// delete sweep, a ban's scrub — and every moderator removal keeps the bytes.
 
 // TestAnAuthorDeleteOfARemovedPostKeepsItsImageAndItsWithhold.
 //

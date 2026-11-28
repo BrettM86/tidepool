@@ -1186,16 +1186,11 @@ func runDeferredBackfillRetries(ctx context.Context, backfill *ingest.Backfill, 
 //     starts the delivery workers that POST them. There is no "noop enqueuer"
 //     type — with the consumer off this function does not run at all.
 //
-// The task-16/17 seams are ALL WIRED as of tasks 16-17 (see below, where Engine,
-// Terminator and RemoteDeleter are constructed and passed). This comment
-// previously said they were "still nil ON PURPOSE" and described what each nil
-// would degrade to; that was true when it was written and became false without
-// anyone editing it, while the code 130 lines down did the opposite. It is
-// restated here rather than deleted because the degradation contract still
-// matters if a seam is ever unwired again: a nil seam ANNOUNCES its no-op
-// (postv2 skipped at debug, a deleteRemote opt-out recorded but not acted on, a
-// deleted account logged rather than withdrawn) and is never quietly downgraded
-// to a delivery pause.
+// Engine, Terminator, and RemoteDeleter are all wired below. If any of these
+// seams is ever left nil, it announces its no-op explicitly (postv2 skipped at
+// debug, a deleteRemote opt-out recorded without acting, a deleted account
+// logged rather than withdrawn) rather than quietly downgrading to a delivery
+// pause.
 func startConsumer(
 	ctx context.Context,
 	cfg *config.Config,

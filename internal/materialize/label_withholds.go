@@ -37,7 +37,7 @@ var LabelsSkippedUnusableSubject = expvar.NewInt("tidepool_labels_skipped_unusab
 //
 // The author's own delete of the subject (HandleAuthorDeleteRecord) under a
 // standing label, when no community removal of the subject stands, keeps the
-// bytes (decision 2026-11-08, see deleteAuthorRecord): the delete's commit
+// bytes (see deleteAuthorRecord): the delete's commit
 // adds any missing label row, gives every active label row of the subject the
 // label-takedown-author-deleted code, and deletes no bytes. A negation that
 // finds the record gone lifts every label row except those, so the kept bytes

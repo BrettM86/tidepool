@@ -17,7 +17,7 @@ import (
 // initdb against a temporary server that listens only on the Unix socket, then
 // restarts. A socket probe reports that temporary server ready, so a dependent
 // service started on service_healthy can connect during the restart and exit
-// with "connection refused" (lemmy did, 2026-11-06). The temporary server
+// with "connection refused". The temporary server
 // never listens on TCP, so a probe of 127.0.0.1 waits for the real one.
 func TestComposePostgresHealthchecks_ProbeOverTCP(t *testing.T) {
 	composePath := filepath.Join("..", "..", "docker-compose.e2e.yml")

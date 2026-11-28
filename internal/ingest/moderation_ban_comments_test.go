@@ -11,12 +11,8 @@ import (
 	"tidepool/internal/materialize"
 )
 
-// BACKLOG 2026-11-05 — A BAN WITH removeData ALSO REMOVES THE PERSONA'S
-// NATIVE COMMENTS IN THAT COMMUNITY.
-//
-// Lemmy removes a banned user's comments in the community on its side. Before
-// this, applyBan removed only the persona's posts (RemoveAuthorPosts), so their
-// native comments in the community kept showing on Coves.
+// A ban with removeData removes both the persona's native posts and their
+// native comments in that community, matching Lemmy's ban behavior.
 
 // TestABanWithRemoveDataRemovesTheirNativeCommentsInThatCommunityOnly: GIVEN a
 // native persona with a native comment in community A and one in community B,

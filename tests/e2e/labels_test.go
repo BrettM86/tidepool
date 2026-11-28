@@ -33,10 +33,9 @@ type covesSubjectState struct {
 	} `json:"localRemoval"`
 }
 
-// PRD moderation gaps, chunk 02 (B12): an instance-admin removal on the stack
-// AppView reaches Tidepool as a `!takedown` label from the AppView's did:web
-// labeler, and Tidepool withholds the bridged post's image until the restore
-// negates the label.
+// An instance-admin removal on the stack AppView reaches Tidepool as a
+// `!takedown` label from the AppView's did:web labeler, and Tidepool withholds
+// the bridged post's image until the restore negates the label.
 func TestLabels_InstanceRemovalWithholdsTheBridgedImageUntilTheRestore(t *testing.T) {
 	parallel(t)
 	h := newHarness(t)

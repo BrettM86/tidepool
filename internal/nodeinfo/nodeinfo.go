@@ -1,5 +1,5 @@
 // Package nodeinfo discovers the software an ActivityPub instance runs
-// (PRD_HANDLE_RENAME §5.6 originSoftware): /.well-known/nodeinfo, then the
+// (originSoftware): /.well-known/nodeinfo, then the
 // linked nodeinfo 2.0 or 2.1 document's software.name. The value is
 // self-reported by the instance and is for display only.
 package nodeinfo

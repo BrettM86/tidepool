@@ -16,7 +16,7 @@ import (
 	"tidepool/internal/materialize"
 )
 
-// PRD MODERATION GAPS, TASK 02 — A COMMENT REMOVAL IS A COMMUNITY RECORD.
+// Native comment removal as a community record:
 //
 // A Lemmy moderator's removal of a native comment is published into the owning
 // community's repo as a social.coves.community.removal record at the digest

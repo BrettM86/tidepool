@@ -76,9 +76,7 @@ const divergenceSweepTimeout = 2 * time.Minute
 //     DefaultBackoffBase=30s doubling (capped at 1h). The waits between the 8
 //     attempts are 30s, 1m, 2m, 4m, 8m, 16m, 32m — the cap never binds — which
 //     sums to 3810s, so a continuously failing delivery poisons after roughly
-//     ONE HOUR, not the "two to three hours" this comment claimed until
-//     2026-08-14. (Recompute this if either constant moves; it is the
-//     derivation an operator re-checks.)
+//     one hour. (Recompute this if either constant moves.)
 //   - The causal wait: DefaultCausalWaitBudget=6h, during which a reply sits
 //     pending for a parent that has not been accepted.
 //
@@ -207,19 +205,10 @@ var (
 )
 
 // divergenceGauges maps each class to the gauge that reports it, and is the
-// SINGLE DECLARATION of the sweep's class vocabulary: newDivergenceReport
-// derives the report's Counts keys from this map, so the two key sets are one
-// set by construction and cannot drift.
-//
-// They used to be two literals, under a comment claiming a class added without
-// a gauge "fails to compile at the map literal". IT DOES NOT — a
-// map[string]*expvar.Int literal is not exhaustive over any key set, nothing in
-// Go compares two literals against each other, and a missing key read out of
-// Counts yields 0, which is HEALTH. The claim was worse than the hole it
-// described, because it told every later reader not to check. What actually
-// holds the two together now is this derivation, and
-// TestEveryDivergenceClassHasAGauge pins it against the report a sweep builds.
-// Adding a class means adding it HERE and nowhere else.
+// Single declaration of the sweep's class vocabulary: newDivergenceReport
+// derives the report's Counts keys from this map, so the two key sets cannot
+// drift. TestEveryDivergenceClassHasAGauge pins this invariant. Adding a class
+// means adding it here and nowhere else.
 var divergenceGauges = map[string]*expvar.Int{
 	DivergencePersonaVoteEvent:          metricPersonaVoteEvents,
 	DivergenceAcceptanceCancelled:       metricAcceptanceCancelled,

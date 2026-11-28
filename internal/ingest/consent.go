@@ -167,8 +167,8 @@ func (h *Handler) handleDelete(ctx context.Context, del *ap.Object, signer strin
 	// delete its own actor.
 	//
 	// The author's own delete of a postv2 or a comment (byAuthor) also deletes
-	// the subject's image bytes no other record uses: decision 2026-11-07, see
-	// materialize.HandleAuthorDeleteRecord.
+	// any of the subject's image bytes no other record uses (see
+	// materialize.HandleAuthorDeleteRecord).
 	deleteTarget := h.mat.HandleDelete
 	switch {
 	case byAuthor:
@@ -266,20 +266,13 @@ func (h *Handler) moderateAnnouncedDelete(ctx context.Context, del *ap.Object, t
 		return false, false, nil
 	}
 	if mapping.Collection != materialize.CollectionPostV2 {
-		// A NATIVE comment: TAKEN here, never declined into the path below.
+		// A native comment is handled here and never falls through to the
+		// delete path below. Falling through would soft-delete our mapping and
+		// attempt a record delete in the author's repo, which this bridge does
+		// not host (while resolveSubject would still read the live outbound
+		// row and keep federating replies).
 		//
-		// Declining used to be safe by accident — a bridge-origin mapping had no
-		// community_did, so authorization refused before reaching this function
-		// at all. Task 17c binds those mappings, so an announced removal of a
-		// native comment now arrives authorized, and falling through would run
-		// the v1 DELETE path on it: soft-delete our own mapping and attempt a
-		// record delete in the AUTHOR's repo, which this bridge does not host.
-		// That is destruction on behalf of a decision (comment removal) that
-		// decision 18 does not authorize, and it is self-inconsistent besides —
-		// resolveSubject reads the still-live outbound row, so replies to the
-		// "removed" comment keep federating regardless.
-		//
-		// EVERY announced delete of a native comment is taken, not only a
+		// Every announced delete of a native comment is taken, not only a
 		// summary-bearing one: the author's own deletes arrive through the
 		// consumer (their repo), never announced back at us, so an announced
 		// one is either a moderation action or an echo — and neither may reach

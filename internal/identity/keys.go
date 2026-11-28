@@ -190,11 +190,10 @@ func (c *Custodian) open(ciphertext, aad []byte) ([]byte, error) {
 	// on an answer that cannot change (worker.go, the SignerFor branch).
 	//
 	// The text deliberately differs between the single-KEK and mid-rotation
-	// cases — it used to be byte-identical so that pre-rotation alerts still
-	// matched — because "BRIDGE_KEK failed" during a rotation reads as an
+	// cases because "BRIDGE_KEK failed" during a rotation reads as an
 	// instruction to supply the previous key that is already configured and
-	// already failing. Anything matching on the old wording should match on
-	// ErrKeyUnsealable instead, which is exactly why it exists.
+	// already failing. Callers should match on ErrKeyUnsealable rather than
+	// the error string.
 	return nil, KeyUnsealableError{AAD: string(aad), TriedPrevious: c.previous != nil}
 }
 

@@ -1024,10 +1024,10 @@ func TestAnnouncedActorDeleteOfCoHostedActorDropped(t *testing.T) {
 	assert.False(t, mapping.IsDeleted(), "the co-hosted actor's content stays live")
 }
 
-// TestBareProfileUpdateForUnknownActorDropped (Finding 2): a self-signed evil
-// actor sends a bare Update{Person} naming an unknown target IRI. The old code
-// reached RefreshActor, which fetched the target (SSRF/fetch-oracle) and minted
-// a PLC DID. The refresh-only gate drops it before any fetch or mint.
+// TestBareProfileUpdateForUnknownActorDropped verifies that a self-signed
+// actor sending a bare Update{Person} naming an unknown target IRI is dropped
+// by the refresh-only gate before any remote fetch (SSRF/fetch-oracle) or PLC
+// DID mint.
 func TestBareProfileUpdateForUnknownActorDropped(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()

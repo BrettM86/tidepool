@@ -449,10 +449,9 @@ func TestHostRouter_ComposedFallbackOnlyOn404(t *testing.T) {
 // Host "tidepool", a name that is neither configured surface. The ask gate is
 // infrastructure: it must answer for whatever name the edge proxy happens to
 // reach the container by, because refusing it with 421 silently breaks every
-// NEW handle-cert issuance and every renewal (observed in production
-// 2026-08-22). Paths listed as host-agnostic therefore go to the service
-// handler before any Host judgment; every other path on the same unrecognized
-// Host keeps the 421 posture.
+// new handle-cert issuance and renewal. Paths listed as host-agnostic therefore
+// go to the service handler before any Host judgment; every other path on the
+// same unrecognized Host keeps the 421 posture.
 func TestHostRouter_HostAgnosticPaths(t *testing.T) {
 	const askPath = "/.well-known/tidepool-tls-ask"
 

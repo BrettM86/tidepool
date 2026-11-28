@@ -13,9 +13,8 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
-// PRD moderation gaps, chunk 03 (B14): an instance-admin removal of native
-// records reaches Lemmy as the author's Delete and the restore as
-// Undo{Delete}, on the community's own instance and, through the community's
+// An instance-admin removal of native records reaches Lemmy as the author's
+// Delete and the restore as Undo{Delete}, on the community's own instance and,
 // Announce, on a second instance that follows it. A refetch of the removed
 // post's object id answers 410. A Lemmy moderator's removal of one comment
 // stays in force after the Coves restore.

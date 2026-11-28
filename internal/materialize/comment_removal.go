@@ -169,9 +169,8 @@ func (m *Materializer) removeBridgedCommentFrom(ctx context.Context, communityDI
 // deleted reports whether a record was there and removed.
 //
 // The comment record is re-read in the restore's commit, under the commit
-// lock: a comment deleted since (an author delete keeps a removed comment's
-// bytes, decision 2026-11-08) leaves the removal record and its withholds
-// standing, and deleted is false.
+// lock: if the comment was deleted by its author while removed, its removal
+// record and withholds remain standing, and deleted is false.
 func (m *Materializer) RestoreBridgedComment(ctx context.Context, mapping *store.APObjectMapping) (deleted bool, err error) {
 	communityDID, err := m.commentModerationTarget(ctx, mapping)
 	if err != nil {

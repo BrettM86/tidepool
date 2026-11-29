@@ -551,15 +551,94 @@ order reaches 5,000 communities. Tidepool reads oldest first (`sort=Old`). A hos
 with a full page 100 is then read newest first (`sort=New`) until the two ends
 meet.
 
-If a full `sort=New` page 100 has not met the `sort=Old` end, this warning is
-logged with the `host` and `limit=10000`, once per full pass:
+If a full `sort=New` page 100 has not met the `sort=Old` end, the listing has
+reached its limit. It is not a listing failure, and the host goes back to
+oldest-first page 1. Communities between the oldest 5,000 and the newest 5,000
+are never listed. The first successful listing that reaches the limit starts
+the host's id walk, even when leftover adds hold the host on the same pages.
+Each time the host moves past a listing that reached the limit while its id walk
+is missing or not completed, this warning is logged with the `host` and
+`limit=10000`:
 
 ```
 community listing reached its limit: communities between the two ends may be unreachable
 ```
 
-It is not a listing failure, and the host goes back to oldest-first page 1.
-Communities between the oldest 5,000 and the newest 5,000 may never be listed.
+A host whose id walk is completed logs no warning.
+
+#### Id walk
+
+The id walk reads the communities between the two ends one id at a time, with
+an anonymous `GET /api/v3/community?id=N`. Lemmy gives local communities serial
+ids in creation order, so the gap is the ids strictly between the id of the last
+`sort=Old` page 100 result and the id of the last `sort=New` page 100 result.
+Remote communities hold ids in the same sequence, so the range includes their
+ids too; they are read and dropped. The range is fixed the first time the host
+reaches the limit: communities that later fall between the two ends are not
+walked. A walk is refused, logged at error with the `host` and both ids, when
+either id is 0 or less or the range spans more than 1,000,000 ids.
+
+- Pace: each id request waits at least 1 s after the previous one, then waits on
+  the same per-host rate limiter as Tidepool's ActivityPub fetches, so the walk
+  and the fetches together stay within the host's rate. A sweep reads at most
+  100 ids per host, and stops after 5 minutes on one host. At the default
+  15-minute sweep interval that is 9,600 ids a day. lemmy.world's measured
+  range is about 40,000 ids, about 9% of them local, so its walk takes about 4
+  days.
+- A community is kept when it is local, not deleted, not removed, not hidden,
+  and its actor id is on the host. The name is kept to 255 bytes and the title
+  to 1,024. An id answered `400 couldnt_find_community` is passed
+  over. Any other answer (a 429, another status, a body that does not decode, a
+  timeout) stops the walk at that id until the next sweep.
+- A sweep whose listing of the host failed reads no ids.
+- Progress is stored in `instance_id_walks` (`next_id`, `end_id`,
+  `completed_at`), so a restart resumes at `next_id`. A walk that passes
+  `end_id` is complete and is never read or started again. Each sweep that
+  reads ids logs `follow reconciler: community id walk progress` at info with
+  `host`, `next_id`, `end_id`, `found` and `completed`. A read that stopped on
+  an error logs it at warn with the `error`, which names the id, the status and
+  Lemmy's error code. An id that fails every sweep holds the walk there; once
+  the error shows the id cannot be read, skip it:
+
+  ```sql
+  UPDATE instance_id_walks SET next_id = next_id + 1 WHERE host = 'lemmy.world';
+  ```
+- Found communities are stored in `instance_id_walk_communities` with their
+  name, title and NSFW flag, and are held: they are not followed.
+
+Release a host's found communities once its walk is completed, after checking
+them for NSFW names and titles the host did not flag. The walk is completed when
+`completed_at` is set:
+
+```sql
+SELECT next_id, end_id, completed_at FROM instance_id_walks WHERE host = 'lemmy.world';
+```
+
+Then list what it found:
+
+```sql
+SELECT actor_id, name, title, nsfw
+FROM instance_id_walk_communities
+WHERE host = 'lemmy.world'
+ORDER BY actor_id;
+```
+
+Then set `release_id_walk: true` on the host's `instances` entry. It takes
+`true` or `false`, a missing key is `false`, and any other value is an error
+naming the host. Each sweep then adds the released communities through the
+listed adds: `exclude`, `communities` entries, tracked communities, the
+20-a-sweep limit, the backfill backlog gate and, on a `skip_nsfw` host, the
+stored NSFW flag and the `sensitive` Group check before a DID is minted all
+apply as for listed communities. Add an `exclude` entry for any community the
+check rejects before releasing. A release set on a host whose walk is missing
+or not completed releases nothing and logs a warning each sweep. Setting
+`release_id_walk` back to `false` stops further adds but does not unfollow the
+communities already added; use `exclude` for that. On a `skip_nsfw` host a
+community the walk stored NSFW is left out even when the listing returns it
+unflagged.
+
+The hold applies only to communities the id walk found. A held community that
+posts can still be found by the post walk and followed through it.
 
 The post walk reaches a community outside the two windows once a local post in
 it is read:
@@ -569,11 +648,12 @@ it is read:
   most 1,000 posts. A community whose only posts fall past that cap is not found
   until it posts again. The cap is logged at info as
   `post walk stopped at the page cap` with the `host`.
-- A community outside the windows with no post since the walk began needs a
-  `communities` entry.
+- A community outside the windows with no post since the walk began is found
+  by the id walk and followed once the host is released. Before that, or when
+  it fell outside the walk's range, it needs a `communities` entry.
 - `hidden` communities are returned by neither the community list nor the post
-  list. Tidepool reads anonymously, and Lemmy does not return them to an
-  anonymous request.
+  list, and the id walk skips them. Tidepool reads anonymously, and Lemmy does
+  not return them to an anonymous request.
 - An entry in `communities` does not use the listing, so it still reaches a
   community past the limit.
 - Check a host's community count before adding a large instance.

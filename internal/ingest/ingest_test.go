@@ -336,6 +336,9 @@ func newHarnessWithRepoOptions(t *testing.T, repoOptions []repo.Option) *harness
 	// so a reference left by one test would count as a live reference of the
 	// next test's deterministic CID under the same deterministic DID.
 	testutil.TruncateIfExists(t, database, "record_blob_refs")
+	// Community id walks (migration 071): a walk left by one test would make
+	// the next test's host of the same name resume or skip it.
+	testutil.TruncateIfExists(t, database, "instance_id_walks", "instance_id_walk_communities")
 
 	custodian, err := identity.NewCustodian(testKEK)
 	require.NoError(t, err)

@@ -47,6 +47,7 @@ func (h *harness) newSwitchedReconciler(path string, switches OutboundSwitchSett
 	rec, err := NewFollowReconciler(FollowReconcilerOptions{
 		Admin: h.admin, Path: path, Switches: switches, Backfill: h.backfills,
 		Lister: noCommunitiesLister{}, Posts: noPostsReader{}, Budget: unlimitedBudget(h.t),
+		IDWalks: noIDWalks{}, IDReader: noIDReader{},
 	})
 	require.NoError(h.t, err)
 	return rec
@@ -67,6 +68,30 @@ func (noPostsReader) RecentPostCommunities(context.Context, string, PostMark) Po
 	return PostWalk{}
 }
 
+// noIDWalks is an InstanceIDWalks for a reconciler whose hosts never reach the
+// listing limit: it holds no walk.
+type noIDWalks struct{}
+
+func (noIDWalks) Get(_ context.Context, host string) (*store.IDWalk, error) {
+	return nil, errors.NewNotFoundError("instance_id_walk", host)
+}
+
+func (noIDWalks) Start(context.Context, string, int64, int64) error { return nil }
+
+func (noIDWalks) Advance(context.Context, string, int64, []store.IDWalkCommunity, bool) error {
+	return nil
+}
+
+func (noIDWalks) Found(context.Context, string) ([]store.IDWalkCommunity, error) { return nil, nil }
+
+// noIDReader is a CommunityIDReader that finds nothing and reports every walk
+// done.
+type noIDReader struct{}
+
+func (noIDReader) ReadCommunityIDs(_ context.Context, _ string, _, end int64, _ int) CommunityIDWalk {
+	return CommunityIDWalk{Next: end + 1, Done: true}
+}
+
 // unlimitedBudget is a real budget for tests that do not care about pacing:
 // one write every 100 microseconds on the real clock.
 func unlimitedBudget(t *testing.T) *identity.PLCWriteBudget {
@@ -85,7 +110,7 @@ func unlimitedBudget(t *testing.T) *identity.PLCWriteBudget {
 func TestNewFollowReconciler_RejectsNilBackfill(t *testing.T) {
 	_, err := NewFollowReconciler(FollowReconcilerOptions{
 		Admin: &Admin{}, Path: "communities.yaml", Lister: noCommunitiesLister{}, Posts: noPostsReader{},
-		Budget: unlimitedBudget(t),
+		Budget: unlimitedBudget(t), IDWalks: noIDWalks{}, IDReader: noIDReader{},
 	})
 	require.Error(t, err)
 	assert.True(t, errors.IsValidation(err), "got %v", err)
@@ -98,9 +123,11 @@ func TestNewFollowReconciler_RejectsNilListerAndBudget(t *testing.T) {
 		options FollowReconcilerOptions
 		want    string
 	}{
-		{"nil lister", FollowReconcilerOptions{Posts: noPostsReader{}, Budget: unlimitedBudget(t)}, "lister"},
-		{"nil posts", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Budget: unlimitedBudget(t)}, "posts"},
-		{"nil budget", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Posts: noPostsReader{}}, "budget"},
+		{"nil lister", FollowReconcilerOptions{Posts: noPostsReader{}, Budget: unlimitedBudget(t), IDWalks: noIDWalks{}, IDReader: noIDReader{}}, "lister"},
+		{"nil posts", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Budget: unlimitedBudget(t), IDWalks: noIDWalks{}, IDReader: noIDReader{}}, "posts"},
+		{"nil budget", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Posts: noPostsReader{}, IDWalks: noIDWalks{}, IDReader: noIDReader{}}, "budget"},
+		{"nil id walks", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Posts: noPostsReader{}, Budget: unlimitedBudget(t), IDReader: noIDReader{}}, "id_walks"},
+		{"nil id reader", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Posts: noPostsReader{}, Budget: unlimitedBudget(t), IDWalks: noIDWalks{}}, "id_reader"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.options.Admin = &Admin{}
@@ -993,6 +1020,7 @@ func TestListedCandidates_SkipNSFW(t *testing.T) {
 			reconciler, err := NewFollowReconciler(FollowReconcilerOptions{
 				Admin: &Admin{}, Path: "communities.yaml", Backfill: &recordingBackfill{},
 				Lister: scriptedLister{tc.listings}, Posts: scriptedPostReader{tc.walks}, Budget: unlimitedBudget(t),
+				IDWalks: noIDWalks{}, IDReader: noIDReader{},
 			})
 			require.NoError(t, err)
 			ctx := context.Background()
@@ -1025,6 +1053,7 @@ func TestSweepResult_NSFWSkippedJSON(t *testing.T) {
 	reconciler, err := NewFollowReconciler(FollowReconcilerOptions{
 		Admin: &Admin{}, Path: writeFollowList(t, "communities: [\n"), Backfill: &recordingBackfill{},
 		Lister: noCommunitiesLister{}, Posts: noPostsReader{}, Budget: unlimitedBudget(t),
+		IDWalks: noIDWalks{}, IDReader: noIDReader{},
 	})
 	require.NoError(t, err)
 	started, err := reconciler.Sweep(context.Background())

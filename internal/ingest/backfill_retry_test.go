@@ -1380,7 +1380,7 @@ func (h *harness) newRetryingReconciler(path string, backfill BackfillRetrier) *
 	h.t.Helper()
 	rec, err := NewFollowReconciler(FollowReconcilerOptions{
 		Admin: h.admin, Path: path, Backfill: backfill, Lister: noCommunitiesLister{}, Posts: noPostsReader{},
-		Budget: unlimitedBudget(h.t),
+		Budget: unlimitedBudget(h.t), IDWalks: noIDWalks{}, IDReader: noIDReader{},
 	})
 	require.NoError(h.t, err)
 	return rec

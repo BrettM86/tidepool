@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -33,6 +34,20 @@ const (
 	lemmyCommunityListPath = "/api/v3/community/list"
 	// listingReachLimit is how many communities the two sort orders reach.
 	listingReachLimit = 2 * lemmyMaxPage * lemmyMaxLimit
+	// lemmyCommunityByIDPath is GetCommunity, read by id across a listing gap.
+	lemmyCommunityByIDPath = "/api/v3/community"
+	// lemmyCouldntFindCommunity is Lemmy's 400 error for an id that names no
+	// community.
+	lemmyCouldntFindCommunity = "couldnt_find_community"
+	// defaultIDWalkSpacing is the least time between two by-id requests when
+	// LemmyListerOptions leaves IDWalkSpacing zero.
+	defaultIDWalkSpacing = time.Second
+	// maxFoundNameBytes and maxFoundTitleBytes bound the name and title a by-id
+	// walk keeps: remote input, stored until a release.
+	maxFoundNameBytes  = 255
+	maxFoundTitleBytes = 1024
+	// maxLemmyErrorCodeBytes bounds the Lemmy error code an error carries.
+	maxLemmyErrorCodeBytes = 64
 )
 
 // ListingPosition is where a read of one host's community list starts.
@@ -42,6 +57,8 @@ type ListingPosition struct {
 	// Boundary is the published time of the last result of a full sort=Old
 	// page 100. It is set during the sort=New pass.
 	Boundary time.Time
+	// BoundaryID is the community id of that same last result, set with Boundary.
+	BoundaryID int64
 }
 
 // firstListingPosition is where every host starts and wraps back to.
@@ -58,6 +75,32 @@ type CommunityListing struct {
 	// ReachedLimit reports a full sort=New page 100 that did not meet the sort=Old
 	// end: communities between the two ends may be unreachable.
 	ReachedLimit bool
+	// GapStartID and GapEndID are the inclusive range of community ids strictly
+	// between the two ends, set only with ReachedLimit.
+	GapStartID int64
+	GapEndID   int64
+}
+
+// FoundCommunity is a community a by-id walk kept.
+type FoundCommunity struct {
+	ActorID string
+	Name    string
+	Title   string
+	NSFW    bool
+}
+
+// CommunityIDWalk is the result of one by-id walk. Next is the first id not yet
+// read; Done reports that the walk passed its end.
+type CommunityIDWalk struct {
+	Found []FoundCommunity
+	Next  int64
+	Done  bool
+	Err   error
+}
+
+// HostLimiter paces requests to one host.
+type HostLimiter interface {
+	WaitForHost(ctx context.Context, rawURL string) error
 }
 
 // CommunityLister reads the communities local to a host.
@@ -65,8 +108,9 @@ type CommunityLister interface {
 	ListCommunities(ctx context.Context, host string, start ListingPosition) CommunityListing
 }
 
-// LemmyListerOptions configures NewLemmyLister. Client is required. A zero
-// MaxPages takes defaultMaxListingPages, a zero MaxPostPages takes
+// LemmyListerOptions configures NewLemmyLister. Client and Limiter are
+// required. A zero IDWalkSpacing takes defaultIDWalkSpacing and a nil
+// IDWalkWait waits on a timer. A zero MaxPages takes defaultMaxListingPages, a zero MaxPostPages takes
 // defaultMaxPostPages, and a zero PostLimit takes lemmyMaxLimit.
 type LemmyListerOptions struct {
 	Client    *http.Client
@@ -78,6 +122,12 @@ type LemmyListerOptions struct {
 	MaxPostPages int
 	// PostLimit is the post list's page size, 1 to lemmyMaxLimit.
 	PostLimit int
+	// Limiter paces every by-id request to its host.
+	Limiter HostLimiter
+	// IDWalkSpacing is the least time between two by-id requests.
+	IDWalkSpacing time.Duration
+	// IDWalkWait waits out the spacing.
+	IDWalkWait func(ctx context.Context, d time.Duration) error
 }
 
 // LemmyLister is the CommunityLister for Lemmy's community list endpoint.
@@ -94,12 +144,27 @@ type LemmyLister struct {
 	// maxPostPages and postLimit are the post walk's page cap and page size.
 	maxPostPages int
 	postLimit    int
+	// limiter, idWalkSpacing and idWalkWait pace the by-id walk.
+	limiter       HostLimiter
+	idWalkSpacing time.Duration
+	idWalkWait    func(ctx context.Context, d time.Duration) error
 }
 
 // NewLemmyLister validates the options and builds a lister.
 func NewLemmyLister(opts LemmyListerOptions) (*LemmyLister, error) {
 	if opts.Client == nil {
 		return nil, errors.NewValidationError("client", "must not be nil")
+	}
+	if opts.Limiter == nil {
+		return nil, errors.NewValidationError("limiter", "must not be nil")
+	}
+	idWalkSpacing := opts.IDWalkSpacing
+	if idWalkSpacing <= 0 {
+		idWalkSpacing = defaultIDWalkSpacing
+	}
+	idWalkWait := opts.IDWalkWait
+	if idWalkWait == nil {
+		idWalkWait = waitOnTimer
 	}
 	maxPages := opts.MaxPages
 	if maxPages <= 0 {
@@ -121,14 +186,29 @@ func NewLemmyLister(opts LemmyListerOptions) (*LemmyLister, error) {
 		logger = slog.Default()
 	}
 	return &LemmyLister{
-		client:       opts.Client,
-		scheme:       opts.Scheme,
-		userAgent:    opts.UserAgent,
-		maxPages:     maxPages,
-		logger:       logger,
-		maxPostPages: maxPostPages,
-		postLimit:    postLimit,
+		client:        opts.Client,
+		scheme:        opts.Scheme,
+		userAgent:     opts.UserAgent,
+		maxPages:      maxPages,
+		logger:        logger,
+		maxPostPages:  maxPostPages,
+		postLimit:     postLimit,
+		limiter:       opts.Limiter,
+		idWalkSpacing: idWalkSpacing,
+		idWalkWait:    idWalkWait,
 	}, nil
+}
+
+// waitOnTimer waits d, or until ctx ends.
+func waitOnTimer(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // ListCommunities implements CommunityLister. One read stays in one sort and
@@ -155,6 +235,9 @@ func (l *LemmyLister) ListCommunities(ctx context.Context, host string, start Li
 		next, readEnded, reachedLimit := nextPosition(position, page)
 		listing.Next = next
 		listing.ReachedLimit = reachedLimit
+		if reachedLimit {
+			listing.GapStartID, listing.GapEndID = gapIDs(position.BoundaryID, page[len(page)-1].Community.ID)
+		}
 		if readEnded {
 			return listing
 		}
@@ -165,9 +248,121 @@ func (l *LemmyLister) ListCommunities(ctx context.Context, host string, start Li
 	return listing
 }
 
+// gapIDs is the inclusive range of ids strictly between two listing ends.
+// Lemmy assigns local community ids in creation order, so the communities
+// neither sort order reaches hold those ids.
+func gapIDs(oldEndID, newEndID int64) (start, end int64) {
+	low, high := min(oldEndID, newEndID), max(oldEndID, newEndID)
+	return low + 1, high - 1
+}
+
+// ReadCommunityIDs reads community ids from to end, at most limit of them, by
+// id, and keeps the local, live, visible communities on host. Before each request it waits
+// out the spacing, then the host's limiter. An id that names no community is
+// passed over; any other failure stops the walk with Next at that id, so the
+// next walk reads it again.
+func (l *LemmyLister) ReadCommunityIDs(ctx context.Context, host string, from, end int64, limit int) CommunityIDWalk {
+	walk := CommunityIDWalk{Next: from}
+	for read := 0; walk.Next <= end && read < limit; read++ {
+		community, found, err := l.readCommunityID(ctx, host, walk.Next)
+		if err != nil {
+			walk.Err = fmt.Errorf("ingest: read community id %d of %s: %w", walk.Next, host, err)
+			l.logger.Warn("community id walk stopped", "host", host, "id", walk.Next, "error", err)
+			return walk
+		}
+		if found {
+			walk.Found = append(walk.Found, community)
+		}
+		walk.Next++
+	}
+	walk.Done = walk.Next > end
+	return walk
+}
+
+// readCommunityID reads one id. found is false for an id that names no
+// community and for a community the walk leaves out: remote, deleted, removed,
+// hidden (the listing never returns one) or with an actor id off host.
+func (l *LemmyLister) readCommunityID(ctx context.Context, host string, id int64) (FoundCommunity, bool, error) {
+	if err := l.idWalkWait(ctx, l.idWalkSpacing); err != nil {
+		return FoundCommunity{}, false, fmt.Errorf("wait out the spacing: %w", err)
+	}
+	query := url.Values{"id": {strconv.FormatInt(id, 10)}}
+	target := url.URL{Scheme: l.scheme, Host: host, Path: lemmyCommunityByIDPath, RawQuery: query.Encode()}
+	if err := l.limiter.WaitForHost(ctx, target.String()); err != nil {
+		return FoundCommunity{}, false, fmt.Errorf("wait on the host limiter: %w", err)
+	}
+	status, body, err := l.fetch(ctx, host, lemmyCommunityByIDPath, query)
+	if err != nil {
+		return FoundCommunity{}, false, err
+	}
+	if status == http.StatusBadRequest && lemmyErrorCode(body) == lemmyCouldntFindCommunity {
+		return FoundCommunity{}, false, nil
+	}
+	if status != http.StatusOK {
+		return FoundCommunity{}, false, statusError(status, body)
+	}
+	var document struct {
+		CommunityView *struct {
+			Community struct {
+				Name    string `json:"name"`
+				Title   string `json:"title"`
+				ActorID string `json:"actor_id"`
+				Local   bool   `json:"local"`
+				Deleted bool   `json:"deleted"`
+				Removed bool   `json:"removed"`
+				Hidden  bool   `json:"hidden"`
+				NSFW    bool   `json:"nsfw"`
+			} `json:"community"`
+		} `json:"community_view"`
+	}
+	if err := json.Unmarshal(body, &document); err != nil {
+		return FoundCommunity{}, false, fmt.Errorf("decode body: %w", err)
+	}
+	if document.CommunityView == nil {
+		return FoundCommunity{}, false, fmt.Errorf("body has no community_view")
+	}
+	community := document.CommunityView.Community
+	if !community.Local || community.Deleted || community.Removed || community.Hidden ||
+		!l.onHost(host, community.ActorID, "community id walk dropped a community from another host") {
+		return FoundCommunity{}, false, nil
+	}
+	return FoundCommunity{
+		ActorID: community.ActorID,
+		Name:    truncateUTF8(community.Name, maxFoundNameBytes),
+		Title:   truncateUTF8(community.Title, maxFoundTitleBytes),
+		NSFW:    community.NSFW,
+	}, true, nil
+}
+
+// lemmyErrorCode is the error field of a Lemmy error body, or "" when the body
+// has none.
+func lemmyErrorCode(body []byte) string {
+	var refusal struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &refusal) != nil {
+		return ""
+	}
+	return refusal.Error
+}
+
+// statusError describes a non-200 answer, with Lemmy's error code when the body
+// has one.
+func statusError(status int, body []byte) error {
+	description := fmt.Sprintf("unexpected status %d", status)
+	if status == http.StatusTooManyRequests {
+		description += " (too many requests)"
+	}
+	if code := lemmyErrorCode(body); code != "" {
+		description += fmt.Sprintf(": %q", truncateUTF8(code, maxLemmyErrorCodeBytes))
+	}
+	return stderrors.New(description)
+}
+
 // lemmyCommunityView is the part of a listed community the walk reads.
 type lemmyCommunityView struct {
 	Community struct {
+		ID        int64     `json:"id"`
 		ActorID   string    `json:"actor_id"`
 		Published time.Time `json:"published"`
 		NSFW      bool      `json:"nsfw"`
@@ -176,8 +371,8 @@ type lemmyCommunityView struct {
 
 // readPage fetches one page. The body is remote input, so it is bounded, and a
 // body Lemmy would not send is a failed read: read as a short page it would end
-// the walk, and a zero published time would end a sort=New pass, past communities
-// not yet read.
+// the walk, a zero published time would end a sort=New pass, past communities
+// not yet read, and an id that is not positive would set a false gap.
 func (l *LemmyLister) readPage(ctx context.Context, host string, position ListingPosition) ([]lemmyCommunityView, error) {
 	body, err := l.fetchBody(ctx, host, lemmyCommunityListPath, url.Values{
 		"type_":     {"Local"},
@@ -206,34 +401,49 @@ func (l *LemmyLister) readPage(ctx context.Context, host string, position Listin
 	}) {
 		return nil, fmt.Errorf("result has no published time")
 	}
+	if slices.ContainsFunc(document.Communities, func(view lemmyCommunityView) bool {
+		return view.Community.ID <= 0
+	}) {
+		return nil, fmt.Errorf("result has no positive id")
+	}
 	return document.Communities, nil
 }
 
 // fetchBody GETs path on host with query and gives the body of a 200, bounded
 // to maxListingBodyBytes because it is remote input.
 func (l *LemmyLister) fetchBody(ctx context.Context, host, path string, query url.Values) ([]byte, error) {
+	status, body, err := l.fetch(ctx, host, path, query)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, statusError(status, body)
+	}
+	return body, nil
+}
+
+// fetch GETs path on host with query and gives the status and the body, bounded
+// to maxListingBodyBytes because it is remote input.
+func (l *LemmyLister) fetch(ctx context.Context, host, path string, query url.Values) (int, []byte, error) {
 	target := url.URL{Scheme: l.scheme, Host: host, Path: path, RawQuery: query.Encode()}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		return 0, nil, fmt.Errorf("build request: %w", err)
 	}
 	request.Header.Set("User-Agent", l.userAgent)
 	response, err := l.client.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("fetch: %w", err)
+		return 0, nil, fmt.Errorf("fetch: %w", err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status %d", response.StatusCode)
-	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxListingBodyBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read body: %w", err)
+		return 0, nil, fmt.Errorf("read body: %w", err)
 	}
 	if len(body) > maxListingBodyBytes {
-		return nil, fmt.Errorf("body exceeds %d bytes", maxListingBodyBytes)
+		return 0, nil, fmt.Errorf("body exceeds %d bytes", maxListingBodyBytes)
 	}
-	return body, nil
+	return response.StatusCode, body, nil
 }
 
 // keepHostCommunities adds the page's actor ids that belong to host, with their
@@ -292,8 +502,8 @@ func nextPosition(position ListingPosition, page []lemmyCommunityView) (next Lis
 		return position, false, false
 	}
 	if position.Sort == listingSortOld {
-		boundary := page[len(page)-1].Community.Published
-		return ListingPosition{Sort: listingSortNew, Page: 1, Boundary: boundary}, true, false
+		last := page[len(page)-1].Community
+		return ListingPosition{Sort: listingSortNew, Page: 1, Boundary: last.Published, BoundaryID: last.ID}, true, false
 	}
 	return firstListingPosition, true, true
 }

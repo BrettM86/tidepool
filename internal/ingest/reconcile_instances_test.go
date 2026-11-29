@@ -45,6 +45,9 @@ type instanceRig struct {
 	clock      *manualClock
 	budget     *identity.PLCWriteBudget
 	reconciler *FollowReconciler
+	// newReconciler builds a reconciler over the rig's stores, lister and
+	// follow list.
+	newReconciler func() *FollowReconciler
 	// posts is the reconciler's RecentPostReader: the real lister, recorded.
 	posts *recordingPostReader
 	// postCount is how many posts post has made.
@@ -63,6 +66,8 @@ type instanceRigOptions struct {
 	// postLimit and maxPostPages are the post walk's page size and page cap.
 	postLimit    int
 	maxPostPages int
+	// idWalkWait is the lister's IDWalkWait; nil never waits.
+	idWalkWait func(ctx context.Context, d time.Duration) error
 }
 
 func newInstanceRig(t *testing.T, h *harness, followList string, options instanceRigOptions) *instanceRig {
@@ -95,16 +100,28 @@ func newInstanceRig(t *testing.T, h *harness, followList string, options instanc
 	}
 	lister, logs := newFixtureListerWith(t, rig.fixture, LemmyListerOptions{
 		MaxPages: options.maxPages, MaxPostPages: options.maxPostPages, PostLimit: options.postLimit,
+		IDWalkWait: options.idWalkWait,
 	})
 	rig.listerLogs = logs
 	rig.posts = &recordingPostReader{reader: lister}
-	reconciler, err := NewFollowReconciler(FollowReconcilerOptions{
-		Admin: admin, Path: rig.path, Backfill: backfill, Lister: lister, Posts: rig.posts, Budget: rig.budget,
-		Now: rig.clock.Now, Logger: slog.New(slog.DiscardHandler),
-	})
-	require.NoError(t, err)
-	rig.reconciler = reconciler
+	rig.newReconciler = func() *FollowReconciler {
+		reconciler, err := NewFollowReconciler(FollowReconcilerOptions{
+			Admin: admin, Path: rig.path, Backfill: backfill, Lister: lister, Posts: rig.posts, Budget: rig.budget,
+			IDWalks: store.NewInstanceIDWalks(h.db), IDReader: lister,
+			Now: rig.clock.Now, Logger: slog.New(slog.DiscardHandler),
+		})
+		require.NoError(t, err)
+		return reconciler
+	}
+	rig.reconciler = rig.newReconciler()
 	return rig
+}
+
+// restart replaces the reconciler with a new one over the same stores, lister
+// and follow list, as a process restart would: nothing it held in memory
+// survives.
+func (r *instanceRig) restart() {
+	r.reconciler = r.newReconciler()
 }
 
 // recordedPostWalk is one walk a sweep asked for, and what it returned.

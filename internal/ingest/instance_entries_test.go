@@ -104,6 +104,28 @@ instances:
 `,
 			want: []InstanceEntry{{Host: "lemmy.world", SkipNSFW: false}, {Host: "lemmy.ml", SkipNSFW: true}},
 		},
+		{
+			name:    "release_id_walk true",
+			content: "communities: []\ninstances:\n  - host: lemmy.world\n    release_id_walk: true\n",
+			want:    []InstanceEntry{{Host: "lemmy.world", ReleaseIDWalk: true}},
+		},
+		{
+			name:    "release_id_walk false",
+			content: "communities: []\ninstances:\n  - host: lemmy.world\n    release_id_walk: false\n",
+			want:    []InstanceEntry{{Host: "lemmy.world", ReleaseIDWalk: false}},
+		},
+		{
+			name: "release_id_walk on one host of two",
+			content: `
+communities: []
+instances:
+  - host: lemmy.world
+    release_id_walk: true
+    skip_nsfw: true
+  - host: lemmy.ml
+`,
+			want: []InstanceEntry{{Host: "lemmy.world", SkipNSFW: true, ReleaseIDWalk: true}, {Host: "lemmy.ml"}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			list, err := ParseFollowList(writeFollowList(t, tc.content))
@@ -114,6 +136,7 @@ instances:
 				assert.Equal(t, want.Host, list.Instances[index].Host)
 				assert.ElementsMatch(t, want.Exclude, list.Instances[index].Exclude)
 				assert.Equal(t, want.SkipNSFW, list.Instances[index].SkipNSFW, "skip_nsfw of %s", want.Host)
+				assert.Equal(t, want.ReleaseIDWalk, list.Instances[index].ReleaseIDWalk, "release_id_walk of %s", want.Host)
 			}
 		})
 	}
@@ -205,6 +228,12 @@ func TestParseFollowList_RejectedInstances(t *testing.T) {
 		{"skip_nsfw that is an integer", "communities: []\ninstances:\n  - host: nsfw.example\n    skip_nsfw: 1\n", "nsfw.example"},
 		{"skip_nsfw that is null", "communities: []\ninstances:\n  - host: nsfw.example\n    skip_nsfw:\n", "nsfw.example"},
 		{"skip_nsfw that is tilde", "communities: []\ninstances:\n  - host: nsfw.example\n    skip_nsfw: ~\n", "nsfw.example"},
+		// release_id_walk subscribes held communities, so only a YAML boolean sets it.
+		{"release_id_walk that is a string", "communities: []\ninstances:\n  - host: walk.example\n    release_id_walk: \"true\"\n", "walk.example"},
+		{"release_id_walk that is bare yes", "communities: []\ninstances:\n  - host: walk.example\n    release_id_walk: yes\n", "walk.example"},
+		{"release_id_walk that is an integer", "communities: []\ninstances:\n  - host: walk.example\n    release_id_walk: 1\n", "walk.example"},
+		{"release_id_walk that is null", "communities: []\ninstances:\n  - host: walk.example\n    release_id_walk:\n", "walk.example"},
+		{"release_id_walk that is a list", "communities: []\ninstances:\n  - host: walk.example\n    release_id_walk: [true]\n", "walk.example"},
 		// A string is not an entry. yaml cuts the value in its message, so the line
 		// is what locates it.
 		{"string item", "communities: []\ninstances:\n  - \"lemmy.world\"\n", "line 3"},

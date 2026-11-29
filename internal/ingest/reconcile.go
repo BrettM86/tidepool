@@ -38,6 +38,18 @@ const (
 	// failedAddSkip is how long a listed community whose add failed is left
 	// alone.
 	failedAddSkip = time.Hour
+	// maxIDsPerSweep caps the community ids one sweep reads by id per host.
+	maxIDsPerSweep = 100
+	// maxIDWalkSpan is the most ids one walk may cover. The range comes from
+	// ids the host sends, and lemmy.world's measured gap is about 40,000 ids.
+	maxIDWalkSpan = 1_000_000
+	// idWalkHostBudget bounds one host's by-id read in one sweep, so a slow host
+	// cannot hold the reconciler for long. Running out stops the read and keeps
+	// its progress.
+	idWalkHostBudget = 5 * time.Minute
+	// idWalkStoreTimeout bounds storing a read's progress, which runs even after
+	// the sweep's context ends so the ids read are not read again.
+	idWalkStoreTimeout = 10 * time.Second
 )
 
 // followListDoc is the FOLLOW_LIST_PATH YAML document:
@@ -68,12 +80,13 @@ type followListDoc struct {
 	Instances []*instanceEntryDoc `yaml:"instances"`
 }
 
-// instanceEntryDoc is one `instances` item. Exclude and SkipNSFW are nodes
+// instanceEntryDoc is one `instances` item. Exclude and the switches are nodes
 // because only the node tells a present-but-null key from a missing one.
 type instanceEntryDoc struct {
-	Host     string    `yaml:"host"`
-	Exclude  yaml.Node `yaml:"exclude"`
-	SkipNSFW yaml.Node `yaml:"skip_nsfw"`
+	Host          string    `yaml:"host"`
+	Exclude       yaml.Node `yaml:"exclude"`
+	SkipNSFW      yaml.Node `yaml:"skip_nsfw"`
+	ReleaseIDWalk yaml.Node `yaml:"release_id_walk"`
 }
 
 // bareHostname matches a lowercased hostname with no scheme, port or path. One
@@ -91,11 +104,14 @@ type FollowList struct {
 
 // InstanceEntry names a whole instance: every community local to Host except
 // those Exclude names. With SkipNSFW, the host's NSFW-flagged communities are
-// left out too, unless Communities names them.
+// left out too, unless Communities names them. With ReleaseIDWalk, the
+// communities the host's id walk found join the listed adds; without it they
+// are held.
 type InstanceEntry struct {
-	Host     string
-	Exclude  []string
-	SkipNSFW bool
+	Host          string
+	Exclude       []string
+	SkipNSFW      bool
+	ReleaseIDWalk bool
 }
 
 // Desires reports whether the list wants the community: an entry in Communities
@@ -249,31 +265,36 @@ func parseInstanceEntries(docs []*instanceEntryDoc) ([]InstanceEntry, error) {
 		if err != nil {
 			return nil, fmt.Errorf("instances entry %d: %w", i+1, err)
 		}
-		skipNSFW, err := parseInstanceSkipNSFW(doc)
+		skipNSFW, err := parseInstanceSwitch(doc.SkipNSFW, "skip_nsfw")
 		if err != nil {
 			return nil, fmt.Errorf("instances entry %d: host %q: %w", i+1, doc.Host, err)
 		}
-		entries = append(entries, InstanceEntry{Host: doc.Host, Exclude: exclude, SkipNSFW: skipNSFW})
+		releaseIDWalk, err := parseInstanceSwitch(doc.ReleaseIDWalk, "release_id_walk")
+		if err != nil {
+			return nil, fmt.Errorf("instances entry %d: host %q: %w", i+1, doc.Host, err)
+		}
+		entries = append(entries, InstanceEntry{Host: doc.Host, Exclude: exclude, SkipNSFW: skipNSFW, ReleaseIDWalk: releaseIDWalk})
 	}
 	return entries, nil
 }
 
-// parseInstanceSkipNSFW reads the skip_nsfw switch of one instance entry. A
-// missing key is false. Anything but a YAML boolean is an error: a null or a
-// "yes" read as false would follow the NSFW communities the operator meant to
-// skip.
-func parseInstanceSkipNSFW(doc *instanceEntryDoc) (bool, error) {
-	if doc.SkipNSFW.Kind == 0 {
+// parseInstanceSwitch reads the boolean switch key of one instance entry, such
+// as skip_nsfw or release_id_walk. A missing key is false. Anything but a YAML
+// boolean is an error: a null or a "yes" read as false would follow the NSFW
+// communities the operator meant to skip, and one read as true would release
+// communities still held.
+func parseInstanceSwitch(node yaml.Node, key string) (bool, error) {
+	if node.Kind == 0 {
 		return false, nil
 	}
-	if doc.SkipNSFW.Kind != yaml.ScalarNode || doc.SkipNSFW.ShortTag() != "!!bool" {
-		return false, fmt.Errorf("skip_nsfw must be true or false")
+	if node.Kind != yaml.ScalarNode || node.ShortTag() != "!!bool" {
+		return false, fmt.Errorf("%s must be true or false", key)
 	}
-	var skipNSFW bool
-	if err := doc.SkipNSFW.Decode(&skipNSFW); err != nil {
-		return false, fmt.Errorf("skip_nsfw: %w", err)
+	var value bool
+	if err := node.Decode(&value); err != nil {
+		return false, fmt.Errorf("%s: %w", key, err)
 	}
-	return skipNSFW, nil
+	return value, nil
 }
 
 // parseInstanceExclude validates the exclude entries of one instance entry.
@@ -416,8 +437,14 @@ type BackfillRetrier interface {
 	UnfinishedBacklog(communities []*store.Community) int
 }
 
+// CommunityIDReader reads the communities of a range of ids on one host, at
+// most limit ids, from from to end inclusive.
+type CommunityIDReader interface {
+	ReadCommunityIDs(ctx context.Context, host string, from, end int64, limit int) CommunityIDWalk
+}
+
 // FollowReconcilerOptions configures NewFollowReconciler. Admin, Path, Backfill,
-// Lister, Posts and Budget are required; a zero Interval takes
+// Lister, Posts, Budget, IDWalks and IDReader are required; a zero Interval takes
 // defaultFollowListInterval.
 type FollowReconcilerOptions struct {
 	// Admin supplies the subscribe/unsubscribe cores (and their deps) the
@@ -439,6 +466,10 @@ type FollowReconcilerOptions struct {
 	Posts RecentPostReader
 	// Budget is the PLC write budget, read to stop adds during a pause.
 	Budget *identity.PLCWriteBudget
+	// IDWalks stores each host's by-id walk across its listing gap.
+	IDWalks store.InstanceIDWalks
+	// IDReader reads a host's community ids by id.
+	IDReader CommunityIDReader
 	// Now defaults to time.Now.
 	Now func() time.Time
 }
@@ -463,6 +494,8 @@ type FollowReconciler struct {
 	lister   CommunityLister
 	posts    RecentPostReader
 	budget   *identity.PLCWriteBudget
+	idWalks  store.InstanceIDWalks
+	idReader CommunityIDReader
 	now      func() time.Time
 	// swapMu makes each parse-and-swap one step, so a sweep holding an older
 	// parse cannot overwrite the sets from a newer one. It is held only for the
@@ -492,6 +525,10 @@ type FollowReconciler struct {
 	// until they are added, tracked, named in Communities or no longer desired.
 	// A leftover stays a candidate without being seen in a post again.
 	discovered map[string]discoveredCommunity
+	// released holds, per host whose entry sets release_id_walk and whose id
+	// walk is completed, the communities the walk found, read again each sweep.
+	// Guarded by mu.
+	released map[string][]store.IDWalkCommunity
 }
 
 // discoveredCommunity is one post-discovered community: its host and whether a
@@ -521,6 +558,12 @@ func NewFollowReconciler(opts FollowReconcilerOptions) (*FollowReconciler, error
 	if opts.Budget == nil {
 		return nil, errors.NewValidationError("budget", "must not be nil")
 	}
+	if opts.IDWalks == nil {
+		return nil, errors.NewValidationError("id_walks", "must not be nil")
+	}
+	if opts.IDReader == nil {
+		return nil, errors.NewValidationError("id_reader", "must not be nil")
+	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -544,6 +587,8 @@ func NewFollowReconciler(opts FollowReconcilerOptions) (*FollowReconciler, error
 		lister:     opts.Lister,
 		posts:      opts.Posts,
 		budget:     opts.Budget,
+		idWalks:    opts.IDWalks,
+		idReader:   opts.IDReader,
 		now:        now,
 		positions:  make(map[string]ListingPosition),
 		skips:      make(map[string]time.Time),
@@ -620,8 +665,9 @@ func (r *FollowReconciler) parseAndSwap() error {
 // stopped early retries nothing.
 //
 // The order: unfollow extras, add explicit entries, list each host, walk each
-// host's recent posts, add listed and post-discovered communities, move each
-// host's position, retry backfills. Listing and walking come after the unfollows
+// host's recent posts, add listed, post-discovered and released id-walk
+// communities, move each host's position, walk each host's listing gap by id,
+// retry backfills. Listing and walking come after the unfollows
 // and can only add to the desired set, so a read that fails or comes back short
 // unfollows nothing. Every host is listed and walked even when no add is
 // possible.
@@ -675,6 +721,7 @@ func (r *FollowReconciler) Sweep(ctx context.Context) (SweepResult, error) {
 	if err := r.walkPosts(ctx, list.Instances); err != nil {
 		return result, err
 	}
+	r.released = r.releasedCommunities(ctx, list.Instances)
 	candidates, nsfwSkipped := r.listedCandidates(list, listings, tracked)
 	maps.Copy(result.NSFWSkipped, nsfwSkipped)
 	leftovers := candidates
@@ -684,7 +731,10 @@ func (r *FollowReconciler) Sweep(ctx context.Context) (SweepResult, error) {
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	r.movePositions(listings, leftovers)
+	limitReached := r.movePositions(listings, leftovers)
+	if err := r.walkIDs(ctx, list.Instances, listings, limitReached); err != nil {
+		return result, err
+	}
 
 	if len(result.Subscribed) > 0 || len(result.Unsubscribed) > 0 || len(result.Failed) > 0 || len(result.Suppressed) > 0 || len(result.NSFWSkipped) > 0 || len(leftovers) > 0 {
 		r.logger.Info("follow reconciler: sweep complete",
@@ -865,6 +915,133 @@ func (r *FollowReconciler) walkPosts(ctx context.Context, instances []InstanceEn
 	return nil
 }
 
+// walkIDs walks the listing gap of each host by id, at most maxIDsPerSweep ids
+// a sweep and for at most idWalkHostBudget. A walk starts on a successful
+// listing that reached its limit, whether or not leftovers held the host, and
+// only over a plausible range (see plausibleIDWalk). The reached-limit WARN is
+// logged when the host moves past such a listing (limitReached, see
+// movePositions) while its walk is missing or open. A completed walk is never
+// read again. A sweep whose listing of the host failed reads no ids. Progress is
+// stored even when the read stopped at a failed id or on ctx's end, so the next
+// sweep starts there. A store failure is logged and skips the host's walk this
+// sweep. It returns an error only when ctx ends.
+func (r *FollowReconciler) walkIDs(ctx context.Context, instances []InstanceEntry, listings map[string]CommunityListing, limitReached map[string]bool) error {
+	for _, instance := range instances {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		host := instance.Host
+		listing := listings[host]
+		walk, err := r.idWalks.Get(ctx, host)
+		switch {
+		case errors.IsNotFound(err):
+			if listing.Err != nil || !listing.ReachedLimit {
+				continue
+			}
+			if limitReached[host] {
+				r.warnLimitReached(host)
+			}
+			if !plausibleIDWalk(listing.GapStartID, listing.GapEndID) {
+				r.logger.Error("follow reconciler: refused an implausible id walk range",
+					"host", host, "start_id", listing.GapStartID, "end_id", listing.GapEndID, "max_span", maxIDWalkSpan)
+				continue
+			}
+			if err := r.idWalks.Start(ctx, host, listing.GapStartID, listing.GapEndID); err != nil {
+				r.logger.Error("follow reconciler: start id walk", "host", host, "error", err)
+				continue
+			}
+			walk = &store.IDWalk{Host: host, NextID: listing.GapStartID, EndID: listing.GapEndID}
+		case err != nil:
+			r.logger.Error("follow reconciler: read id walk", "host", host, "error", err)
+			continue
+		case walk.CompletedAt == nil && limitReached[host]:
+			r.warnLimitReached(host)
+		}
+		if walk.CompletedAt != nil || listing.Err != nil {
+			continue
+		}
+		r.readIDs(ctx, walk)
+	}
+	return ctx.Err()
+}
+
+// warnLimitReached logs that host's listing reached its limit.
+func (r *FollowReconciler) warnLimitReached(host string) {
+	r.logger.Warn("community listing reached its limit: communities between the two ends may be unreachable",
+		"host", host, "limit", listingReachLimit)
+}
+
+// plausibleIDWalk reports whether startID..endID may start a walk: both ids
+// above 0 and at most maxIDWalkSpan ids. Both positive, endID - startID cannot
+// overflow.
+func plausibleIDWalk(startID, endID int64) bool {
+	return startID > 0 && endID > 0 && endID-startID < maxIDWalkSpan
+}
+
+// readIDs reads walk's next ids and stores the progress, logging it at WARN when
+// the read stopped on an error.
+func (r *FollowReconciler) readIDs(ctx context.Context, walk *store.IDWalk) {
+	host := walk.Host
+	readCtx, cancelRead := context.WithTimeout(ctx, idWalkHostBudget)
+	read := r.idReader.ReadCommunityIDs(readCtx, host, walk.NextID, walk.EndID, maxIDsPerSweep)
+	cancelRead()
+	found := make([]store.IDWalkCommunity, 0, len(read.Found))
+	for _, community := range read.Found {
+		found = append(found, store.IDWalkCommunity{
+			ActorID: community.ActorID, Name: community.Name, Title: community.Title, NSFW: community.NSFW,
+		})
+	}
+	storeCtx, cancelStore := context.WithTimeout(context.WithoutCancel(ctx), idWalkStoreTimeout)
+	defer cancelStore()
+	if err := r.idWalks.Advance(storeCtx, host, read.Next, found, read.Done); err != nil {
+		r.logger.Error("follow reconciler: store id walk progress", "host", host, "error", err)
+		return
+	}
+	attributes := []any{"host", host, "next_id", read.Next, "end_id", walk.EndID, "found", len(found), "completed", read.Done}
+	level := slog.LevelInfo
+	if read.Err != nil {
+		level = slog.LevelWarn
+		attributes = append(attributes, "error", read.Err)
+	}
+	r.logger.Log(storeCtx, level, "follow reconciler: community id walk progress", attributes...)
+}
+
+// releasedCommunities reads the communities found by the id walk of each host
+// whose entry sets release_id_walk, by host. Only a completed walk releases: a
+// release set on a host whose walk is missing or open is logged at WARN each
+// sweep and releases nothing. A store failure is logged and releases nothing
+// from that host this sweep.
+func (r *FollowReconciler) releasedCommunities(ctx context.Context, instances []InstanceEntry) map[string][]store.IDWalkCommunity {
+	released := make(map[string][]store.IDWalkCommunity)
+	for _, instance := range instances {
+		if !instance.ReleaseIDWalk {
+			continue
+		}
+		host := instance.Host
+		walk, err := r.idWalks.Get(ctx, host)
+		switch {
+		case errors.IsNotFound(err):
+			r.logger.Warn("follow reconciler: release_id_walk is set on a host with no id walk: nothing is released",
+				"host", host)
+			continue
+		case err != nil:
+			r.logger.Error("follow reconciler: read id walk", "host", host, "error", err)
+			continue
+		case walk.CompletedAt == nil:
+			r.logger.Warn("follow reconciler: release_id_walk is set on a host whose id walk is not completed: nothing is released until it is",
+				"host", host, "next_id", walk.NextID, "end_id", walk.EndID)
+			continue
+		}
+		found, err := r.idWalks.Found(ctx, host)
+		if err != nil {
+			r.logger.Error("follow reconciler: read id walk communities", "host", host, "error", err)
+			continue
+		}
+		released[host] = found
+	}
+	return released
+}
+
 // listedCandidate is one listing or post-discovered result that may be added.
 // discovered is set for any community a post walk found, even when a listing
 // also returned it. skipNSFW is its host's skip_nsfw switch.
@@ -875,14 +1052,17 @@ type listedCandidate struct {
 	skipNSFW   bool
 }
 
-// listedCandidates merges the listings and the discovered communities into the
-// communities to try, deduplicated by actor id across hosts: post-discovered
-// communities first, then listing-only ones, each by actor id. It leaves
+// listedCandidates merges the listings, the discovered communities and this
+// sweep's released id-walk communities (see released) into the communities to try, deduplicated by
+// actor id across hosts: post-discovered communities first, then the rest, each
+// by actor id. A released community is not part of its host's listing, so it
+// never holds the listing position. It leaves
 // out what is tracked, excluded or skipped, and anything the file names in
 // Communities: those belong to the explicit adds, which never use the skip map or
-// a batch slot. On a skip_nsfw host it also leaves out what the listing or a
-// post walk flags NSFW, and counts each such community once in the returned
-// host → count map. A discovered community left out for any reason but a skip
+// a batch slot. On a skip_nsfw host it also leaves out a community that any
+// source flags NSFW (a listing, a post walk or the id walk's stored flag), from
+// every source, and counts each such community once in the returned host →
+// count map. A discovered community left out for any reason but a skip
 // is deleted from discovered; a skipped one is tried again when its skip ends.
 func (r *FollowReconciler) listedCandidates(list *FollowList, listings map[string]CommunityListing, tracked map[string]struct{}) ([]listedCandidate, map[string]int) {
 	now := r.now()
@@ -892,18 +1072,34 @@ func (r *FollowReconciler) listedCandidates(list *FollowList, listings map[strin
 	for _, instance := range list.Instances {
 		skipNSFW[instance.Host] = instance.SkipNSFW
 	}
+	// flagged holds every actor id a source flags NSFW, so one verdict holds
+	// whichever source the community comes from.
+	flagged := make(map[string]bool)
+	for _, listing := range listings {
+		for actorID, nsfw := range listing.NSFW {
+			flagged[actorID] = flagged[actorID] || nsfw
+		}
+	}
+	for actorID, entry := range r.discovered {
+		flagged[actorID] = flagged[actorID] || entry.nsfw
+	}
+	for _, communities := range r.released {
+		for _, community := range communities {
+			flagged[community.ActorID] = flagged[community.ActorID] || community.NSFW
+		}
+	}
 	nsfwSkipped := make(map[string]int)
 	counted := make(map[string]struct{})
-	// leaveOutNSFW reports a wanted community a skip_nsfw host flags NSFW, and
-	// counts it the first time this sweep meets it.
-	leaveOutNSFW := func(actorID, host string, listingFlag bool) bool {
+	// leaveOutNSFW reports a wanted community on a skip_nsfw host that a source
+	// flags NSFW, and counts it the first time this sweep meets it.
+	leaveOutNSFW := func(actorID, host string) bool {
 		if !skipNSFW[host] {
 			return false
 		}
 		if _, done := counted[actorID]; done {
 			return true
 		}
-		if !listingFlag && !r.discovered[actorID].nsfw {
+		if !flagged[actorID] {
 			return false
 		}
 		counted[actorID] = struct{}{}
@@ -923,7 +1119,17 @@ func (r *FollowReconciler) listedCandidates(list *FollowList, listings map[strin
 	var candidates []listedCandidate
 	for host, listing := range listings {
 		for _, actorID := range listing.ActorIDs {
-			if _, skipped := r.skips[actorID]; skipped || !wanted(actorID, host) || leaveOutNSFW(actorID, host, listing.NSFW[actorID]) {
+			if _, skipped := r.skips[actorID]; skipped || !wanted(actorID, host) || leaveOutNSFW(actorID, host) {
+				continue
+			}
+			_, discovered := r.discovered[actorID]
+			candidates = append(candidates, listedCandidate{actorID: actorID, host: host, discovered: discovered, skipNSFW: skipNSFW[host]})
+		}
+	}
+	for host, communities := range r.released {
+		for _, community := range communities {
+			actorID := community.ActorID
+			if _, skipped := r.skips[actorID]; skipped || !wanted(actorID, host) || leaveOutNSFW(actorID, host) {
 				continue
 			}
 			_, discovered := r.discovered[actorID]
@@ -939,7 +1145,7 @@ func (r *FollowReconciler) listedCandidates(list *FollowList, listings map[strin
 		if _, skipped := r.skips[actorID]; skipped {
 			continue
 		}
-		if leaveOutNSFW(actorID, host, false) {
+		if leaveOutNSFW(actorID, host) {
 			delete(r.discovered, actorID)
 			continue
 		}
@@ -1021,9 +1227,10 @@ func (r *FollowReconciler) listedAddsBlocked(ctx context.Context) bool {
 // of the communities this sweep's listing of the host returned: then the same
 // pages are read again. A leftover only a post walk found does not hold the
 // position, since it stays in discovered; holding it would keep the listing from
-// wrapping to new communities. The listing limit is logged here, so a held read
-// does not repeat it.
-func (r *FollowReconciler) movePositions(listings map[string]CommunityListing, leftovers []listedCandidate) {
+// wrapping to new communities. It returns the hosts that moved past a listing
+// that reached its limit, so a held read does not count twice.
+func (r *FollowReconciler) movePositions(listings map[string]CommunityListing, leftovers []listedCandidate) map[string]bool {
+	limitReached := make(map[string]bool)
 	leftoverIDs := make(map[string]struct{}, len(leftovers))
 	for _, leftover := range leftovers {
 		leftoverIDs[leftover.actorID] = struct{}{}
@@ -1038,8 +1245,8 @@ func (r *FollowReconciler) movePositions(listings map[string]CommunityListing, l
 		}
 		r.positions[host] = listing.Next
 		if listing.ReachedLimit {
-			r.logger.Warn("community listing reached its limit: communities between the two ends may be unreachable",
-				"host", host, "limit", listingReachLimit)
+			limitReached[host] = true
 		}
 	}
+	return limitReached
 }

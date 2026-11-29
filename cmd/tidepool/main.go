@@ -846,6 +846,7 @@ func run(logger *slog.Logger) error {
 			Scheme:    cfg.BridgeScheme,
 			UserAgent: cfg.UserAgent,
 			Logger:    logger,
+			Limiter:   apClient,
 		})
 		if err != nil {
 			return err
@@ -860,6 +861,8 @@ func run(logger *slog.Logger) error {
 			Lister:   lister,
 			Posts:    lister,
 			Budget:   plcWriteBudget,
+			IDWalks:  store.NewInstanceIDWalks(database),
+			IDReader: lister,
 		})
 		if err != nil {
 			return err

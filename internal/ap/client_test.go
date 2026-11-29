@@ -2268,3 +2268,50 @@ func TestUnreachableHostCache(t *testing.T) {
 		assert.Equal(t, before, requestsTo(transport, "x.example"), "the first cache still holds its verdict")
 	})
 }
+
+// TestWaitForHost_SharesTheFetchTokenPool: WaitForHost spends the same per-host
+// tokens as a fetch, so a lister pacing on it and the fetches of this client
+// cannot together pass the host's rate.
+func TestWaitForHost_SharesTheFetchTokenPool(t *testing.T) {
+	noteResponse := func(*http.Request) (*http.Response, error) {
+		return scriptedResponse(http.StatusOK, `{"type":"Note","id":"https://x.example/post/0"}`), nil
+	}
+	newPacedClient := func(t *testing.T) (*Client, *scriptedTransport) {
+		transport := &scriptedTransport{handler: noteResponse}
+		return newTestClient(t, ClientOptions{
+			HTTPClient: &http.Client{Transport: transport}, PerHostRPS: 0.001, PerHostBurst: 1,
+		}), transport
+	}
+
+	t.Run("a wait spends the token a fetch would need", func(t *testing.T) {
+		client, transport := newPacedClient(t)
+		require.NoError(t, client.WaitForHost(context.Background(), "https://X.example/api/v3/community?id=1"),
+			"the first wait takes the host's only token")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		_, err := client.FetchObject(ctx, "https://x.example/post/0")
+		assert.ErrorIs(t, err, ErrRateLimitWait, "the fetch waits on the token the wait spent")
+		assert.Empty(t, transport.seen(), "the fetch is still waiting on the limiter")
+	})
+
+	t.Run("a fetch spends the token a wait would need", func(t *testing.T) {
+		client, _ := newPacedClient(t)
+		_, err := client.FetchObject(context.Background(), "https://x.example/post/0")
+		require.NoError(t, err, "the fetch takes the host's only token")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		err = client.WaitForHost(ctx, "https://x.example/api/v3/community?id=1")
+		assert.ErrorIs(t, err, ErrRateLimitWait)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
+	t.Run("a canceled context is refused", func(t *testing.T) {
+		client, _ := newPacedClient(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := client.WaitForHost(ctx, "https://x.example/api/v3/community?id=1")
+		assert.ErrorIs(t, err, ErrRateLimitWait)
+	})
+}

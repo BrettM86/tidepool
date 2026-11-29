@@ -620,6 +620,9 @@ func TestSweep_LimitWarningWaitsForTheHostToMove(t *testing.T) {
 	reconcilerLogs := &syncBuffer{}
 	rig.reconciler.logger = slog.New(slog.NewJSONHandler(reconcilerLogs, nil))
 	rig.fixture.addCommunities(host, 10001)
+	// The gap is id 5001 alone. Failing it keeps the host's id walk open, so a
+	// completed walk does not silence the warning this test times.
+	rig.fixture.failID(host, 5001, http.StatusInternalServerError)
 	rig.track(store.FollowStateAccepted, true, lemmyActorIDs(host, 1, 9976)...)
 	for _, id := range lemmyActorIDs(host, 9977, 10001) {
 		rig.serveGroup(id, nil)

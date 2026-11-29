@@ -318,6 +318,7 @@ func TestNewLemmyLister_ValidatesThePostLimit(t *testing.T) {
 		t.Run(fmt.Sprint(tc.postLimit), func(t *testing.T) {
 			_, err := NewLemmyLister(LemmyListerOptions{
 				Client: http.DefaultClient, Scheme: "https", UserAgent: listingUserAgent, PostLimit: tc.postLimit,
+				Limiter: permitAllLimiter{},
 			})
 			if !tc.wantError {
 				require.NoError(t, err)

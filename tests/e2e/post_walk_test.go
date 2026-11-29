@@ -155,6 +155,7 @@ func TestPostWalk_FindsCommunitiesOfLocalPosts(t *testing.T) {
 		UserAgent: "tidepool-e2e post walk",
 		Logger:    slog.New(slog.NewTextHandler(t.Output(), nil)),
 		PostLimit: 2,
+		Limiter:   unpacedHosts{},
 	})
 	require.NoError(t, err, "build the lister")
 
@@ -196,3 +197,9 @@ func TestPostWalk_FindsCommunitiesOfLocalPosts(t *testing.T) {
 	assert.Contains(t, second.ActorIDs, newest.APID, "walk from the mark: newest post after the mark")
 	assert.Contains(t, second.ActorIDs, plain.APID, "walk from the mark: the featured post's community")
 }
+
+// unpacedHosts is a HostLimiter that never waits: the post walk sends no by-id
+// requests.
+type unpacedHosts struct{}
+
+func (unpacedHosts) WaitForHost(ctx context.Context, _ string) error { return ctx.Err() }

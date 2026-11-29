@@ -35,7 +35,16 @@ func requirePosition(t *testing.T, want, got ListingPosition) {
 	require.Equal(t, want.Sort, got.Sort, "next sort, in %+v", got)
 	require.Equal(t, want.Page, got.Page, "next page, in %+v", got)
 	require.True(t, want.Boundary.Equal(got.Boundary), "next boundary: want %s, got %s", want.Boundary, got.Boundary)
+	require.Equal(t, want.BoundaryID, got.BoundaryID, "next boundary id, in %+v", got)
 }
+
+// permitAllLimiter is a HostLimiter that never waits.
+type permitAllLimiter struct{}
+
+func (permitAllLimiter) WaitForHost(ctx context.Context, _ string) error { return ctx.Err() }
+
+// noWait is an IDWalkWait that returns at once.
+func noWait(ctx context.Context, _ time.Duration) error { return ctx.Err() }
 
 // newFixtureLister is a real lister over the fixture. Its log lines are JSON,
 // so a test can read their level and attributes.
@@ -45,11 +54,21 @@ func newFixtureLister(t *testing.T, fixture *lemmyFixture, maxPages int) (*Lemmy
 }
 
 // newFixtureListerWith is newFixtureLister with the caps and page size a test
-// sets in options; the client, scheme, user agent and logger are the fixture's.
+// sets in options; the scheme, user agent and logger are the fixture's. The
+// client is the fixture's unless options sets one, and an unset Limiter or
+// IDWalkWait never waits.
 func newFixtureListerWith(t *testing.T, fixture *lemmyFixture, options LemmyListerOptions) (*LemmyLister, *syncBuffer) {
 	t.Helper()
 	logs := &syncBuffer{}
-	options.Client = fixture.client()
+	if options.Client == nil {
+		options.Client = fixture.client()
+	}
+	if options.Limiter == nil {
+		options.Limiter = permitAllLimiter{}
+	}
+	if options.IDWalkWait == nil {
+		options.IDWalkWait = noWait
+	}
 	options.Scheme = "https"
 	options.UserAgent = listingUserAgent
 	options.Logger = slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -85,8 +104,14 @@ func listingLogMentions(t *testing.T, logs *syncBuffer, level, text string) bool
 }
 
 func TestNewLemmyLister_RejectsNilClient(t *testing.T) {
-	_, err := NewLemmyLister(LemmyListerOptions{Scheme: "https", UserAgent: listingUserAgent})
+	_, err := NewLemmyLister(LemmyListerOptions{Scheme: "https", UserAgent: listingUserAgent, Limiter: permitAllLimiter{}})
 	require.Error(t, err)
+	assert.True(t, errors.IsValidation(err), "got %v", err)
+}
+
+func TestNewLemmyLister_RejectsNilLimiter(t *testing.T) {
+	_, err := NewLemmyLister(LemmyListerOptions{Client: http.DefaultClient, Scheme: "https", UserAgent: listingUserAgent})
+	require.Error(t, err, "a lister with no limiter could walk ids unpaced")
 	assert.True(t, errors.IsValidation(err), "got %v", err)
 }
 
@@ -133,7 +158,7 @@ func TestLemmyLister_UsesTheConfiguredScheme(t *testing.T) {
 	fixture.add("lemmy", lemmyCommunity{name: "plain", actorID: "http://lemmy/c/plain"})
 	lister, err := NewLemmyLister(LemmyListerOptions{
 		Client: fixture.client(), Scheme: "http", UserAgent: listingUserAgent,
-		Logger: slog.New(slog.DiscardHandler),
+		Logger: slog.New(slog.DiscardHandler), Limiter: permitAllLimiter{},
 	})
 	require.NoError(t, err)
 
@@ -327,6 +352,29 @@ func TestLemmyLister_FailedReadReturnsWhatItHas(t *testing.T) {
 			wantIDs: lemmyActorIDs(lemmyFixtureHost, 131, 180), wantNext: newPosition(3, boundary),
 		},
 		{
+			// A gap is computed from the ids, so a result without a positive id
+			// fails the read like one without a published time.
+			name: "result with no id", start: oldPosition(1),
+			inject:   serveBody(3, `{"communities":[{"community":{"name":"a","actor_id":"https://lemmy.world/c/a","published":"2024-01-01T00:00:00Z"}}]}`),
+			wantSort: "Old", wantPages: []int{1, 2, 3},
+			wantIDs: lemmyActorIDs(lemmyFixtureHost, 1, 100), wantNext: oldPosition(3),
+		},
+		{
+			name: "result with a zero id", start: oldPosition(1),
+			inject:   serveBody(3, `{"communities":[{"community":{"id":0,"name":"a","actor_id":"https://lemmy.world/c/a","published":"2024-01-01T00:00:00Z"}}]}`),
+			wantSort: "Old", wantPages: []int{1, 2, 3},
+			wantIDs: lemmyActorIDs(lemmyFixtureHost, 1, 100), wantNext: oldPosition(3),
+		},
+		{
+			name: "result with a negative id in sort=New", start: newPosition(2, boundary),
+			inject: func(fixture *lemmyFixture) {
+				fixture.servePageBody(lemmyFixtureHost, "New", 3,
+					`{"communities":[{"community":{"id":-7,"name":"a","actor_id":"https://lemmy.world/c/a","published":"2024-01-01T00:00:00Z"}}]}`)
+			},
+			wantSort: "New", wantPages: []int{2, 3},
+			wantIDs: lemmyActorIDs(lemmyFixtureHost, 131, 180), wantNext: newPosition(3, boundary),
+		},
+		{
 			name: "more results than a page holds", start: oldPosition(1),
 			inject: func(fixture *lemmyFixture) {
 				fixture.servePageBody(lemmyFixtureHost, "Old", 3,
@@ -434,7 +482,9 @@ func TestLemmyLister_DroppedLastResultStillSetsTheBoundary(t *testing.T) {
 
 	assert.ElementsMatch(t, lemmyActorIDs(lemmyFixtureHost, 4951, 4999), listing.ActorIDs)
 	require.NoError(t, listing.Err)
-	requirePosition(t, newPosition(1, lemmyPublishedAt(5000)), listing.Next)
+	want := newPosition(1, lemmyPublishedAt(5000))
+	want.BoundaryID = 5000
+	requirePosition(t, want, listing.Next)
 }
 
 func TestLemmyLister_WalksBothEndsOfTheList(t *testing.T) {
@@ -528,4 +578,93 @@ func TestLemmyLister_FlagsNSFWCommunities(t *testing.T) {
 	assert.ElementsMatch(t, []string{"https://lemmy.world/c/plain", "https://lemmy.world/c/flagged"}, listing.ActorIDs)
 	assert.True(t, listing.NSFW["https://lemmy.world/c/flagged"], "the nsfw:true community is flagged")
 	assert.False(t, listing.NSFW["https://lemmy.world/c/plain"], "the nsfw:false community is not flagged")
+}
+
+// TestLemmyLister_ReachedLimitReportsTheIDGap: a listing that reaches the limit
+// names the community ids strictly between the last result of sort=Old page 100
+// and the last result of sort=New page 100. The fixture serves communities in
+// published order, ordinal 1 first.
+func TestLemmyLister_ReachedLimitReportsTheIDGap(t *testing.T) {
+	sequential := func(count int) func(*lemmyFixture) {
+		return func(fixture *lemmyFixture) { fixture.addCommunities(lemmyFixtureHost, count) }
+	}
+	for _, tc := range []struct {
+		name           string
+		setup          func(*lemmyFixture)
+		maxPages       int
+		wantBoundaryID int64
+		wantReached    bool
+		wantGapStart   int64
+		wantGapEnd     int64
+	}{
+		{
+			// sort=Old page 100 ends at id 5000, sort=New page 100 at id 5002.
+			name: "10,001 sequential ids leave one id", setup: sequential(10001),
+			wantBoundaryID: 5000, wantReached: true, wantGapStart: 5001, wantGapEnd: 5001,
+		},
+		{
+			name: "10,001 at a cap of 30 keeps the boundary id across reads", setup: sequential(10001), maxPages: 30,
+			wantBoundaryID: 5000, wantReached: true, wantGapStart: 5001, wantGapEnd: 5001,
+		},
+		{
+			// The two ends are ids 5000 and 5001: nothing lies between them.
+			name: "exactly 10,000 leave an empty range", setup: sequential(10000),
+			wantBoundaryID: 5000, wantReached: true, wantGapStart: 5001, wantGapEnd: 5000,
+		},
+		{
+			// Ordinals 5000, 5001 and 5002 hold ids 7000, 7005 and 7010.
+			name: "sparse ids", setup: func(fixture *lemmyFixture) {
+				fixture.addCommunities(lemmyFixtureHost, 4999)
+				fixture.add(lemmyFixtureHost, lemmyCommunity{id: 7000})
+				fixture.add(lemmyFixtureHost, lemmyCommunity{id: 7005})
+				fixture.add(lemmyFixtureHost, lemmyCommunity{id: 7010})
+				fixture.addCommunities(lemmyFixtureHost, 4999)
+			},
+			wantBoundaryID: 7000, wantReached: true, wantGapStart: 7001, wantGapEnd: 7009,
+		},
+		{
+			// Ordinal n holds id 20000-n: sort=Old page 100 ends at id 15000 and
+			// sort=New page 100 at id 14998.
+			name: "ids falling with creation still give the ids between", setup: func(fixture *lemmyFixture) {
+				for ordinal := int64(1); ordinal <= 10001; ordinal++ {
+					fixture.add(lemmyFixtureHost, lemmyCommunity{id: 20000 - ordinal})
+				}
+			},
+			wantBoundaryID: 15000, wantReached: true, wantGapStart: 14999, wantGapEnd: 14999,
+		},
+		{
+			name: "9,999 meet on sort=New page 100 and report no gap", setup: sequential(9999),
+			wantBoundaryID: 5000,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newLemmyFixture(t)
+			tc.setup(fixture)
+			lister, _ := newFixtureLister(t, fixture, tc.maxPages)
+			ctx := context.Background()
+
+			listing := lister.ListCommunities(ctx, lemmyFixtureHost, oldPosition(100))
+			require.NoError(t, listing.Err)
+			want := newPosition(1, lemmyPublishedAt(5000))
+			want.BoundaryID = tc.wantBoundaryID
+			requirePosition(t, want, listing.Next)
+			assert.Zero(t, listing.GapStartID, "the sort=Old read reports no gap")
+			assert.Zero(t, listing.GapEndID, "the sort=Old read reports no gap")
+
+			for range 10 {
+				listing = lister.ListCommunities(ctx, lemmyFixtureHost, listing.Next)
+				require.NoError(t, listing.Err)
+				if listing.Next.Sort == "Old" && listing.Next.Page == 1 {
+					break
+				}
+				assert.Equal(t, tc.wantBoundaryID, listing.Next.BoundaryID, "a capped sort=New read keeps the boundary id")
+				assert.Zero(t, listing.GapStartID, "a read that has not reached the limit reports no gap")
+				assert.Zero(t, listing.GapEndID, "a read that has not reached the limit reports no gap")
+			}
+			requirePosition(t, oldPosition(1), listing.Next)
+			assert.Equal(t, tc.wantReached, listing.ReachedLimit)
+			assert.Equal(t, tc.wantGapStart, listing.GapStartID, "gap start")
+			assert.Equal(t, tc.wantGapEnd, listing.GapEndID, "gap end")
+		})
+	}
 }

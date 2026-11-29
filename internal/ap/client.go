@@ -1547,6 +1547,21 @@ func (c *Client) checkRedirectScheme(from, to *url.URL) error {
 	return nil
 }
 
+// WaitForHost validates rawURL against the egress guard and waits on the
+// per-host rate limit for its host, spending the same tokens as a fetch. The
+// limiter refuses a wait that would pass ctx's deadline before the deadline
+// arrives, so that refusal also names context.DeadlineExceeded.
+func (c *Client) WaitForHost(ctx context.Context, rawURL string) error {
+	err := c.waitForHost(ctx, rawURL)
+	if err == nil || ctx.Err() != nil || !stderrors.Is(err, ErrRateLimitWait) {
+		return err
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return fmt.Errorf("%w: %w", err, context.DeadlineExceeded)
+	}
+	return err
+}
+
 // waitForHost validates the URL against the egress guard (scheme, userinfo,
 // IP literals) and applies the per-host rate limit. The resolved-IP guard
 // runs later at dial time (defeating DNS rebinding).

@@ -35,7 +35,10 @@
 # community is found by either. Both reads are anonymous, so they never return
 # hidden communities. The listing reaches about 10,000 communities a host, and
 # the post walk finds a community past that once a local post in it is read.
-# Put a wanted community neither finds under `communities`. Removing an
+# Past the limit an id walk reads only the ids between the two ends and holds
+# the communities it finds; once the walk is completed, `release_id_walk: true`
+# on the entry follows them after an NSFW review. Put a wanted community none of
+# these finds under `communities`. Removing an
 # instances entry unfollows that host's
 # communities that `communities` does not name; already-bridged records are
 # kept. See docs/ADMIN_API.md, "Instance entries" and "Listing limit".

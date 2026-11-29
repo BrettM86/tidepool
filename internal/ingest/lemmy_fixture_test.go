@@ -28,6 +28,11 @@ const (
 	lemmyFixtureDefaultLimit = 10
 
 	lemmyListPath = "/api/v3/community/list"
+	// lemmyCommunityPath is GetCommunity, read here by id only.
+	lemmyCommunityPath = "/api/v3/community"
+	// lemmyCouldntFindCommunityBody is Lemmy's 400 for an id that names no
+	// community (LemmyErrorType::CouldntFindCommunity).
+	lemmyCouldntFindCommunityBody = `{"error":"couldnt_find_community"}`
 
 	// Lemmy's own 400 bodies, captured from the pinned image. Diesel displays a
 	// QueryBuilderError as its inner message, with no prefix, and Lemmy uses the
@@ -80,13 +85,26 @@ func lemmyActorIDs(host string, first, last int) []string {
 }
 
 // lemmyCommunity is one community a host holds. Any field left zero takes the
-// default for its ordinal, the host's count of communities plus one.
+// default for its ordinal, the host's count of communities plus one; a zero id
+// takes the host's last id plus one, so ids rise with creation as Lemmy's serial
+// ids do, and a test can set one to leave a gap.
 type lemmyCommunity struct {
+	id        int64
 	name      string
+	title     string
 	actorID   string
 	published time.Time
 	// nsfw is the community's own NSFW flag, community.nsfw in the listing.
 	nsfw bool
+	// remote marks a community another instance owns (community.local false),
+	// and deleted and removed its own flags. The type_=Local list leaves all
+	// three out; the by-id read serves them.
+	remote  bool
+	deleted bool
+	removed bool
+	// hidden is community.hidden: Lemmy's list leaves a hidden community out,
+	// and the by-id read serves it.
+	hidden bool
 }
 
 // lemmyPost is one local post a host holds, in a community that is local, not
@@ -157,6 +175,8 @@ type lemmyFixture struct {
 	hosts              map[string][]lemmyCommunity
 	injections         map[lemmyPageKey]lemmyPageInjection
 	requests           []lemmyListRequest
+	idInjections       map[lemmyIDKey]lemmyPageInjection
+	idRequests         []lemmyListRequest
 	posts              map[string][]lemmyPost
 	postInjections     map[lemmyPostKey]lemmyPageInjection
 	postRequests       []lemmyListRequest
@@ -170,6 +190,7 @@ func newLemmyFixture(t testing.TB) *lemmyFixture {
 		t:              t,
 		hosts:          map[string][]lemmyCommunity{},
 		injections:     map[lemmyPageKey]lemmyPageInjection{},
+		idInjections:   map[lemmyIDKey]lemmyPageInjection{},
 		posts:          map[string][]lemmyPost{},
 		postInjections: map[lemmyPostKey]lemmyPageInjection{},
 	}
@@ -205,8 +226,17 @@ func (f *lemmyFixture) add(host string, community lemmyCommunity) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 	ordinal := len(f.hosts[host]) + 1
+	if community.id == 0 {
+		community.id = 1
+		if held := f.hosts[host]; len(held) > 0 {
+			community.id = held[len(held)-1].id + 1
+		}
+	}
 	if community.name == "" {
 		community.name = lemmyCommunityName(ordinal)
+	}
+	if community.title == "" {
+		community.title = community.name
 	}
 	if community.actorID == "" {
 		community.actorID = "https://" + host + "/c/" + community.name
@@ -294,11 +324,59 @@ func (f *lemmyFixture) inject(key lemmyPageKey, injection lemmyPageInjection) {
 	f.injections[key] = injection
 }
 
-// clearInjections puts every page, of both endpoints, back to its real answer.
+// lemmyIDKey names the by-id read of one community id on one host.
+type lemmyIDKey struct {
+	host string
+	id   int64
+}
+
+// failID makes the by-id read of id on host answer status until clearInjections.
+func (f *lemmyFixture) failID(host string, id int64, status int) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	f.idInjections[lemmyIDKey{host, id}] = lemmyPageInjection{status: status}
+}
+
+// serveIDBody makes the by-id read of id on host answer 200 with body until
+// clearInjections.
+func (f *lemmyFixture) serveIDBody(host string, id int64, body string) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	f.idInjections[lemmyIDKey{host, id}] = lemmyPageInjection{body: body}
+}
+
+// idsRequested lists the community ids read by id on host, in arrival order.
+func (f *lemmyFixture) idsRequested(host string) []int64 {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	var ids []int64
+	for _, request := range f.idRequests {
+		if request.host != host {
+			continue
+		}
+		id, err := strconv.ParseInt(request.query.Get("id"), 10, 64)
+		if err != nil {
+			f.t.Errorf("by-id request with id %q", request.query.Get("id"))
+			continue
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// recordedIDs is every by-id request so far, in arrival order.
+func (f *lemmyFixture) recordedIDs() []lemmyListRequest {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	return slices.Clone(f.idRequests)
+}
+
+// clearInjections puts every page, of every endpoint, back to its real answer.
 func (f *lemmyFixture) clearInjections() {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 	f.injections = map[lemmyPageKey]lemmyPageInjection{}
+	f.idInjections = map[lemmyIDKey]lemmyPageInjection{}
 	f.postInjections = map[lemmyPostKey]lemmyPageInjection{}
 }
 
@@ -362,11 +440,15 @@ func (f *lemmyFixture) record(r *http.Request) (int, string) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 	isPostList := r.URL.Path == lemmyPostListPath
+	isByID := r.URL.Path == lemmyCommunityPath
 	var status int
 	var body, refusal string
-	if isPostList {
+	switch {
+	case isPostList:
 		status, body, refusal = f.answerPosts(r)
-	} else {
+	case isByID:
+		status, body, refusal = f.answerID(r)
+	default:
 		status, body, refusal = f.answer(r)
 	}
 	if refusal != "" && r.Header.Get(lemmyProbeHeader) == "" {
@@ -376,9 +458,12 @@ func (f *lemmyFixture) record(r *http.Request) (int, string) {
 		host: r.Host, scheme: r.Header.Get(lemmySchemeHeader), query: r.URL.Query(),
 		userAgent: r.UserAgent(), status: status,
 	}
-	if isPostList {
+	switch {
+	case isPostList:
 		f.postRequests = append(f.postRequests, request)
-	} else {
+	case isByID:
+		f.idRequests = append(f.idRequests, request)
+	default:
 		f.requests = append(f.requests, request)
 	}
 	return status, body
@@ -448,7 +533,7 @@ type lemmyCommunityViewDocument struct {
 }
 
 type lemmyCommunityDocument struct {
-	ID        int    `json:"id"`
+	ID        int64  `json:"id"`
 	Name      string `json:"name"`
 	ActorID   string `json:"actor_id"`
 	Published string `json:"published"`
@@ -458,10 +543,13 @@ type lemmyCommunityDocument struct {
 // page encodes one page of communities in sort order.
 func (f *lemmyFixture) page(communities []lemmyCommunity, sort string, page, limit int) string {
 	ordered := make([]lemmyCommunityViewDocument, 0, len(communities))
-	for index, community := range communities {
+	for _, community := range communities {
+		if community.remote || community.deleted || community.removed || community.hidden {
+			continue // type_=Local, as an anonymous reader sees it.
+		}
 		ordered = append(ordered, lemmyCommunityViewDocument{
 			Community: lemmyCommunityDocument{
-				ID: index + 1, Name: community.name, ActorID: community.actorID,
+				ID: community.id, Name: community.name, ActorID: community.actorID,
 				Published: community.published.UTC().Format(lemmyPublishedFormat), NSFW: community.nsfw,
 			},
 			Subscribed: "NotSubscribed",
@@ -479,6 +567,69 @@ func (f *lemmyFixture) page(communities []lemmyCommunity, sort string, page, lim
 	encoded, err := json.Marshal(map[string]any{"communities": ordered[first:last]})
 	if err != nil {
 		f.t.Errorf("encode a Lemmy page: %v", err) // On the server goroutine: no FailNow.
+	}
+	return string(encoded)
+}
+
+// answerID gives GetCommunity's response for ?id=N, and refusal when Lemmy, or
+// this model of it, would refuse the request. The 200 is Lemmy 0.19's
+// GetCommunityResponse; an id that names no community is Lemmy's 400.
+func (f *lemmyFixture) answerID(r *http.Request) (status int, body, refusal string) {
+	if r.Method != http.MethodGet {
+		return http.StatusNotFound, `{"error":"not_found"}`, "not a GET of the community"
+	}
+	communities, known := f.hosts[r.Host]
+	if !known {
+		return http.StatusNotFound, `{"error":"not_found"}`, "unknown host"
+	}
+	query := r.URL.Query()
+	if len(query) != 1 || !query.Has("id") {
+		return http.StatusBadRequest, `{"error":"invalid_query"}`, "this fixture models only a read by id alone"
+	}
+	id, err := strconv.ParseInt(query.Get("id"), 10, 32)
+	if err != nil {
+		return http.StatusBadRequest, `{"error":"invalid_query"}`, "id is not an integer"
+	}
+	if injection, injected := f.idInjections[lemmyIDKey{r.Host, id}]; injected {
+		if injection.status != 0 {
+			return injection.status, `{"error":"unknown","message":"injected failure"}`, ""
+		}
+		return http.StatusOK, injection.body, ""
+	}
+	index := slices.IndexFunc(communities, func(community lemmyCommunity) bool { return community.id == id })
+	if index < 0 {
+		return http.StatusBadRequest, lemmyCouldntFindCommunityBody, ""
+	}
+	return http.StatusOK, f.communityResponse(communities[index]), ""
+}
+
+// communityResponse encodes a GetCommunityResponse for community.
+func (f *lemmyFixture) communityResponse(community lemmyCommunity) string {
+	published := community.published.UTC().Format(lemmyPublishedFormat)
+	encoded, err := json.Marshal(map[string]any{
+		"community_view": map[string]any{
+			"community": map[string]any{
+				"id": community.id, "name": community.name, "title": community.title,
+				"description": nil, "removed": community.removed, "published": published,
+				"updated": nil, "deleted": community.deleted, "nsfw": community.nsfw,
+				"actor_id": community.actorID, "local": !community.remote, "icon": nil, "banner": nil,
+				"hidden": community.hidden, "posting_restricted_to_mods": false, "instance_id": 1,
+				"visibility": "Public",
+			},
+			"subscribed": "NotSubscribed",
+			"blocked":    false,
+			"counts": map[string]any{
+				"community_id": community.id, "subscribers": 1, "posts": 0, "comments": 0,
+				"published": published, "users_active_day": 0, "users_active_week": 0,
+				"users_active_month": 0, "users_active_half_year": 0, "subscribers_local": 1,
+			},
+			"banned_from_community": false,
+		},
+		"moderators":           []any{},
+		"discussion_languages": []any{},
+	})
+	if err != nil {
+		f.t.Errorf("encode a Lemmy community: %v", err) // On the server goroutine: no FailNow.
 	}
 	return string(encoded)
 }

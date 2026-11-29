@@ -513,6 +513,8 @@ type OutboundActivity struct {
 	// (every image URL served, or the wait budget exhausted). Nil means a
 	// delivery of it still probes its image URLs first.
 	MediaReadyAt *time.Time
+	// ObjectATURI is the at-URI of the native object a Create/Update carries; "" = no linked object.
+	ObjectATURI string
 }
 
 // OutboundDelivery is one delivery attempt of an activity to one inbox (task

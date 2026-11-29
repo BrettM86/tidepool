@@ -135,7 +135,7 @@ Tombstoned repos report `RepoDeactivated` / `active: false` with status
   (`SYNC_RATE_PER_SECOND`, `SYNC_RATE_BURST`). Over the limit returns 429
   `RateLimitExceeded`. `/xrpc/_health` is exempt so container healthchecks do
   not flap.
-- `subscribeRepos` has a concurrent-subscriber cap (`SYNC_MAX_SUBSCRIBERS`).
+- `subscribeRepos` has a concurrent-subscriber cap (`SYNC_MAX_SUBSCRIBERS`) and a per-client-IP cap (`SYNC_MAX_SUBSCRIBERS_PER_IP`).
   Over the cap returns 429 `SubscriberLimitExceeded`.
 - `POST /inbox` is limited per client IP and per verified signer. The branch
   that confirms a self-delete of a tombstoned actor has a much tighter per-IP

@@ -20,7 +20,7 @@ func NewOutboundActivities(db *sql.DB) OutboundActivities {
 }
 
 const outboundActivityColumns = `
-	activity_id, actor_did, kind, payload, parent_at_uri, created_at, media_ready_at`
+	activity_id, actor_did, kind, payload, parent_at_uri, created_at, media_ready_at, object_at_uri`
 
 func (r *postgresOutboundActivities) Insert(ctx context.Context, activity OutboundActivity) (bool, error) {
 	return r.insert(ctx, r.db, activity)
@@ -39,12 +39,12 @@ func (r *postgresOutboundActivities) insert(ctx context.Context, q execer, activ
 	// already hold must never be rewritten under it. inserted reports whether a
 	// fresh row landed (rows affected == 1), never overwriting.
 	query := `
-		INSERT INTO outbound_activities (activity_id, actor_did, kind, payload, parent_at_uri)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO outbound_activities (activity_id, actor_did, kind, payload, parent_at_uri, object_at_uri)
+		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (activity_id) DO NOTHING`
 
 	result, err := q.ExecContext(ctx, query,
-		activity.ActivityID, activity.ActorDID, activity.Kind, activity.Payload, activity.ParentATURI)
+		activity.ActivityID, activity.ActorDID, activity.Kind, activity.Payload, activity.ParentATURI, activity.ObjectATURI)
 	if err != nil {
 		return false, fmt.Errorf("insert outbound_activity %q: %w", activity.ActivityID, err)
 	}
@@ -92,6 +92,7 @@ func scanOutboundActivity(row rowScanner) (*OutboundActivity, error) {
 	err := row.Scan(
 		&activity.ActivityID, &activity.ActorDID, &activity.Kind,
 		&activity.Payload, &activity.ParentATURI, &activity.CreatedAt, &mediaReadyAt,
+		&activity.ObjectATURI,
 	)
 	if err != nil {
 		return nil, err

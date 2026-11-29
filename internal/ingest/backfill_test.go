@@ -695,6 +695,16 @@ func (f actorHostGoneFetcher) FetchActor(ctx context.Context, iri string) (*ap.O
 	return f.Fetcher.FetchActor(ctx, iri)
 }
 
+// FetchActorSameAuthorityReportingHostGone mirrors FetchActor's host-gone
+// injection, since the materializer fetches actor documents with the authority
+// pinned.
+func (f actorHostGoneFetcher) FetchActorSameAuthorityReportingHostGone(ctx context.Context, iri string) (*ap.Object, error) {
+	if iri == f.goneActorIRI {
+		return nil, hostGoneErr(iri, "lemmy.world")
+	}
+	return f.Fetcher.FetchActorSameAuthorityReportingHostGone(ctx, iri)
+}
+
 // TestBackfillSkipsHostGoneAuthor: an item whose post is reachable but whose
 // author's actor document lives on a host-gone host, with no prior streak, is
 // deferred under the author's host on the walk that meets it, the same as a

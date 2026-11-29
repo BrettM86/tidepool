@@ -1302,6 +1302,52 @@ func TestFetchObject_GoneHost(t *testing.T) {
 			wantDials:    2,
 		},
 		{
+			// The materializer's actor fetch is pinned like the one above
+			// but must still report a dead instance as host gone, so an
+			// author there defers rather than fails.
+			name:         "host-gone-reporting pinned actor fetch reports nxdomain",
+			dnsError:     &net.DNSError{Err: "no such host", Name: goneHost, IsNotFound: true},
+			fetch:        (*Client).FetchActorSameAuthorityReportingHostGone,
+			iri:          "http://" + goneHost + "/u/alice",
+			wantErr:      true,
+			wantNotFound: false,
+			wantHostGone: true,
+			wantGoneHost: "gone-host.invalid",
+			wantReason:   "dns_not_found",
+			wantDials:    1,
+		},
+		{
+			// Its redirect off the IRI's host is refused before the parked
+			// page is read, so it is not parked_redirect.
+			name: "host-gone-reporting pinned actor fetch refuses an off-host parked redirect",
+			origin: func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "http://"+elsewhereHost+"/parked", http.StatusFound)
+			},
+			elsewhere:    htmlHandler,
+			fetch:        (*Client).FetchActorSameAuthorityReportingHostGone,
+			iri:          "http://" + originHost + "/u/alice",
+			wantErr:      true,
+			wantNotFound: false,
+			wantRequests: map[string]int32{elsewhereHost: 0},
+		},
+		{
+			name: "host-gone-reporting pinned actor fetch reports a same-host redirect to root html",
+			origin: func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/u/alice" {
+					http.Redirect(w, r, "/", http.StatusFound)
+					return
+				}
+				htmlHandler(w, r)
+			},
+			fetch:        (*Client).FetchActorSameAuthorityReportingHostGone,
+			iri:          "http://" + originHost + "/u/alice",
+			wantErr:      true,
+			wantNotFound: false,
+			wantHostGone: true,
+			wantGoneHost: "origin.example",
+			wantReason:   "redirect_to_root",
+		},
+		{
 			// A proxy whose own name does not resolve says nothing about the
 			// fetched host.
 			name:         "nxdomain for a different host than the iri stays retryable",
@@ -2167,6 +2213,30 @@ func TestUnreachableHostCache(t *testing.T) {
 				assert.False(t, stderrors.Is(err, ErrCachedHostVerdict), "no cached verdict for %s", tt.wantReason)
 			})
 		}
+	})
+
+	t.Run("the host-gone-reporting pinned actor fetch reads and seeds the cache", func(t *testing.T) {
+		client, transport, script := newHostScriptClient(t)
+		script.set("x.example", refusedDial)
+		ctx := WithUnreachableHostCache(context.Background())
+
+		_, err := client.FetchActorSameAuthorityReportingHostGone(ctx, "https://x.example/u/alice")
+		assert.True(t, errors.IsHostGone(err), "errors.IsHostGone(%v)", err)
+		reason, _ := errors.HostGoneReason(err)
+		assert.Equal(t, "connection_refused", reason, "errors.HostGoneReason(%v)", err)
+		assert.False(t, stderrors.Is(err, ErrCachedHostVerdict), "the seeding fetch is a fresh observation")
+		before := requestsTo(transport, "x.example")
+
+		_, err = client.FetchObject(ctx, "https://x.example/post/1")
+		assertCachedVerdict(t, err, "connection_refused")
+		_, err = client.FetchActorSameAuthorityReportingHostGone(ctx, "https://x.example/u/bob")
+		assertCachedVerdict(t, err, "connection_refused")
+		assert.Equal(t, before, requestsTo(transport, "x.example"), "cached fetches make no request to x.example")
+
+		_, err = client.FetchActorSameAuthority(ctx, "https://x.example/u/carol")
+		require.Error(t, err)
+		assert.False(t, errors.IsHostGone(err), "the tombstone-confirmation fetch never reads the cache: %v", err)
+		assert.Equal(t, before+2, requestsTo(transport, "x.example"), "FetchActorSameAuthority makes both attempts")
 	})
 
 	t.Run("a successful media fetch drops the entry", func(t *testing.T) {

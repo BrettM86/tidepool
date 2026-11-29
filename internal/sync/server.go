@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	gosync "sync"
 	"sync/atomic"
 	"time"
 
@@ -63,6 +64,9 @@ const (
 	// Jetstream, debug taps); each one costs a goroutine pair and a DB
 	// cursor, so the cap bounds that multiplication.
 	defaultMaxSubscribers = 100
+	// defaultMaxSubscribersPerIP caps concurrent subscribeRepos connections
+	// from one client IP, so a single source cannot take every global slot.
+	defaultMaxSubscribersPerIP = 4
 )
 
 // HandleResolver resolves a bridged handle to its DID. Satisfied by
@@ -99,6 +103,8 @@ type Server struct {
 	clientIPs      *ratelimit.ClientIPResolver
 	maxSubscribers int64
 	subscribers    atomic.Int64
+	// perIP counts live subscribeRepos connections per client IP.
+	perIP *perIPCounter
 	// refusalLog samples the (otherwise noisy) rate-limit refusal Warn logs.
 	refusalLog *ratelimit.Sampler
 
@@ -140,6 +146,9 @@ type Options struct {
 	RatePerSecond  float64
 	RateBurst      int
 	MaxSubscribers int
+	// MaxSubscribersPerIP caps concurrent subscribeRepos connections per
+	// client IP (SYNC_MAX_SUBSCRIBERS_PER_IP).
+	MaxSubscribersPerIP int
 
 	// ClientIPs resolves the client IP the per-IP bucket keys on; a
 	// nil trusts nobody (keys on the TCP peer).
@@ -201,7 +210,65 @@ func NewServer(opts Options) (*Server, error) {
 	if s.maxSubscribers <= 0 {
 		s.maxSubscribers = defaultMaxSubscribers
 	}
+	maxPerIP := opts.MaxSubscribersPerIP
+	if maxPerIP <= 0 {
+		maxPerIP = defaultMaxSubscribersPerIP
+	}
+	s.perIP = newPerIPCounter(maxPerIP)
 	return s, nil
+}
+
+// perIPCounter counts live subscribeRepos connections per client IP. An
+// entry is deleted when its count returns to 0, so the map holds only IPs
+// with live connections.
+type perIPCounter struct {
+	mu     gosync.Mutex
+	limit  int
+	counts map[string]int
+}
+
+func newPerIPCounter(limit int) *perIPCounter {
+	return &perIPCounter{limit: limit, counts: make(map[string]int)}
+}
+
+// reserve takes a slot for ip and reports whether it was within the limit.
+// It is reserve-then-check: on refusal it rolls back its own increment.
+func (c *perIPCounter) reserve(ip string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.counts[ip]++
+	if c.counts[ip] > c.limit {
+		c.decrementLocked(ip)
+		return false
+	}
+	return true
+}
+
+// release returns a slot taken by a successful reserve.
+func (c *perIPCounter) release(ip string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.decrementLocked(ip)
+}
+
+func (c *perIPCounter) decrementLocked(ip string) {
+	if c.counts[ip] <= 1 {
+		delete(c.counts, ip)
+		return
+	}
+	c.counts[ip]--
+}
+
+func (c *perIPCounter) count(ip string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counts[ip]
+}
+
+func (c *perIPCounter) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.counts)
 }
 
 // Routes mounts the sync surface on a chi router. resolveHandle and

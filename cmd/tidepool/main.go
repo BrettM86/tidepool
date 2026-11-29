@@ -388,16 +388,17 @@ func run(logger *slog.Logger) error {
 	logger.Info("per-IP rate limits: trusted proxy prefixes",
 		"count", len(cfg.TrustedProxyCIDRs), "prefixes", cfg.TrustedProxyCIDRs)
 	syncServer, err := tidepoolsync.NewServer(tidepoolsync.Options{
-		Repo:           repoManager,
-		Broadcaster:    broadcaster,
-		Logger:         logger,
-		Hostname:       cfg.BridgeHostname,
-		ServiceDID:     cfg.BridgeServiceDID,
-		HandleResolver: resolver,
-		RatePerSecond:  float64(cfg.SyncRatePerSecond),
-		RateBurst:      cfg.SyncRateBurst,
-		MaxSubscribers: cfg.SyncMaxSubscribers,
-		ClientIPs:      clientIPs,
+		Repo:                repoManager,
+		Broadcaster:         broadcaster,
+		Logger:              logger,
+		Hostname:            cfg.BridgeHostname,
+		ServiceDID:          cfg.BridgeServiceDID,
+		HandleResolver:      resolver,
+		RatePerSecond:       float64(cfg.SyncRatePerSecond),
+		RateBurst:           cfg.SyncRateBurst,
+		MaxSubscribers:      cfg.SyncMaxSubscribers,
+		MaxSubscribersPerIP: cfg.SyncMaxSubscribersPerIP,
+		ClientIPs:           clientIPs,
 	})
 	if err != nil {
 		return err

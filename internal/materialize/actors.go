@@ -709,19 +709,27 @@ func preferredUsernameFor(groupRef *ap.Object, actor *store.BridgedActor) string
 // On every content path (attributedTo/audience) it MUST be false: those
 // objects are attacker-influenced, and an inline `attributedTo` claiming a
 // victim's id would otherwise mint/materialize a forged profile keyed to
-// that id. Bare/untrusted refs are always fetched fresh by IRI (and
-// FetchObject binds the returned id to the fetch authority).
+// that id. Bare/untrusted refs are always fetched fresh by IRI with
+// FetchActorSameAuthorityReportingHostGone, which refuses redirects off the
+// IRI's authority; the returned id is then bound to the fetch authority.
 func (m *Materializer) actorDoc(ctx context.Context, actorRef *ap.Object, allowEmbedded bool) (*ap.Object, error) {
 	if allowEmbedded && actorRef.IsActor() && actorRef.PreferredUsername != "" {
 		return actorRef, nil
 	}
-	doc, err := m.fetcher.FetchActor(ctx, actorRef.ID)
+	doc, err := m.fetcher.FetchActorSameAuthorityReportingHostGone(ctx, actorRef.ID)
 	if err != nil {
 		if errors.IsTombstoned(err) {
 			return nil, skip(actorRef.ID, "actor is tombstoned upstream")
 		}
 		if errors.IsNotFound(err) {
 			return nil, skip(actorRef.ID, "actor document is unavailable upstream")
+		}
+		// A redirect off the actor's authority (a parked domain, or an open
+		// redirect) is refused by the fetch and is permanent: skip the actor
+		// as for a cross-authority id below.
+		var validation errors.ValidationError
+		if stderrors.As(err, &validation) && validation.Field == "redirect" {
+			return nil, skip(actorRef.ID, "actor fetch redirected off its authority")
 		}
 		return nil, fmt.Errorf("materialize: fetch actor %s: %w", actorRef.ID, err)
 	}

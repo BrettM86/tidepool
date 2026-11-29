@@ -61,10 +61,13 @@ func (s *Server) handleSubscribeRepos(w http.ResponseWriter, r *http.Request) {
 		cursor = &parsed
 	}
 
-	// Connection cap: reserve a slot before upgrading (reserve-then-check,
-	// so concurrent dials cannot all observe "one below the cap" and land
-	// together). Each live connection costs goroutines and a DB cursor;
-	// unbounded subscribers is the cheapest way to sink the bridge.
+	// Connection caps: reserve a global slot and a per-client-IP slot before
+	// upgrading (reserve-then-check, so concurrent dials cannot all observe
+	// "one below the cap" and land together); refusing either rolls back
+	// both. Each live connection costs goroutines and a DB cursor;
+	// unbounded subscribers is the cheapest way to sink the bridge, and the
+	// per-IP cap stops one source from taking every global slot.
+	ip := s.clientIPs.ClientIP(r)
 	if s.subscribers.Add(1) > s.maxSubscribers {
 		s.subscribers.Add(-1)
 		SyncRateLimited.Add(1)
@@ -74,7 +77,17 @@ func (s *Server) handleSubscribeRepos(w http.ResponseWriter, r *http.Request) {
 			"too many concurrent subscribers")
 		return
 	}
+	if !s.perIP.reserve(ip) {
+		s.subscribers.Add(-1)
+		SyncRateLimited.Add(1)
+		s.logger.Warn("subscribeRepos refused: per-IP connection cap reached",
+			"remote", r.RemoteAddr, "max", s.perIP.limit)
+		writeXRPCError(w, http.StatusTooManyRequests, "SubscriberLimitExceeded",
+			"too many concurrent subscribers from this address")
+		return
+	}
 	defer s.subscribers.Add(-1)
+	defer s.perIP.release(ip)
 
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {

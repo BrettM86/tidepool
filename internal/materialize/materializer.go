@@ -172,6 +172,7 @@ func requireSameAuthorityAuthor(obj, authorRef *ap.Object) error {
 type Fetcher interface {
 	FetchObject(ctx context.Context, iri string) (*ap.Object, error)
 	FetchActor(ctx context.Context, iri string) (*ap.Object, error)
+	FetchActorSameAuthorityReportingHostGone(ctx context.Context, iri string) (*ap.Object, error)
 	FetchMedia(ctx context.Context, iri string, maxBytes int64) (data []byte, contentType string, err error)
 }
 

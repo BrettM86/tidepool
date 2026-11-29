@@ -42,7 +42,7 @@ func clearConfigEnv(t *testing.T) {
 		"BRIDGED_VOTE_VERIFY_BATCH",
 		"BLOB_STORE", "BLOB_S3_ENDPOINT", "BLOB_S3_REGION", "BLOB_S3_BUCKET",
 		"BLOB_S3_ACCESS_KEY_ID", "BLOB_S3_SECRET_ACCESS_KEY",
-		"TRUSTED_PROXY_CIDRS", "MAX_MEDIA_DOWNLOAD_BYTES",
+		"TRUSTED_PROXY_CIDRS", "MAX_MEDIA_DOWNLOAD_BYTES", "SYNC_MAX_SUBSCRIBERS_PER_IP",
 	} {
 		t.Setenv(name, "")
 	}
@@ -220,6 +220,39 @@ func TestLoad_MaxMediaDownloadBytes(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.wantBytes, cfg.MaxMediaDownloadBytes)
+		})
+	}
+}
+
+func TestLoad_SyncMaxSubscribersPerIP(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		value     string
+		unset     bool
+		wantMax   int
+		wantError bool
+	}{
+		{name: "unset defaults to 4", unset: true, wantMax: 4},
+		{name: "explicit value", value: "7", wantMax: 7},
+		{name: "zero", value: "0", wantError: true},
+		{name: "negative", value: "-1", wantError: true},
+		{name: "not numeric", value: "abc", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearConfigEnv(t)
+			if tc.unset {
+				require.NoError(t, os.Unsetenv("SYNC_MAX_SUBSCRIBERS_PER_IP"))
+			} else {
+				t.Setenv("SYNC_MAX_SUBSCRIBERS_PER_IP", tc.value)
+			}
+			cfg, err := Load(discardLogger())
+			if tc.wantError {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "SYNC_MAX_SUBSCRIBERS_PER_IP")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantMax, cfg.SyncMaxSubscribersPerIP)
 		})
 	}
 }

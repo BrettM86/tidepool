@@ -315,6 +315,11 @@ func (f *fakeInnerFetcher) FetchActor(_ context.Context, iri string) (*ap.Object
 	return f.obj, f.err
 }
 
+func (f *fakeInnerFetcher) FetchActorSameAuthorityReportingHostGone(_ context.Context, iri string) (*ap.Object, error) {
+	f.calls = append(f.calls, "pinned actor "+iri)
+	return f.obj, f.err
+}
+
 func (f *fakeInnerFetcher) FetchMedia(_ context.Context, iri string, maxBytes int64) ([]byte, string, error) {
 	f.calls = append(f.calls, "media "+iri)
 	return f.media, f.contentType, f.err
@@ -379,6 +384,23 @@ func TestHostHealthFetcher(t *testing.T) {
 			call:        func(f materialize.Fetcher) (*ap.Object, error) { return f.FetchActor(context.Background(), iri) },
 			wantCleared: []string{"revived.example"},
 			wantCall:    "actor " + iri,
+		},
+		{
+			name: "successful FetchActorSameAuthorityReportingHostGone clears the host",
+			call: func(f materialize.Fetcher) (*ap.Object, error) {
+				return f.FetchActorSameAuthorityReportingHostGone(context.Background(), iri)
+			},
+			wantCleared: []string{"revived.example"},
+			wantCall:    "pinned actor " + iri,
+		},
+		{
+			name: "failed FetchActorSameAuthorityReportingHostGone clears nothing",
+			call: func(f materialize.Fetcher) (*ap.Object, error) {
+				return f.FetchActorSameAuthorityReportingHostGone(context.Background(), iri)
+			},
+			innerErr:    fetchErr,
+			wantCleared: nil,
+			wantCall:    "pinned actor " + iri,
 		},
 		{
 			name:        "failed FetchObject clears nothing",

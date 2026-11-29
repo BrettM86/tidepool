@@ -765,3 +765,92 @@ func TestBackfillDeferNamesNoHost(t *testing.T) {
 	assert.Error(t, err, "a deferral whose cause names no host fails")
 	assert.Equal(t, []store.DeferredItem{}, deferredRows(t, h), "no row is stored")
 }
+
+// actorPathFailureTransport is rewriteTransport, except that every request
+// for failingPath on failingHost fails at the transport with failure, the way
+// a dial to a dead server fails, and is counted.
+type actorPathFailureTransport struct {
+	target      string
+	failingHost string
+	failingPath string
+	failure     error
+
+	mu       sync.Mutex
+	attempts int
+}
+
+func (rt *actorPathFailureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Hostname() == rt.failingHost && req.URL.Path == rt.failingPath {
+		rt.mu.Lock()
+		rt.attempts++
+		rt.mu.Unlock()
+		return nil, rt.failure
+	}
+	return rewriteTransport{target: rt.target}.RoundTrip(req)
+}
+
+// TestBackfillDefersUnreachableAuthorWithRealClient is
+// TestBackfillSkipsHostGoneAuthor through the real AP client: the
+// materializer's authority-pinned author fetch fails at the dial with NXDOMAIN
+// or a refused connection, the client classifies it as host gone, and the
+// item is deferred under the author's host, so the walk completes and stamps
+// last_backfill_at.
+func TestBackfillDefersUnreachableAuthorWithRealClient(t *testing.T) {
+	const (
+		goneAuthor     = "https://lemmy.world/u/Aweigh"
+		goneAuthorHost = "lemmy.world"
+	)
+	tests := []struct {
+		name    string
+		failure error
+	}{
+		{name: "nxdomain", failure: noSuchHost(goneAuthorHost)},
+		{name: "connection refused", failure: connectionRefused()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.subscribeTechnology()
+			serveOutboxFixtures(t, h)
+			ctx := context.Background()
+			_, err := h.actors.GetByAPActorID(ctx, goneAuthor)
+			require.True(t, errors.IsNotFound(err), "the author must be unknown so the materializer fetches it")
+
+			transport := &actorPathFailureTransport{
+				target:      h.fixtures.Listener.Addr().String(),
+				failingHost: goneAuthorHost,
+				failingPath: "/u/Aweigh",
+				failure:     tt.failure,
+			}
+			client := ap.NewClient(ap.ClientOptions{
+				HTTPClient:            &http.Client{Transport: transport},
+				Signer:                h.service.Signer(),
+				AllowPrivateAddresses: true,
+				PerHostRPS:            100000,
+				PerHostBurst:          100000,
+				MaxAttempts:           1,
+			})
+			logger := slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			materializerOptions := h.materializerOptions
+			materializerOptions.Fetcher = NewHostHealthFetcher(client, h.materializerOptions.Instances, logger)
+			materializer, err := materialize.New(materializerOptions)
+			require.NoError(t, err)
+			b := newBackfillOver(t, h, materializer, 100)
+			b.now = func() time.Time { return backfillNow }
+
+			community, err := h.communities.GetByAPGroupID(ctx, groupID)
+			require.NoError(t, err)
+			require.NoError(t, b.Run(ctx, community, true), "an author on an unreachable host is deferred, not a run error")
+
+			assert.Positive(t, transport.attempts, "the materializer fetched the author through the real client")
+			_, err = h.objects.GetByAPID(ctx, secondPageID)
+			assert.True(t, errors.IsNotFound(err), "the post whose author's host is unreachable is not materialized")
+			assert.Contains(t, deferredRows(t, h), walkDeferredRows(h, goneAuthorHost, [2]string{secondPageID, "Page"})[0],
+				"the post is deferred under its author's host")
+			community, err = h.communities.GetByAPGroupID(ctx, groupID)
+			require.NoError(t, err)
+			require.NotNil(t, community.LastBackfillAt,
+				"a walk whose only failure is a deferred unreachable author must stamp last_backfill_at")
+		})
+	}
+}

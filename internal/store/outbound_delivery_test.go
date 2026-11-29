@@ -81,7 +81,9 @@ func TestOutboundActivities_InsertIsIdempotentAndImmutable(t *testing.T) {
 	repo := NewOutboundActivities(database)
 	ctx := context.Background()
 
-	inserted, err := repo.Insert(ctx, testActivity())
+	first := testActivity()
+	first.ObjectATURI = "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/social.coves.community.comment/3lzobjlinka1"
+	inserted, err := repo.Insert(ctx, first)
 	require.NoError(t, err, "first insert of %s", delActivityID)
 	assert.True(t, inserted, "a fresh activity id must report inserted=true")
 
@@ -89,6 +91,7 @@ func TestOutboundActivities_InsertIsIdempotentAndImmutable(t *testing.T) {
 	// already hold must NOT be overwritten — ON CONFLICT DO NOTHING.
 	rewrite := testActivity()
 	rewrite.Payload = []byte(`{"type":"Create","object":{"type":"Note","content":"TAMPERED"}}`)
+	rewrite.ObjectATURI = "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/social.coves.community.comment/3lzobjlinkb2"
 	inserted, err = repo.Insert(ctx, rewrite)
 	require.NoError(t, err, "re-insert of an existing activity id is not an error")
 	assert.False(t, inserted,
@@ -104,6 +107,9 @@ func TestOutboundActivities_InsertIsIdempotentAndImmutable(t *testing.T) {
 	assert.Equal(t, "Create", got.Kind)
 	assert.Equal(t, delParentATURI, got.ParentATURI,
 		"the causal dependency rides the activity row")
+	assert.Equal(t, "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/social.coves.community.comment/3lzobjlinka1",
+		got.ObjectATURI,
+		"the object link is written by the first insert and immutable: a re-insert must not rewrite it")
 }
 
 func TestOutboundActivities_GetMissingIsNotFound(t *testing.T) {

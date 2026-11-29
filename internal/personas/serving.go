@@ -134,7 +134,7 @@ func (s *Service) handleObject(w http.ResponseWriter, r *http.Request, rest stri
 		http.NotFound(w, r)
 		return
 	}
-	atURI := "at://" + parts[0] + "/" + parts[1] + "/" + parts[2]
+	atURI := "at://" + rest
 
 	object, err := s.outboundObjects.GetByATURI(r.Context(), atURI)
 	if err != nil {
@@ -172,7 +172,7 @@ func (s *Service) handleObject(w http.ResponseWriter, r *http.Request, rest stri
 		return
 	}
 	if removed {
-		writeObjectTombstone(w, s.userOrigin+objectPathPrefix+rest, formerObjectType(parts[1]))
+		s.writeTakenDownObject(w, rest, parts[1])
 		return
 	}
 
@@ -218,8 +218,52 @@ func (s *Service) handleActivity(w http.ResponseWriter, r *http.Request, hash st
 		http.Error(w, "gone", http.StatusGone)
 		return
 	}
+	if activity.ObjectATURI != "" && !s.serveLinkedObjectGone(w, r, activity.ObjectATURI) {
+		return
+	}
 	w.Header().Set("Content-Type", ap.ContentTypeActivityJSON)
 	_, _ = w.Write(activity.Payload)
+}
+
+// serveLinkedObjectGone answers for a Create/Update whose linked object was
+// deleted (plain 410) or taken down (the same Tombstone GET /ap/object serves),
+// and reports whether the caller should go on to serve the payload. A missing
+// object row is not a deletion: the activity predates or bypassed mapping.
+func (s *Service) serveLinkedObjectGone(w http.ResponseWriter, r *http.Request, objectATURI string) bool {
+	object, err := s.outboundObjects.GetByATURI(r.Context(), objectATURI)
+	if err != nil {
+		if errors.IsNotFound(err) {
+			return true
+		}
+		s.writeStoreError(w, r, err)
+		return false
+	}
+	if object.IsTombstoned() {
+		http.Error(w, "gone", http.StatusGone)
+		return false
+	}
+	removed, err := s.outboundTakedowns.IsRemoved(r.Context(), objectATURI)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return false
+	}
+	if removed {
+		rest := strings.TrimPrefix(objectATURI, "at://")
+		collection := ""
+		if parts := strings.SplitN(rest, "/", 3); len(parts) == 3 {
+			collection = parts[1]
+		}
+		s.writeTakenDownObject(w, rest, collection)
+		return false
+	}
+	return true
+}
+
+// writeTakenDownObject writes the AS2 Tombstone for the object at
+// did/collection/rkey (rest), shared by the object and activity surfaces so a
+// peer sees the identical document from either URL.
+func (s *Service) writeTakenDownObject(w http.ResponseWriter, rest, collection string) {
+	writeObjectTombstone(w, s.userOrigin+objectPathPrefix+rest, formerObjectType(collection))
 }
 
 // authorWithdrawn reports whether the actor owning a served object or activity

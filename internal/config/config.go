@@ -280,6 +280,9 @@ type Config struct {
 	SyncRatePerSecond  int
 	SyncRateBurst      int
 	SyncMaxSubscribers int
+	// SyncMaxSubscribersPerIP caps concurrent subscribeRepos connections per
+	// client IP (SYNC_MAX_SUBSCRIBERS_PER_IP, 4).
+	SyncMaxSubscribersPerIP int
 	// StatsRefreshInterval is how often the bridged-vote-stats refresher
 	// sweeps vote_aggregates and folds changed counts onto the materialized
 	// post/comment records' bridgedStats field (STATS_REFRESH_INTERVAL, a Go
@@ -826,6 +829,10 @@ func Load(logger *slog.Logger) (*Config, error) {
 		return nil, err
 	}
 	cfg.SyncMaxSubscribers, err = intVar(logger, "SYNC_MAX_SUBSCRIBERS", 100)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SyncMaxSubscribersPerIP, err = intVar(logger, "SYNC_MAX_SUBSCRIBERS_PER_IP", 4)
 	if err != nil {
 		return nil, err
 	}

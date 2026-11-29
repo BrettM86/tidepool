@@ -44,18 +44,24 @@ func (r *fakeInboxResolver) ResolveInbox(_ context.Context, communityAPID string
 // off of (actorDID -> attributedTo single string).
 func seedEnqueuerActor(t *testing.T, conn *sql.DB) string {
 	t.Helper()
-	actorID := outUserOrigin + "/ap/actor/" + outCommenterDID
+	return seedEnqueuerPerson(t, conn, outCommenterDID, "alice")
+}
+
+// seedEnqueuerPerson writes the ap_actors row for one Person persona.
+func seedEnqueuerPerson(t *testing.T, conn *sql.DB, did, localPart string) string {
+	t.Helper()
+	actorID := outUserOrigin + "/ap/actor/" + did
 	_, err := store.NewAPActors(conn).Create(context.Background(), store.APActor{
-		DID:              outCommenterDID,
+		DID:              did,
 		Kind:             store.ActorTypePerson,
 		ActorID:          actorID,
 		NormalizedOrigin: "coves.social",
-		LocalPart:        "alice",
+		LocalPart:        localPart,
 		RSAKeySealed:     []byte("sealed-key-bytes"),
 		RSAKeyVersion:    1,
 		PublicKeyPEM:     "-----BEGIN PUBLIC KEY-----\nstub\n-----END PUBLIC KEY-----\n",
 	})
-	require.NoError(t, err, "seed ap_actors row for the commenter")
+	require.NoError(t, err, "seed ap_actors row for %s", did)
 	return actorID
 }
 
@@ -189,6 +195,75 @@ func TestEnqueuer_InboxResolutionFailureRollsBack(t *testing.T) {
 
 	assert.Zero(t, count(t, conn, "outbound_activities"), "a failed enqueue leaves no partial rows")
 	assert.Zero(t, count(t, conn, "outbound_deliveries"))
+}
+
+// TestEnqueuer_StoresTheObjectLinkOnlyForCreateAndUpdate: a translated Create
+// or Update records the at-URI of the native object it carries, so the activity
+// URL can tell when that object is deleted or taken down; every other kind
+// records no link.
+func TestEnqueuer_StoresTheObjectLinkOnlyForCreateAndUpdate(t *testing.T) {
+	conn := enqueuerTestDB(t)
+	ctx := context.Background()
+	seedEnqueuerActor(t, conn)
+	seedEnqueuerPerson(t, conn, pageAuthorDID, "bob")
+	enq := newTestEnqueuer(t, conn, &fakeInboxResolver{inbox: outSharedInbox})
+
+	rows := []struct {
+		name            string
+		actorDID        string
+		parentATURI     string
+		intent          consume.Intent
+		wantKind        string
+		wantObjectATURI string
+	}{
+		{
+			name:            "post Create links the post",
+			actorDID:        pageAuthorDID,
+			intent:          updatedPostIntent(t, "create", tidAt100500, timeUsAt111111),
+			wantKind:        "Create",
+			wantObjectATURI: "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/social.coves.community.postv2/3lzpost22222aa",
+		},
+		{
+			name:            "post edit Update links the post",
+			actorDID:        pageAuthorDID,
+			intent:          updatedPostIntent(t, "update", tidAt100500p1, timeUsAt111111),
+			wantKind:        "Update",
+			wantObjectATURI: "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/social.coves.community.postv2/3lzpost22222aa",
+		},
+		{
+			name:            "comment Create links the comment, not its parent",
+			actorDID:        outCommenterDID,
+			parentATURI:     "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/social.coves.community.postv2/3lzroot2222aa",
+			intent:          commentEnqueueIntent(t),
+			wantKind:        "Create",
+			wantObjectATURI: "at://did:plc:7iza6de2dwap2sbkpav7c6c6/social.coves.community.comment/3lzcmnt3333bb",
+		},
+		{
+			name:            "post author Delete links nothing",
+			actorDID:        pageAuthorDID,
+			intent:          updatedPostIntent(t, "delete", tidAt100500p1, timeUsAt111111),
+			wantKind:        "Delete",
+			wantObjectATURI: "",
+		},
+	}
+	for _, row := range rows {
+		tx, err := conn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		require.NoError(t, enq.EnqueueActivity(ctx, tx, row.actorDID, outCommunityAPID, row.parentATURI, row.intent),
+			"%s: enqueue", row.name)
+		require.NoError(t, tx.Commit())
+	}
+
+	activities := store.NewOutboundActivities(conn)
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			activity, err := activities.Get(ctx, row.intent.ActivityID())
+			require.NoError(t, err)
+			require.NotNil(t, activity)
+			require.Equal(t, row.wantKind, activity.Kind)
+			assert.Equal(t, row.wantObjectATURI, activity.ObjectATURI)
+		})
+	}
 }
 
 func count(t *testing.T, conn *sql.DB, table string) int {

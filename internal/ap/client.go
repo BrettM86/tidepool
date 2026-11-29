@@ -103,7 +103,8 @@ type unreachableHostCache struct {
 
 // WithUnreachableHostCache returns ctx carrying a fresh per-walk
 // unreachable-host cache. Object fetches (FetchObject, FetchActor,
-// FetchCollection and its pages) made with the returned ctx, or one derived
+// FetchActorSameAuthorityReportingHostGone, FetchCollection and its pages)
+// made with the returned ctx, or one derived
 // from it, record connection-level host-gone verdicts (DNS, connect timeout,
 // refused, reset, no route, TLS) and answer later fetches to that host from
 // the cache, without network or rate-limiter work, with the same verdict
@@ -556,8 +557,10 @@ func guardedTransport(base http.RoundTripper, guard *egressGuard) http.RoundTrip
 //   - any other 2xx non-JSON page → NonJSONResponseError;
 //   - a body over ParseObject's shape caps → ErrPayloadShape, which
 //     errors.IsValidation (deterministic, so terminal: never re-fetch);
-//   - the IsHostGone cases apply to FetchObject, FetchActor and
-//     FetchCollection (its pages go through FetchObject) only, not to
+//   - the IsHostGone cases apply to FetchObject, FetchActor,
+//     FetchActorSameAuthorityReportingHostGone (every case but
+//     parked_redirect, whose off-host hop it refuses) and FetchCollection
+//     (its pages go through FetchObject) only, not to the other
 //     pinned-authority fetches or WebFinger. They are not IsNotFound. Backfill
 //     decides whether a gone host is a skip, and the inbox queue defers the
 //     event's content;
@@ -572,7 +575,7 @@ func (c *Client) FetchObject(ctx context.Context, iri string) (*Object, error) {
 // redirect policy — see fetchMode).
 func (c *Client) fetchObject(ctx context.Context, iri string, mode fetchMode) (*Object, error) {
 	var cache *unreachableHostCache
-	if mode == fetchModeObject && iriOnDefaultPort(iri) {
+	if mode.reportsHostGone() && iriOnDefaultPort(iri) {
 		// A verdict is about the host's default port: a fetch on another
 		// port neither consults, records nor drops it.
 		cache = unreachableHostCacheFrom(ctx)
@@ -630,15 +633,26 @@ func (c *Client) FetchActor(ctx context.Context, iri string) (*Object, error) {
 
 // FetchActorSameAuthority is FetchActor with the redirect authority pinned to
 // the requested IRI: any redirect hop whose target does not share the IRI's
-// scheme+host fails the fetch with errors.IsValidation. The inbox's tombstone
-// confirmation (ingest.tombstonedSelfDelete) uses it because that fetch is an
-// authorization decision about the IRI's own origin — a compromised or
+// scheme+host fails the fetch with errors.IsValidation. Key resolution, the
+// materializer's actor fetches and the inbox's tombstone confirmation
+// (ingest.tombstonedSelfDelete) use it because each is an authorization
+// decision about the IRI's own origin — a compromised or
 // open-redirecting origin must not be able to bounce the confirmation to an
 // attacker host that serves 410. Same-authority redirects (a path move within
 // the origin) are still followed; ordinary fetches keep the permissive
 // redirect behavior.
 func (c *Client) FetchActorSameAuthority(ctx context.Context, iri string) (*Object, error) {
 	return c.fetchActor(ctx, iri, fetchModeObjectPinnedAuthority)
+}
+
+// FetchActorSameAuthorityReportingHostGone is FetchActorSameAuthority for the
+// materializer's actor fetches: redirects off the IRI's authority are refused
+// the same way, and a failure while every hop is on the IRI's host is
+// classified as errors.IsHostGone and uses the WithUnreachableHostCache verdict
+// cache as in FetchActor, so an author on a dead instance defers rather than
+// fails. The parked_redirect case cannot arise: its off-host hop is refused.
+func (c *Client) FetchActorSameAuthorityReportingHostGone(ctx context.Context, iri string) (*Object, error) {
+	return c.fetchActor(ctx, iri, fetchModeActorPinnedAuthority)
 }
 
 // fetchActor is FetchActor parameterized by fetch mode.
@@ -1012,9 +1026,10 @@ func (c *Client) resolveKeyUncached(ctx context.Context, keyID string) (*rsa.Pub
 	// to the same authority as this fetch URL — otherwise a malicious host at
 	// https://evil.example/spoof could serve an actor document claiming
 	// id=https://lemmy.world/u/alice and we would attribute the signature to
-	// alice.
+	// alice. The fetch pins redirects to the keyId's authority, so an open
+	// redirect on that host cannot hand us a document served elsewhere.
 	fetchURL := ActorIDFromKeyID(keyID)
-	actor, err := c.FetchActor(ctx, fetchURL)
+	actor, err := c.FetchActorSameAuthority(ctx, fetchURL)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1030,14 +1045,15 @@ func (c *Client) resolveKeyUncached(ctx context.Context, keyID string) (*rsa.Pub
 		return nil, "", SignatureError{Reason: fmt.Sprintf(
 			"actor id %q is not on the same authority as key id %q", actor.ID, keyID)}
 	}
-	// If the actor names its key, it must be the one we were asked for —
-	// otherwise any actor could satisfy any keyId.
-	if actor.PublicKey.ID != "" && actor.PublicKey.ID != keyID {
+	// The actor must name its key, and it must be the one we were asked for —
+	// otherwise any actor could satisfy any keyId. A missing id is rejected.
+	if actor.PublicKey.ID != keyID {
 		return nil, "", SignatureError{Reason: fmt.Sprintf(
 			"actor %s publishes key %q, not %q", actor.ID, actor.PublicKey.ID, keyID)}
 	}
-	// When the key names its owner, it must be the actor that published it.
-	if actor.PublicKey.Owner != "" && actor.PublicKey.Owner != actor.ID {
+	// The key must name its owner, and it must be the actor that published
+	// it. A missing owner is rejected.
+	if actor.PublicKey.Owner != actor.ID {
 		return nil, "", SignatureError{Reason: fmt.Sprintf(
 			"key %q claims owner %q but is published by %q", keyID, actor.PublicKey.Owner, actor.ID)}
 	}
@@ -1176,7 +1192,24 @@ const (
 	// rejects any redirect hop leaving the original IRI's scheme+host (see
 	// FetchActorSameAuthority, FetchObjectSameAuthority).
 	fetchModeObjectPinnedAuthority
+	// fetchModeActorPinnedAuthority is fetchModeObjectPinnedAuthority that
+	// also classifies host-gone failures and uses the unreachable-host cache
+	// like fetchModeObject (see FetchActorSameAuthorityReportingHostGone).
+	fetchModeActorPinnedAuthority
 )
+
+// reportsHostGone reports whether mode classifies failures attributable to
+// the IRI's own host as errors.HostGoneError and uses the unreachable-host
+// cache.
+func (mode fetchMode) reportsHostGone() bool {
+	return mode == fetchModeObject || mode == fetchModeActorPinnedAuthority
+}
+
+// pinsAuthority reports whether mode refuses redirects off the IRI's
+// authority.
+func (mode fetchMode) pinsAuthority() bool {
+	return mode == fetchModeObjectPinnedAuthority || mode == fetchModeActorPinnedAuthority
+}
 
 // get performs a signed GET with retries, redirects, rate limiting, and the
 // response-size cap, returning the response body. A failure getOnce
@@ -1249,7 +1282,7 @@ func (c *Client) getOnce(ctx context.Context, iri string, mode fetchMode) (body 
 	// was on the IRI's own host.
 	onIRIHost := true
 	attributable := func(reason string) string {
-		if mode == fetchModeObject && onIRIHost {
+		if mode.reportsHostGone() && onIRIHost {
 			return reason
 		}
 		return ""
@@ -1331,7 +1364,7 @@ func (c *Client) getOnce(ctx context.Context, iri string, mode fetchMode) (body 
 			if err := c.checkRedirectScheme(req.URL, resolved); err != nil {
 				return nil, false, fmt.Errorf("ap: GET %s: %w", target, err)
 			}
-			if mode == fetchModeObjectPinnedAuthority && !sameAuthority(iri, resolved.String()) {
+			if mode.pinsAuthority() && !sameAuthority(iri, resolved.String()) {
 				// The pinned-authority modes exist for fetches whose RESULT is
 				// an authorization statement about iri's own origin; a hop off
 				// that origin is a definitive (non-retryable) refusal, not a

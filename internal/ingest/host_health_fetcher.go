@@ -20,10 +20,11 @@ type hostHealthFetcher struct {
 	logger    *slog.Logger
 }
 
-// NewHostHealthFetcher wraps inner so a successful FetchObject or FetchActor
-// clears the fetched IRI's host-gone streak (keyed by ap.HostKey) and, when a
-// streak was cleared, pulls that host's deferred backfill items forward. Results and errors pass
-// through unchanged; a failing clear is logged, never returned. FetchMedia
+// NewHostHealthFetcher wraps inner so a successful FetchObject, FetchActor or
+// FetchActorSameAuthorityReportingHostGone clears the fetched IRI's host-gone
+// streak (keyed by ap.HostKey) and, when a streak was cleared, pulls that
+// host's deferred backfill items forward. Results and errors pass through
+// unchanged; a failing clear is logged, never returned. FetchMedia
 // passes through untouched.
 func NewHostHealthFetcher(inner materialize.Fetcher, instances store.HostGoneStreaks, logger *slog.Logger) materialize.Fetcher {
 	return &hostHealthFetcher{Fetcher: inner, instances: instances, logger: logger}
@@ -39,6 +40,14 @@ func (f *hostHealthFetcher) FetchObject(ctx context.Context, iri string) (*ap.Ob
 
 func (f *hostHealthFetcher) FetchActor(ctx context.Context, iri string) (*ap.Object, error) {
 	obj, err := f.Fetcher.FetchActor(ctx, iri)
+	if err == nil {
+		f.clear(ctx, iri, obj)
+	}
+	return obj, err
+}
+
+func (f *hostHealthFetcher) FetchActorSameAuthorityReportingHostGone(ctx context.Context, iri string) (*ap.Object, error) {
+	obj, err := f.Fetcher.FetchActorSameAuthorityReportingHostGone(ctx, iri)
 	if err == nil {
 		f.clear(ctx, iri, obj)
 	}

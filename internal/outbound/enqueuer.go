@@ -140,6 +140,7 @@ func (e *Enqueuer) EnqueueActivity(ctx context.Context, tx *sql.Tx, actorDID, or
 		Kind:        translated.Kind,
 		Payload:     translated.Payload,
 		ParentATURI: parentATURI,
+		ObjectATURI: linkedObjectATURI(translated.Kind, intent),
 	}); err != nil {
 		return fmt.Errorf("insert outbound activity %s: %w", intent.ActivityID(), err)
 	}
@@ -291,6 +292,16 @@ func (e *Enqueuer) holdIfTakenDown(ctx context.Context, tx *sql.Tx, atURI string
 	return nil
 }
 
+// linkedObjectATURI is the object a Create/Update of kind carries, stored so
+// GET /ap/activity can stop serving it once that object is deleted or taken
+// down; empty for every other kind (a Delete keeps serving).
+func linkedObjectATURI(kind string, intent consume.Intent) string {
+	if kind != "Create" && kind != "Update" {
+		return ""
+	}
+	return publishedObjectATURI(intent)
+}
+
 // publishedObjectATURI is the at-uri of the post or comment intent publishes;
 // empty for any other intent.
 func publishedObjectATURI(intent consume.Intent) string {
@@ -375,6 +386,7 @@ func (e *Enqueuer) EnqueueFanOut(ctx context.Context, tx *sql.Tx, actorDID, pare
 		Kind:        translated.Kind,
 		Payload:     translated.Payload,
 		ParentATURI: parentATURI,
+		ObjectATURI: linkedObjectATURI(translated.Kind, intent),
 	}); err != nil {
 		return fmt.Errorf("insert outbound activity %s: %w", intent.ActivityID(), err)
 	}

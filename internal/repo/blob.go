@@ -12,6 +12,7 @@ import (
 	"github.com/multiformats/go-multihash"
 
 	"tidepool/internal/blobstore"
+	"tidepool/internal/blobwithhold"
 	"tidepool/internal/errors"
 )
 
@@ -23,6 +24,11 @@ var rawBlobPrefix = cid.Prefix{
 	Codec:    uint64(cid.Raw),
 	MhType:   multihash.SHA2_256,
 	MhLength: 32,
+}
+
+// BlobCID is the CID PutBlob gives data: a raw-codec, sha2-256 CIDv1.
+func BlobCID(data []byte) (cid.Cid, error) {
+	return rawBlobPrefix.Sum(data)
 }
 
 // PutBlob stores binary media (avatar, banner, post image) for a DID and
@@ -47,8 +53,28 @@ var rawBlobPrefix = cid.Prefix{
 // code blob_object_put_failed unless the caller's own context ended, which
 // is the caller's outcome, not a byte store failure.
 func (m *Manager) PutBlob(ctx context.Context, did, mimeType string, data []byte) (*atdata.Blob, error) {
+	return m.PutRecordBlob(ctx, did, "", mimeType, data)
+}
+
+// PutRecordBlob is PutBlob for a blob of the record subjectURI
+// (at://did/collection/rkey) about to be committed: the withhold check counts
+// the pending record as a live reference of the CID unless it has an active
+// community-removal withhold, so a community-removal withhold of another
+// record does not refuse the store. A caller passes the subject only for a
+// record it has found not removed. An empty subjectURI is PutBlob; any other
+// must be an at-uri whose authority is did.
+func (m *Manager) PutRecordBlob(ctx context.Context, did, subjectURI, mimeType string, data []byte) (*atdata.Blob, error) {
 	if _, err := syntax.ParseDID(did); err != nil {
 		return nil, errors.NewValidationError("did", err.Error())
+	}
+	if subjectURI != "" {
+		subject, err := syntax.ParseATURI(subjectURI)
+		if err != nil {
+			return nil, errors.NewValidationError("subject_uri", err.Error())
+		}
+		if subject.Authority().String() != did {
+			return nil, errors.NewValidationError("subject_uri", "authority "+subject.Authority().String()+" is not "+did)
+		}
 	}
 	if mimeType == "" {
 		return nil, errors.NewValidationError("mime_type", "must not be empty")
@@ -56,7 +82,7 @@ func (m *Manager) PutBlob(ctx context.Context, did, mimeType string, data []byte
 	if len(data) == 0 {
 		return nil, errors.NewValidationError("blob", "must not be empty")
 	}
-	blobCID, err := rawBlobPrefix.Sum(data)
+	blobCID, err := BlobCID(data)
 	if err != nil {
 		return nil, fmt.Errorf("repo: compute blob cid: %w", err)
 	}
@@ -66,7 +92,7 @@ func (m *Manager) PutBlob(ctx context.Context, did, mimeType string, data []byte
 		Size:     int64(len(data)),
 	}
 	cidStr := blobCID.String()
-	covered, err := m.storeBlob(ctx, did, cidStr, mimeType, data)
+	covered, err := m.storeBlob(ctx, did, subjectURI, cidStr, mimeType, data)
 	if err != nil {
 		if ctx.Err() == nil {
 			m.logger.Error("blob store failed", "code", "blob_object_put_failed", "did", did, "cid", cidStr, "error", err)
@@ -79,10 +105,39 @@ func (m *Manager) PutBlob(ctx context.Context, did, mimeType string, data []byte
 	return ref, nil
 }
 
-// storeBlob runs PutBlob's transaction: the shared CID lock, the shared
-// blob store lock, the withhold check, and the byte store write. covered reports a withhold that
+// IndexBlobRefs rebuilds did's blob reference index from its current
+// records, under the commit lock so no commit of did lands in between. It
+// serves records committed before commits kept the index. A DID with no repo
+// is a no-op.
+func (m *Manager) IndexBlobRefs(ctx context.Context, did string) error {
+	if _, err := syntax.ParseDID(did); err != nil {
+		return errors.NewValidationError("did", err.Error())
+	}
+	return m.WithCommitLock(ctx, did, func(ctx context.Context, tx *sql.Tx) error {
+		entries, err := listRecordsIn(ctx, tx, did)
+		if errors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("repo: index blob refs of %s: %w", did, err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM record_blob_refs WHERE did = $1`, did); err != nil {
+			return fmt.Errorf("repo: clear blob refs of %s: %w", did, err)
+		}
+		for _, entry := range entries {
+			if err := insertRecordBlobRefs(ctx, tx, did, entry.Collection+"/"+entry.Rkey, entry.Value); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// storeBlob runs PutRecordBlob's transaction: the shared CID lock, the shared
+// blob store lock, the withhold check (with subjectURI as the pending record,
+// if any), and the byte store write. covered reports a withhold that
 // refused the store (nothing written, no error).
-func (m *Manager) storeBlob(ctx context.Context, did, cidStr, mimeType string, data []byte) (covered bool, err error) {
+func (m *Manager) storeBlob(ctx context.Context, did, subjectURI, cidStr, mimeType string, data []byte) (covered bool, err error) {
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, fmt.Errorf("begin tx: %w", err)
@@ -94,7 +149,7 @@ func (m *Manager) storeBlob(ctx context.Context, did, cidStr, mimeType string, d
 	if err := blobstore.Lock(ctx, tx, did, cidStr, true); err != nil {
 		return false, err
 	}
-	covered, err = m.withholds.CoversTx(ctx, tx, did, cidStr)
+	covered, err = m.withholds.CoversTx(ctx, tx, did, cidStr, subjectURI)
 	if err != nil {
 		return false, fmt.Errorf("blob withhold check: %w", err)
 	}
@@ -271,4 +326,138 @@ func (m *Manager) objectMissing(ctx context.Context, did, cidStr string, missing
 	}
 	m.logger.Error("blob object missing", "code", "blob_object_missing", "did", did, "cid", cidStr)
 	return fmt.Errorf("repo: read blob %s for %s: %w", cidStr, did, missing)
+}
+
+// writeRecordBlobRefs replaces, in the commit's transaction, the indexed blob
+// references of every record path the commit's ops touch: a delete leaves the
+// path with none, and a create or update indexes the blob CIDs of the new
+// record (its pending record block, matched by the op's CID).
+func writeRecordBlobRefs(ctx context.Context, tx *sql.Tx, did string, records []pendingRecord, ops []Op) error {
+	recordBytes := make(map[string][]byte, len(records))
+	for _, rec := range records {
+		recordBytes[rec.cid.String()] = rec.bytes
+	}
+	for _, op := range ops {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM record_blob_refs WHERE did = $1 AND path = $2`, did, op.Path); err != nil {
+			return fmt.Errorf("repo: clear blob refs of %s/%s: %w", did, op.Path, err)
+		}
+		if op.Action == OpActionDelete {
+			continue
+		}
+		data, ok := recordBytes[op.CID]
+		if !ok {
+			return fmt.Errorf("repo: index blob refs of %s/%s: no pending record block %s", did, op.Path, op.CID)
+		}
+		value, err := atdata.UnmarshalCBOR(data)
+		if err != nil {
+			return fmt.Errorf("repo: index blob refs of %s/%s: decode record: %w", did, op.Path, err)
+		}
+		if err := insertRecordBlobRefs(ctx, tx, did, op.Path, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// insertRecordBlobRefs indexes the distinct blob CIDs of record at path.
+func insertRecordBlobRefs(ctx context.Context, tx *sql.Tx, did, path string, record map[string]any) error {
+	seen := map[string]bool{}
+	for _, blob := range atdata.ExtractBlobs(record) {
+		cidStr, err := blobwithhold.Canonicalize(cid.Cid(blob.Ref).String())
+		if err != nil {
+			return fmt.Errorf("repo: index blob refs of %s/%s: %w", did, path, err)
+		}
+		if seen[cidStr] {
+			continue
+		}
+		seen[cidStr] = true
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO record_blob_refs (did, path, cid) VALUES ($1, $2, $3)
+			ON CONFLICT DO NOTHING`, did, path, cidStr); err != nil {
+			return fmt.Errorf("repo: index blob ref %s of %s/%s: %w", cidStr, did, path, err)
+		}
+	}
+	return nil
+}
+
+// SharedRemovalBlobGap is one indexed blob reference of a live record whose
+// bytes are not stored under the record's owner although no withhold covers
+// them any longer: a community-removal withhold of another record of the
+// owner refused the store before such withholds followed live references.
+type SharedRemovalBlobGap struct {
+	DID  string
+	Path string // collection/rkey
+	CID  string
+}
+
+// SharedRemovalBlobGaps lists the blob references (from the record blob
+// reference index) with no stored bytes under their owner where an active
+// community-removal withhold of another subject names (owner, CID), the
+// referencing record has no active community-removal withhold of its own, and
+// no operator or label withhold covers (owner, CID). They are ordered by DID,
+// path and CID. The index must have been built (IndexBlobRefs) for records
+// committed before commits kept it.
+//
+// Its withhold rule is a copy of blobwithhold's covers, and
+// scripts/count-shared-removal-blob-gaps.sql is a third: the three change in
+// step.
+func (m *Manager) SharedRemovalBlobGaps(ctx context.Context) ([]SharedRemovalBlobGap, error) {
+	rows, err := m.db.QueryContext(ctx, `
+		SELECT ref.did, ref.path, ref.cid
+		FROM record_blob_refs ref
+		WHERE NOT EXISTS (
+			SELECT 1 FROM blobs b WHERE b.did = ref.did AND b.cid = ref.cid
+		)
+		  AND EXISTS (
+			SELECT 1 FROM blob_withholds removal
+			WHERE removal.cid = ref.cid AND removal.owner_did = ref.did
+			  AND removal.source = 'community-removal' AND removal.lifted_at IS NULL
+			  AND removal.subject_uri <> 'at://' || ref.did || '/' || ref.path
+		)
+		  AND NOT EXISTS (
+			SELECT 1 FROM blob_withholds own
+			WHERE own.source = 'community-removal' AND own.lifted_at IS NULL
+			  AND own.subject_uri = 'at://' || ref.did || '/' || ref.path
+		)
+		  AND NOT EXISTS (
+			SELECT 1 FROM blob_withholds strict
+			WHERE strict.cid = ref.cid AND strict.lifted_at IS NULL
+			  AND (strict.scope = 'every-owner'
+			       OR (strict.scope IN ('subject', 'owner', 'community') AND strict.owner_did = ref.did
+			           AND strict.source <> 'community-removal'))
+		)
+		  AND NOT EXISTS (
+			SELECT 1 FROM blob_withholds account
+			WHERE account.cid IS NULL AND account.source = 'label' AND account.scope = 'owner'
+			  AND account.owner_did = ref.did AND account.lifted_at IS NULL
+		)
+		ORDER BY ref.did, ref.path, ref.cid`)
+	if err != nil {
+		return nil, fmt.Errorf("repo: list shared removal blob gaps: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var gaps []SharedRemovalBlobGap
+	for rows.Next() {
+		var gap SharedRemovalBlobGap
+		if err := rows.Scan(&gap.DID, &gap.Path, &gap.CID); err != nil {
+			return nil, fmt.Errorf("repo: scan shared removal blob gap: %w", err)
+		}
+		gaps = append(gaps, gap)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("repo: list shared removal blob gaps: %w", err)
+	}
+	return gaps, nil
+}
+
+// BlobStored reports whether bytes of cidStr are stored under did (a blobs
+// row), whatever withholds cover them.
+func (m *Manager) BlobStored(ctx context.Context, did, cidStr string) (bool, error) {
+	var stored bool
+	if err := m.db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM blobs WHERE did = $1 AND cid = $2)`, did, cidStr).Scan(&stored); err != nil {
+		return false, fmt.Errorf("repo: blob %s stored under %s: %w", cidStr, did, err)
+	}
+	return stored, nil
 }

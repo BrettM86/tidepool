@@ -61,7 +61,7 @@ func testManager(t *testing.T) (*Manager, *sql.DB, *atcrypto.PrivateKeyK256) {
 func testManagerWithKeys(t *testing.T) (*Manager, *sql.DB, *atcrypto.PrivateKeyK256, *staticKeys) {
 	t.Helper()
 	database := testutil.DB(t)
-	testutil.Truncate(t, database, "blocks", "repo_state", "firehose_events")
+	testutil.Truncate(t, database, "blocks", "repo_state", "firehose_events", "record_blob_refs")
 	key, err := atcrypto.GeneratePrivateKeyK256()
 	require.NoError(t, err)
 	keys := &staticKeys{key: key}

@@ -167,14 +167,15 @@ func (m *Materializer) HandleAuthorDeleteRecord(ctx context.Context, apID string
 // label_withholds.go). A
 // record with no blob left (an edit dropped its image while the label stood)
 // still has its earlier label rows marked. Under a removal the rows,
-// written with the removal,
-// keep the CIDs refused for the owner, add-only as removal_withholds.go
-// documents; the commit adds any row the deleted record's CIDs lack (a
-// removal written before removals withheld blobs), since the back-fill
-// cannot once the record is gone. A later moderator restore finds no subject record to re-accept (the origin answers a
-// tombstone), so the removal record and its rows stay and getBlob keeps
-// refusing; the bytes stay stored until an operator's delete-bytes action
-// removes them. A subject whose community cannot be determined (CommunityDIDOf
+// written with the removal, keep the CIDs refused for the owner while no
+// other live record of the owner that is not itself removed references them
+// (blobwithhold.Covers), add-only as removal_withholds.go documents; the
+// commit adds any row the deleted record's CIDs lack (a removal written
+// before removals withheld blobs), since the back-fill cannot once the record
+// is gone. A later moderator restore finds no subject record to re-accept
+// (the origin answers a tombstone), so the removal record and its rows stay
+// and getBlob keeps refusing; the bytes stay stored until an operator's
+// delete-bytes action removes them. A subject whose community cannot be determined (CommunityDIDOf
 // answers "") has no removal to find, and its bytes go unless a label stands.
 // A standing `!takedown` on the record's community keeps the bytes too (see
 // keepCommunityLabelWithholdsOnAuthorDelete): its community rows of the owner
@@ -596,9 +597,9 @@ func (m *Materializer) deleteMappingWith(ctx context.Context, mapping *store.APO
 	// lifted here: a removed subject's bytes stay stored, even after the
 	// author's own delete (HandleAuthorDeleteRecord), so
 	// lifting would serve the removed image through getBlob. Only a restore
-	// lifts them. The documented trade-off: after any delete the CID stays
-	// refused for the owner, also for the owner's other live records that
-	// reference it.
+	// lifts them. After any delete the CID stays refused for the owner only
+	// while no other live record of the owner that is not itself removed
+	// references it (blobwithhold.Covers): such a record keeps it served.
 	if err := deleteRecord(ctx); err != nil && !errors.IsNotFound(err) {
 		// NotFound (no bridged actor or signing key, as for a native author
 		// behind a bridge-origin mapping) means no bridge-hosted record or

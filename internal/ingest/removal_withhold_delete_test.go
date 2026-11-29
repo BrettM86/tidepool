@@ -144,11 +144,11 @@ func TestAnAuthorDeleteOfARemovedPostKeepsTheImageAnEditDropped(t *testing.T) {
 // TestAnAuthorDeleteOfARemovedPostKeepsAnImageAnotherRecordUses.
 //
 // GIVEN U's postv2 in C and U's postv2 in D carrying byte-identical images (one
-// CID in U's repo), and C's moderator removal of the post in C (the CID is
-// refused); WHEN U deletes the removed post upstream (announced Delete by the
-// author) THEN the bytes stay stored (the post in D references them), the
-// post's community-removal row stays active, and getBlob still refuses the CID
-// under U's DID, also for the post in D.
+// CID in U's repo), and C's moderator removal of the post in C (the CID stays
+// served: the post in D is live); WHEN U deletes the removed post upstream
+// (announced Delete by the author) THEN the bytes stay stored (the post in D
+// references them), the post's community-removal row stays active, and getBlob
+// serves the CID under U's DID for the live post in D.
 func TestAnAuthorDeleteOfARemovedPostKeepsAnImageAnotherRecordUses(t *testing.T) {
 	world := newUpstreamBanWorld(t)
 	h := world.h
@@ -162,7 +162,6 @@ func TestAnAuthorDeleteOfARemovedPostKeepsAnImageAnotherRecordUses(t *testing.T)
 
 	world.removeFromC(slug, removedID)
 	assertOneRemovalWithhold(t, h, shared[0], subject, ubUserDID)
-	assertBlobRefused(t, h, ubUserDID, shared[0], "precondition: the removed post's image is withheld")
 
 	h.announceDelete(world.communityC, world.communityC.id+"/activities/announce/author-delete/"+slug,
 		ubUserID, removedID)
@@ -170,7 +169,7 @@ func TestAnAuthorDeleteOfARemovedPostKeepsAnImageAnotherRecordUses(t *testing.T)
 
 	assertBlobStored(t, h, ubUserDID, shared[0], "another live record of the author references the bytes")
 	assertRemovalWithholdStands(t, h, shared[0], subject, "a CID whose bytes are kept keeps its removal row")
-	assertBlobRefused(t, h, ubUserDID, shared[0], "the removed post's image after the author deleted the post")
+	assertBlobServed(t, h, ubUserDID, shared[0], "the live post in D references the image")
 	assertLive(t, h, liveID, "D's post is untouched")
 }
 
@@ -179,7 +178,8 @@ func TestAnAuthorDeleteOfARemovedPostKeepsAnImageAnotherRecordUses(t *testing.T)
 // GIVEN U's postv2 in C carrying its own image X and an image S, U's postv2 in
 // D also carrying S, and C's removal of the post in C (removal rows for X and
 // S); WHEN U deletes the removed post THEN X and S both keep their bytes and
-// their rows, and getBlob refuses both under U's DID.
+// their rows, getBlob refuses X under U's DID, and serves S (the post in D is
+// live and references it).
 func TestAnAuthorDeleteOfARemovedPostKeepsItsOwnAndItsSharedImage(t *testing.T) {
 	world := newUpstreamBanWorld(t)
 	h := world.h
@@ -210,7 +210,7 @@ func TestAnAuthorDeleteOfARemovedPostKeepsItsOwnAndItsSharedImage(t *testing.T) 
 	assertBlobRefused(t, h, ubUserDID, own, "the removed post's own image")
 	assertBlobStored(t, h, ubUserDID, shared, "the post in D references the shared image")
 	assertRemovalWithholdStands(t, h, shared, subject, "the row of a kept image stands")
-	assertBlobRefused(t, h, ubUserDID, shared, "the removed post's shared image")
+	assertBlobServed(t, h, ubUserDID, shared, "the live post in D references the shared image")
 	assertLive(t, h, liveID, "D's post is untouched")
 }
 

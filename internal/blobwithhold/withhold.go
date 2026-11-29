@@ -389,7 +389,9 @@ type Execer interface {
 // subject lifts them (a CID a later
 // version of the record no longer references may still be stored under the
 // owner, so lifting it would serve the removed image). ownerDID is the repo
-// DID of the subject record, the DID whose serve the rows refuse. reasonCode
+// DID of the subject record, the DID whose serve the rows refuse, and they
+// refuse it only while no other live, non-removed record of the owner
+// references the CID (see Covers). reasonCode
 // is the standing removal record's code; an active row under an earlier code
 // takes it. Only community-removal rows of subjectURI are touched; operator
 // and other subjects' rows stay.
@@ -436,8 +438,10 @@ func canonicalRemovalWithholds(ownerDID, subjectURI, reasonCode string, cids []s
 }
 
 // LiftSubjectRemovalWithholds lifts every active community-removal withhold
-// of the subject. Other sources' rows and other subjects' rows stay, so a CID
-// another removed subject or an operator still withholds stays refused.
+// of the subject. Other sources' rows and other subjects' rows stay: an
+// operator or label row keeps the CID refused, and another removed subject's
+// row keeps it refused only while no live, non-removed record of the owner
+// (the restored subject included) references it (see Covers).
 func LiftSubjectRemovalWithholds(ctx context.Context, q Execer, subjectURI string) error {
 	if subjectURI == "" {
 		return errors.NewValidationError("subject_uri", "must not be empty")
@@ -734,21 +738,35 @@ func ActiveSubjectRemovalCIDs(ctx context.Context, tx *sql.Tx, subjectURI string
 }
 
 // Covers reports whether any active withhold, of any source, refuses
-// (DID, CID): an every-owner row covers every DID; subject and owner rows
-// cover only their owner DID (a subject row therefore refuses the CID for
-// its owner even where another live record of that owner references it), and
-// an account-scope label row (owner scope, no CID) covers every CID of its
-// owner DID, stored or not. A community-scope row (a community label's)
-// covers its CID for its owner DID only, so the same bytes under an owner
-// outside the community are served.
+// (DID, CID). Operator and label rows are strict: an every-owner row covers
+// every DID; a subject or owner row of any source but community-removal
+// covers its owner DID only, and an account-scope label row (owner scope, no
+// CID) covers every CID of its owner DID, stored or not. A community-scope
+// row (a community label's) covers its CID for its owner DID only, so the
+// same bytes under an owner outside the community are served.
+//
+// A community-removal row covers (owner DID, CID) only while no live record
+// of the owner that is not itself removed references the CID: the record
+// blob reference index names the referencing records, and a record is
+// removed while its at-uri has an active community-removal row (a standing
+// removal has a row for every CID of the record). Another post of the author,
+// in the same community or another, that uses the same image therefore keeps
+// it served. A removal written before removals withheld blobs has no rows
+// until POST /admin/moderation/backfill-removal-withholds runs.
+//
+// The withhold rule is written out three times and the copies change in
+// step: covers here, repo.Manager.SharedRemovalBlobGaps
+// (internal/repo/blob.go), and scripts/count-shared-removal-blob-gaps.sql.
 func (s *Store) Covers(ctx context.Context, did, cidStr string) (bool, error) {
-	return covers(ctx, s.db, did, cidStr)
+	return covers(ctx, s.db, did, cidStr, "")
 }
 
 // CoversTx is Covers read in tx, for a store that holds a lock while it
-// checks and inserts.
-func (s *Store) CoversTx(ctx context.Context, tx *sql.Tx, did, cidStr string) (bool, error) {
-	return covers(ctx, tx, did, cidStr)
+// checks and inserts. pendingSubjectURI, when not empty, is the at-uri of the
+// record the store is for, about to be committed: it counts as a live
+// reference of the CID unless it has an active community-removal row.
+func (s *Store) CoversTx(ctx context.Context, tx *sql.Tx, did, cidStr, pendingSubjectURI string) (bool, error) {
+	return covers(ctx, tx, did, cidStr, pendingSubjectURI)
 }
 
 // rowQuerier is the single-row read *sql.DB and *sql.Tx share.
@@ -756,7 +774,7 @@ type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func covers(ctx context.Context, q rowQuerier, did, cidStr string) (bool, error) {
+func covers(ctx context.Context, q rowQuerier, did, cidStr, pendingSubjectURI string) (bool, error) {
 	canonical, err := Canonicalize(cidStr)
 	if err != nil {
 		return false, err
@@ -767,12 +785,33 @@ func covers(ctx context.Context, q rowQuerier, did, cidStr string) (bool, error)
 			SELECT 1 FROM blob_withholds
 			WHERE cid = $1 AND lifted_at IS NULL
 			  AND (scope = 'every-owner'
-			       OR (scope IN ('subject', 'owner', 'community') AND owner_did = $2))
+			       OR (scope IN ('subject', 'owner', 'community') AND owner_did = $2
+			           AND source <> 'community-removal'))
 		) OR EXISTS (
 			SELECT 1 FROM blob_withholds
 			WHERE cid IS NULL AND source = 'label' AND scope = 'owner'
 			  AND owner_did = $2 AND lifted_at IS NULL
-		)`, canonical, did).Scan(&covered); err != nil {
+		) OR (
+			EXISTS (
+				SELECT 1 FROM blob_withholds
+				WHERE cid = $1 AND owner_did = $2 AND lifted_at IS NULL
+				  AND source = 'community-removal'
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM record_blob_refs ref
+				WHERE ref.did = $2 AND ref.cid = $1
+				  AND NOT EXISTS (
+					SELECT 1 FROM blob_withholds removal
+					WHERE removal.source = 'community-removal' AND removal.lifted_at IS NULL
+					  AND removal.subject_uri = 'at://' || ref.did || '/' || ref.path
+				  )
+			)
+			AND ($3 = '' OR EXISTS (
+				SELECT 1 FROM blob_withholds removal
+				WHERE removal.source = 'community-removal' AND removal.lifted_at IS NULL
+				  AND removal.subject_uri = $3
+			))
+		)`, canonical, did, pendingSubjectURI).Scan(&covered); err != nil {
 		return false, fmt.Errorf("blobwithhold: covers %s for %s: %w", canonical, did, err)
 	}
 	return covered, nil

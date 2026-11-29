@@ -14,6 +14,7 @@ import (
 	"tidepool/internal/ap"
 	tperrors "tidepool/internal/errors"
 	"tidepool/internal/media"
+	"tidepool/internal/repo"
 )
 
 // blobSlot describes the lexicon slot a fetched image will fill: its
@@ -40,8 +41,19 @@ var (
 	slotExternalThumb = blobSlot{"external thumb", 6_000_000, []string{"image/png", "image/jpeg", "image/webp"}, 2000}
 )
 
+// mediaTarget is where fetched media is stored: the repo DID that will hold
+// the record, the at-uri of the record the media is for (passed to
+// repo.Manager.PutRecordBlob; "" is a store for no record), and, when
+// onlyCIDs is not nil, the only blob CIDs to store: media whose final bytes
+// have another CID is not stored and yields no blob.
+type mediaTarget struct {
+	did        string
+	subjectURI string
+	onlyCIDs   map[string]struct{}
+}
+
 // fetchBlob downloads remote media through the SSRF-guarded AP client and
-// stores it as a blob in the DID's repo, returning the blob ref for the
+// stores it as a blob in the target's repo, returning the blob ref for the
 // record. AVIF is transcoded to JPEG, or PNG when it has transparency,
 // because no lexicon slot accepts it. A still image over the slot's size
 // cap is shrunk and re-encoded until it fits (see media.FitStill). Problems
@@ -51,38 +63,41 @@ var (
 // than dropping the record. A byte-store failure is not about the media: it
 // returns an error satisfying errors.IsBlobStoreUnavailable, and the caller
 // fails the materialization so the work is retried with its image.
-func (m *Materializer) fetchBlob(ctx context.Context, did, url string, slot blobSlot) (*atdata.Blob, error) {
-	blob, err := m.fetchBlobClassified(ctx, did, url, slot)
+func (m *Materializer) fetchBlob(ctx context.Context, target mediaTarget, url string, slot blobSlot) (*atdata.Blob, error) {
+	blob, _, err := m.fetchMedia(ctx, target, url, slot)
 	if tperrors.IsBlobStoreUnavailable(err) {
 		return nil, err
 	}
 	return blob, nil
 }
 
-// fetchBlobClassified is fetchBlob that also reports the ORIGIN fetch error,
-// so carry-forward callers can distinguish a permanent removal (IsNotFound
-// for 404/401/403, IsTombstoned for 410 — the image is gone at the source)
-// from a transient failure (timeout/5xx/dial — the image is probably still
-// there). Unusable-media outcomes (wrong content type, oversize media that
-// cannot be fitted, failed AVIF transcode — including a busy decoder)
-// return (nil, nil), meaning no
-// removal signal: a post image is omitted this pass, and profile media
-// carries the stored blob forward. A byte-store failure returns an error
-// satisfying errors.IsBlobStoreUnavailable, which callers check before any
-// origin classification. A store refused by a blob withhold returns the
-// computed ref with a nil error: the record keeps the ref, no bytes stored.
-func (m *Materializer) fetchBlobClassified(ctx context.Context, did, url string, slot blobSlot) (*atdata.Blob, error) {
-	blob, _, err := m.fetchMedia(ctx, did, url, slot)
+// fetchRecordBlobClassified is fetchBlob for media of the record subjectURI
+// in did's repo that also reports the ORIGIN fetch error, so carry-forward
+// callers can distinguish a permanent removal (IsNotFound for 404/401/403,
+// IsTombstoned for 410 — the image is gone at the source) from a transient
+// failure (timeout/5xx/dial — the image is probably still there).
+// Unusable-media outcomes (wrong content type, oversize media that cannot be
+// fitted, failed AVIF transcode — including a busy decoder) return
+// (nil, nil), meaning no removal signal: a post image is omitted this pass,
+// and profile media carries the stored blob forward. A byte-store failure
+// returns an error satisfying errors.IsBlobStoreUnavailable, which callers
+// check before any origin classification. A store refused by a blob withhold
+// returns the computed ref with a nil error: the record keeps the ref, no
+// bytes stored. The store counts subjectURI as a live reference of the blob
+// unless it has an active community-removal row (see
+// repo.Manager.PutRecordBlob); "" is a store for no record.
+func (m *Materializer) fetchRecordBlobClassified(ctx context.Context, did, subjectURI, url string, slot blobSlot) (*atdata.Blob, error) {
+	blob, _, err := m.fetchMedia(ctx, mediaTarget{did: did, subjectURI: subjectURI}, url, slot)
 	return blob, err
 }
 
-// fetchMedia is fetchBlobClassified that also returns the bytes the blob ref
-// describes (after any transcode or fit), for callers that read the image
-// header.
+// fetchMedia is fetchRecordBlobClassified for target that also returns the
+// bytes the blob ref describes (after any transcode or fit), for callers
+// that read the image header.
 // The bytes are non-nil exactly when the blob is, including a withheld blob
 // whose bytes were not stored.
-func (m *Materializer) fetchMedia(ctx context.Context, did, url string, slot blobSlot) (*atdata.Blob, []byte, error) {
-	return m.fetchAndStoreMedia(ctx, ctx, did, url, slot)
+func (m *Materializer) fetchMedia(ctx context.Context, target mediaTarget, url string, slot blobSlot) (*atdata.Blob, []byte, error) {
+	return m.fetchAndStoreMedia(ctx, ctx, target, url, slot)
 }
 
 // fetchAndStoreMedia is fetchMedia with the origin download bounded by
@@ -94,8 +109,9 @@ func (m *Materializer) fetchMedia(ctx context.Context, did, url string, slot blo
 // slot's cap clamped by MaxBlobBytes. Media between the two is fitted
 // before the slot's type check, so an oversized still GIF reaches a slot
 // that does not take GIF as JPEG or PNG; media under the store cap is
-// stored as served.
-func (m *Materializer) fetchAndStoreMedia(fetchCtx, storeCtx context.Context, did, url string, slot blobSlot) (*atdata.Blob, []byte, error) {
+// stored as served. With target.onlyCIDs set, media whose final bytes have a
+// CID outside it is not stored and yields no blob.
+func (m *Materializer) fetchAndStoreMedia(fetchCtx, storeCtx context.Context, target mediaTarget, url string, slot blobSlot) (*atdata.Blob, []byte, error) {
 	if url == "" {
 		return nil, nil, nil
 	}
@@ -142,13 +158,24 @@ func (m *Materializer) fetchAndStoreMedia(fetchCtx, storeCtx context.Context, di
 			"slot", slot.name, "url", url, "content_type", mimeType)
 		return nil, nil, nil
 	}
-	blob, err := m.repos.PutBlob(storeCtx, did, mimeType, data)
+	if target.onlyCIDs != nil {
+		blobCID, err := repo.BlobCID(data)
+		if err != nil {
+			return nil, nil, fmt.Errorf("materialize: compute %s cid from %s: %w", slot.name, url, err)
+		}
+		if _, ok := target.onlyCIDs[blobCID.String()]; !ok {
+			m.logger.Debug("media is not one of the blobs to store; skipping",
+				"slot", slot.name, "url", url, "did", target.did, "cid", blobCID.String())
+			return nil, nil, nil
+		}
+	}
+	blob, err := m.repos.PutRecordBlob(storeCtx, target.did, target.subjectURI, mimeType, data)
 	if tperrors.IsBlobWithheld(err) && blob != nil {
 		// A withhold refused the bytes, not the reference: the record keeps
 		// the ref so lifting the withhold serves the image again without a
 		// further upstream edit.
 		m.logger.Info("media withheld; keeping blob ref without storing bytes",
-			"slot", slot.name, "did", did, "cid", cid.Cid(blob.Ref).String())
+			"slot", slot.name, "did", target.did, "cid", cid.Cid(blob.Ref).String())
 		return blob, data, nil
 	}
 	if tperrors.IsBlobStoreUnavailable(err) {
@@ -158,7 +185,7 @@ func (m *Materializer) fetchAndStoreMedia(fetchCtx, storeCtx context.Context, di
 	}
 	if err != nil {
 		m.logger.Warn("blob store refused media; omitting image",
-			"slot", slot.name, "url", url, "did", did, "error", err)
+			"slot", slot.name, "url", url, "did", target.did, "error", err)
 		return nil, nil, nil
 	}
 	return blob, data, nil

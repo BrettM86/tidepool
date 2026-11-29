@@ -332,6 +332,10 @@ func newHarnessWithRepoOptions(t *testing.T, repoOptions []repo.Option) *harness
 	// Deferred backfill items (migration 066) have no foreign key, so nothing
 	// cascades into them.
 	testutil.TruncateIfExists(t, database, "backfill_deferred_items")
+	// The blob reference index (migration 070): the repos above are cleared,
+	// so a reference left by one test would count as a live reference of the
+	// next test's deterministic CID under the same deterministic DID.
+	testutil.TruncateIfExists(t, database, "record_blob_refs")
 
 	custodian, err := identity.NewCustodian(testKEK)
 	require.NoError(t, err)

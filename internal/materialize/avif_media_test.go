@@ -408,7 +408,7 @@ func TestAVIFMediaTranscodedOnStore(t *testing.T) {
 
 			if tc.wantOmittedWarning {
 				before := logs.count()
-				blob, err := h.m.fetchBlobClassified(ctx, did, avifMediaURL, slotEmbedImage)
+				blob, err := h.m.fetchRecordBlobClassified(ctx, did, "", avifMediaURL, slotEmbedImage)
 				assert.NoError(t, err, "an undecodable image is no removal signal from the origin")
 				assert.Nil(t, blob, "an undecodable image must not be stored")
 				assert.True(t, logs.warnedAboutURL(avifMediaURL, before),

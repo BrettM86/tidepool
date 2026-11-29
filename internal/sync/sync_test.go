@@ -76,7 +76,7 @@ func newHarnessWithPoll(t *testing.T, pollInterval time.Duration, mutate ...func
 func newHarnessWithRepoOptions(t *testing.T, pollInterval time.Duration, repoOptions []repo.Option, mutate ...func(*Options)) *harness {
 	t.Helper()
 	database := testutil.DB(t)
-	testutil.Truncate(t, database, "blocks", "repo_state", "firehose_events", "bridged_actors", "blobs", "blob_object_deletes")
+	testutil.Truncate(t, database, "blocks", "repo_state", "firehose_events", "bridged_actors", "blobs", "blob_object_deletes", "record_blob_refs")
 
 	key, err := atcrypto.GeneratePrivateKeyK256()
 	require.NoError(t, err)

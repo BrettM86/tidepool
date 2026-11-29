@@ -42,6 +42,12 @@ import (
 //
 // Rows name no community: a subject is removed by the one community it was
 // posted to, so a restore lifts every community-removal row of the subject.
+//
+// A row refuses its CID for the subject's owner only while no other live
+// record of that owner that is not itself removed references the CID (see
+// blobwithhold.Covers): another post of the author using the same image, in
+// the same community or another, keeps the image stored and served. The
+// subject's own rows are its removed marker for that check.
 
 // removalWithholdSync returns the commit side effect that adds a
 // community-removal withhold, under code, for every blob the subject's current

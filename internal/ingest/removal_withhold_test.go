@@ -26,8 +26,9 @@ import (
 // place (it is the author's) and writes a community removal record. While that
 // removal stands, every blob the post's CURRENT record references is withheld
 // from com.atproto.sync.getBlob under the author's DID: one community-removal
-// blob_withholds row per (subject, CID). The bytes stay stored, so a restore
-// serves them again without a re-fetch.
+// blob_withholds row per (subject, CID). A CID that another live, non-removed
+// record of the author still references stays served (and storable). The bytes
+// stay stored, so a restore serves them again without a re-fetch.
 //
 // The fixtures reuse the upstream-ban world: community C (lemmy.world
 // technology) and D (lemmy.world linux), bridged author U on programming.dev,
@@ -112,9 +113,22 @@ func (w *upstreamBanWorld) imagePost(community *remoteActor, slug string, seeds 
 // names an og:image the fixture server answers with bytes unique to slug.
 func (w *upstreamBanWorld) linkPostWithUnfurledThumb(community *remoteActor, slug string) string {
 	w.h.t.Helper()
+	thumbBytes := rwImageBytes("unfurled-thumb-" + slug)
+	postID, thumbCID := w.linkPostWithThumbBytes(community, slug, thumbBytes)
+	data, _, err := w.h.manager.GetBlob(context.Background(), ubUserDID, thumbCID)
+	require.NoError(w.h.t, err, "precondition: the unfurled thumb is served before any removal")
+	require.Equal(w.h.t, thumbBytes, data, "precondition: the thumb blob holds the unfurled image's bytes")
+	return postID
+}
+
+// linkPostWithThumbBytes is linkPostWithUnfurledThumb with the thumb's bytes
+// given (link posts given the same bytes share one thumb CID in U's repo). It
+// returns the post's ap id and its thumb CID, checking only the record's
+// shape, not whether the thumb's bytes were stored.
+func (w *upstreamBanWorld) linkPostWithThumbBytes(community *remoteActor, slug string, thumbBytes []byte) (postID, thumbCID string) {
+	w.h.t.Helper()
 	link := "https://news.example/rw-article/" + slug
 	thumbURL := "https://news.example/rw-thumb/" + slug + ".png"
-	thumbBytes := rwImageBytes("unfurled-thumb-" + slug)
 	w.h.mux.HandleFunc("GET /rw-article/"+slug, func(rw http.ResponseWriter, _ *http.Request) {
 		rw.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = fmt.Fprintf(rw, `<html><head><meta property="og:image" content=%q></head><body>article</body></html>`, thumbURL)
@@ -125,9 +139,35 @@ func (w *upstreamBanWorld) linkPostWithUnfurledThumb(community *remoteActor, slu
 	})
 	page := w.rwPage(community, slug, "", []any{map[string]any{"type": "Link", "href": link}})
 	w.h.serveObject("/post/"+slug, page)
-	postID := page["id"].(string)
+	postID = page["id"].(string)
 	w.announceBareID(community, "create/"+slug, postID)
+	return postID, w.linkEmbedThumbCID(postID, link)
+}
 
+// linkPostWithPageImageThumb bridges a link postv2 by U into community whose
+// Page names its thumbnail in the top-level image (as Lemmy sends it), with
+// the given bytes; nothing is unfurled. It returns the post's ap id and its
+// thumb CID, checking only the record's shape.
+func (w *upstreamBanWorld) linkPostWithPageImageThumb(community *remoteActor, slug string, thumbBytes []byte) (postID, thumbCID string) {
+	w.h.t.Helper()
+	link := "https://news.example/rw-page-image-article/" + slug
+	thumbPath := "/rw-page-image/" + slug + ".png"
+	w.h.mux.HandleFunc("GET "+thumbPath, func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header().Set("Content-Type", "image/png")
+		_, _ = rw.Write(thumbBytes)
+	})
+	page := w.rwPage(community, slug, "", []any{map[string]any{"type": "Link", "href": link}})
+	page["image"] = map[string]any{"type": "Image", "url": originOf(ubUserID) + thumbPath}
+	w.h.serveObject("/post/"+slug, page)
+	postID = page["id"].(string)
+	w.announceBareID(community, "create/"+slug, postID)
+	return postID, w.linkEmbedThumbCID(postID, link)
+}
+
+// linkEmbedThumbCID checks postID's record carries an external embed of link
+// with a thumb, and returns the one blob CID the record references.
+func (w *upstreamBanWorld) linkEmbedThumbCID(postID, link string) string {
+	w.h.t.Helper()
 	record := liveRecord(w.h.t, w.h, postID)
 	embed, ok := record["embed"].(map[string]any)
 	require.True(w.h.t, ok, "precondition: the link post carries an embed, got %v", record["embed"])
@@ -135,13 +175,10 @@ func (w *upstreamBanWorld) linkPostWithUnfurledThumb(community *remoteActor, slu
 	external, ok := embed["external"].(map[string]any)
 	require.True(w.h.t, ok, "precondition: the link embed carries external")
 	require.Equal(w.h.t, link, external["uri"])
-	require.Contains(w.h.t, external, "thumb", "precondition: the unfurl produced a thumbnail blob")
+	require.Contains(w.h.t, external, "thumb", "precondition: the link embed carries a thumbnail blob")
 	cids := recordBlobCIDs(w.h.t, w.h, postID)
-	require.Len(w.h.t, cids, 1, "precondition: the link post references exactly its unfurled thumb")
-	data, _, err := w.h.manager.GetBlob(context.Background(), ubUserDID, cids[0])
-	require.NoError(w.h.t, err, "precondition: the unfurled thumb is served before any removal")
-	require.Equal(w.h.t, thumbBytes, data, "precondition: the thumb blob holds the unfurled image's bytes")
-	return postID
+	require.Len(w.h.t, cids, 1, "precondition: the link post references exactly its thumb")
+	return cids[0]
 }
 
 // removeFromC is community C's moderator removal (announced Delete carrying a
@@ -318,6 +355,76 @@ func TestACommunityRemovalWithholdsEveryBlobOfTheRemovedPosts(t *testing.T) {
 	}
 }
 
+// TestARemovalDoesNotStopTheAuthorsLaterPostElsewhereStoringTheSameThumbnail
+// (acceptance).
+//
+// GIVEN U's link postv2 A in C whose unfurled thumb is X, removed by C, with
+// no bytes stored for (U, X) (as in production, where the removed post's bytes
+// were never stored); WHEN U posts link postv2 B in D whose unfurled thumb has
+// the identical bytes THEN B's record references X, X's bytes are stored under
+// U, and getBlob serves X under U (B is live); WHEN U then deletes B THEN
+// getBlob refuses X under U again (only removed A references it) and the bytes
+// stay stored (A's removal keeps them).
+func TestARemovalDoesNotStopTheAuthorsLaterPostElsewhereStoringTheSameThumbnail(t *testing.T) {
+	world := newUpstreamBanWorld(t)
+	h := world.h
+	h.useConcreteLinkPreviews()
+	ctx := context.Background()
+
+	thumbBytes := rwImageBytes("rw-acceptance-shared-thumb")
+	removedID, thumbCID := world.linkPostWithThumbBytes(world.communityC, "rw-acceptance-removed", thumbBytes)
+	world.removeFromC("rw-acceptance-removed", removedID)
+	assertOneRemovalWithhold(t, h, thumbCID, atURIOf(t, h, removedID), ubUserDID)
+
+	_, err := h.db.ExecContext(ctx, `DELETE FROM blobs WHERE did = $1 AND cid = $2`, ubUserDID, thumbCID)
+	require.NoError(t, err)
+	assertBlobGone(t, h, ubUserDID, thumbCID, "fixture: the removed post's thumb bytes were never stored")
+
+	liveID, liveThumbCID := world.linkPostWithThumbBytes(world.communityD, "rw-acceptance-live", thumbBytes)
+	require.Equal(t, thumbCID, liveThumbCID, "B's record references X")
+	assertBlobStored(t, h, ubUserDID, thumbCID, "the live post in D stores the thumb's bytes")
+	data, _, err := h.manager.GetBlob(ctx, ubUserDID, thumbCID)
+	if assert.NoError(t, err, "getBlob serves X under U while B is live") {
+		assert.Equal(t, thumbBytes, data, "getBlob serves the thumb's bytes")
+	}
+
+	h.announceDelete(world.communityD, world.communityD.id+"/activities/announce/author-delete/rw-acceptance-live",
+		ubUserID, liveID)
+	assertDeleted(t, h, liveID, "the author deleted B")
+	assertBlobRefused(t, h, ubUserDID, thumbCID, "only the removed post references X once B is deleted")
+	assertBlobStored(t, h, ubUserDID, thumbCID, "A's standing removal keeps the bytes")
+	assertOneRemovalWithhold(t, h, thumbCID, atURIOf(t, h, removedID), ubUserDID)
+}
+
+// TestARemovalDoesNotStopTheAuthorsLaterPostElsewhereStoringTheSamePageImageThumbnail.
+//
+// GIVEN U's link postv2 A in C whose thumb X comes from the Page's top-level
+// image (no unfurl), removed by C, with no bytes stored for (U, X); WHEN U
+// posts link postv2 B in D whose Page image has the identical bytes THEN B's
+// record references X, X's bytes are stored under U, and getBlob serves them.
+func TestARemovalDoesNotStopTheAuthorsLaterPostElsewhereStoringTheSamePageImageThumbnail(t *testing.T) {
+	world := newUpstreamBanWorld(t)
+	h := world.h
+	ctx := context.Background()
+
+	thumbBytes := rwImageBytes("rw-page-image-shared-thumb")
+	removedID, thumbCID := world.linkPostWithPageImageThumb(world.communityC, "rw-page-image-removed", thumbBytes)
+	world.removeFromC("rw-page-image-removed", removedID)
+	assertOneRemovalWithhold(t, h, thumbCID, atURIOf(t, h, removedID), ubUserDID)
+
+	_, err := h.db.ExecContext(ctx, `DELETE FROM blobs WHERE did = $1 AND cid = $2`, ubUserDID, thumbCID)
+	require.NoError(t, err)
+	assertBlobGone(t, h, ubUserDID, thumbCID, "fixture: the removed post's thumb bytes were never stored")
+
+	_, liveThumbCID := world.linkPostWithPageImageThumb(world.communityD, "rw-page-image-live", thumbBytes)
+	require.Equal(t, thumbCID, liveThumbCID, "B's record references X")
+	assertBlobStored(t, h, ubUserDID, thumbCID, "the live post in D stores the Page image thumb's bytes")
+	data, _, err := h.manager.GetBlob(ctx, ubUserDID, thumbCID)
+	if assert.NoError(t, err, "getBlob serves X under U while B is live") {
+		assert.Equal(t, thumbBytes, data, "getBlob serves the thumb's bytes")
+	}
+}
+
 // TestAnEditOfARemovedPostWithholdsItsNewImageAndKeepsTheDroppedOne (B2).
 //
 // GIVEN U's postv2 A with images one and two, removed by C; WHEN U's origin
@@ -386,12 +493,71 @@ func TestAnEditOfARemovedPostWithholdsItsNewImageAndKeepsTheDroppedOne(t *testin
 	}
 }
 
-// TestARemovalWithholdsAnImageAnotherLivePostOfTheAuthorStillUses (B3).
+// TestAnEditOfARemovedImagelessPostDoesNotStoreAnImageAnotherRemovedPostWithholds.
+//
+// GIVEN U's postv2 A in C with image X, removed by C (A's community-removal
+// row covers (U, X)), U's postv2 B in C with no image, also removed by C (B
+// references no blob, so it has no withhold rows), and no bytes stored for
+// (U, X); WHEN U's origin re-announces an edit of B that now carries the
+// byte-identical image X THEN B's record references X, X's bytes are not
+// stored under U, and getBlob refuses X under U (B is removed, so its edit is
+// not a live reference).
+func TestAnEditOfARemovedImagelessPostDoesNotStoreAnImageAnotherRemovedPostWithholds(t *testing.T) {
+	world := newUpstreamBanWorld(t)
+	h := world.h
+	ctx := context.Background()
+
+	const imageSeed = "rw-imageless-edit-shared"
+	const imagelessSlug = "rw-imageless-edit-b"
+	imageID := world.imagePost(world.communityC, "rw-imageless-edit-a", imageSeed)
+	shared := recordBlobCIDs(t, h, imageID)
+
+	page := world.rwPage(world.communityC, imagelessSlug, "", []any{})
+	h.serveObject("/post/"+imagelessSlug, page)
+	imagelessID := page["id"].(string)
+	world.announceBareID(world.communityC, "create/"+imagelessSlug, imagelessID)
+	require.Empty(t, recordBlobCIDs(t, h, imagelessID), "precondition: B references no blob")
+
+	world.removeFromC("rw-imageless-edit-a", imageID)
+	world.removeFromC(imagelessSlug, imagelessID)
+	assertOneRemovalWithhold(t, h, shared[0], atURIOf(t, h, imageID), ubUserDID)
+
+	_, err := h.db.ExecContext(ctx, `DELETE FROM blobs WHERE did = $1 AND cid = $2`, ubUserDID, shared[0])
+	require.NoError(t, err)
+	assertBlobGone(t, h, ubUserDID, shared[0], "fixture: X has no stored bytes under U")
+
+	edited := world.rwPage(world.communityC, imagelessSlug, "2026-08-20T12:00:00Z",
+		world.rwImageAttachments(imagelessSlug+"-edit", imageSeed))
+	h.serveObject("/post/"+imagelessSlug, edited)
+	require.Equal(t, http.StatusAccepted, h.deliver(world.communityC, map[string]any{
+		"id":       world.communityC.id + "/activities/announce/update/" + imagelessSlug,
+		"type":     "Announce",
+		"actor":    world.communityC.id,
+		"audience": world.communityC.id,
+		"object": map[string]any{
+			"id":       originOf(ubUserID) + "/activities/update/" + imagelessSlug,
+			"type":     "Update",
+			"actor":    ubUserID,
+			"audience": world.communityC.id,
+			"object":   edited,
+		},
+	}))
+	h.drain()
+
+	require.Equal(t, materialize.RemovalCodeModeratorDiscretion, removalCode(t, h, ubCommunityCDID, imagelessID),
+		"precondition: B's removal still stands after the edit")
+	assert.Equal(t, shared, recordBlobCIDs(t, h, imagelessID), "the edited B references X")
+	assertBlobGone(t, h, ubUserDID, shared[0], "a removed post's edit does not store X's bytes")
+	assertBlobRefused(t, h, ubUserDID, shared[0], "only removed posts reference X")
+}
+
+// TestARemovalServesAnImageAnotherLivePostOfTheAuthorStillUses (B3).
 //
 // GIVEN U's postv2 in C and U's postv2 in D carrying byte-identical images (one
-// CID in U's repo); WHEN C removes its post THEN getBlob refuses that CID under
-// U's DID, even though the post in D is live and references it.
-func TestARemovalWithholdsAnImageAnotherLivePostOfTheAuthorStillUses(t *testing.T) {
+// CID in U's repo); WHEN C removes its post THEN getBlob serves that CID under
+// U's DID, because the post in D is live and references it, and the removed
+// post's community-removal row still stands.
+func TestARemovalServesAnImageAnotherLivePostOfTheAuthorStillUses(t *testing.T) {
 	world := newUpstreamBanWorld(t)
 	h := world.h
 
@@ -405,8 +571,32 @@ func TestARemovalWithholdsAnImageAnotherLivePostOfTheAuthorStillUses(t *testing.
 	assert.Equal(t, shared, recordBlobCIDs(t, h, liveID), "D's live post still references the shared image")
 
 	assertBlobStored(t, h, ubUserDID, shared[0], "a removal keeps the bytes")
-	assertBlobRefused(t, h, ubUserDID, shared[0], "an image of a removed post, also used by a live post")
+	assertBlobServed(t, h, ubUserDID, shared[0], "an image of a removed post that a live post also uses")
 	assertOneRemovalWithhold(t, h, shared[0], atURIOf(t, h, removedID), ubUserDID)
+}
+
+// TestARemovedPostsImageIsServedUntilTheOtherPostInTheCommunityUsingItIsRemoved.
+//
+// GIVEN U's postv2s A and B in C carrying byte-identical images (one CID);
+// WHEN C removes A THEN getBlob serves the CID (B is live and references it);
+// WHEN C then removes B THEN getBlob refuses it (no live record references it)
+// and its bytes stay stored.
+func TestARemovedPostsImageIsServedUntilTheOtherPostInTheCommunityUsingItIsRemoved(t *testing.T) {
+	world := newUpstreamBanWorld(t)
+	h := world.h
+
+	firstID := world.imagePost(world.communityC, "rw-same-first", "rw-same-shared")
+	secondID := world.imagePost(world.communityC, "rw-same-second", "rw-same-shared")
+	shared := recordBlobCIDs(t, h, firstID)
+	require.Equal(t, shared, recordBlobCIDs(t, h, secondID), "precondition: both posts reference the one shared CID")
+
+	world.removeFromC("rw-same-first", firstID)
+	assertOneRemovalWithhold(t, h, shared[0], atURIOf(t, h, firstID), ubUserDID)
+	assertBlobServed(t, h, ubUserDID, shared[0], "the second post in C is live and references the image")
+
+	world.removeFromC("rw-same-second", secondID)
+	assertBlobStored(t, h, ubUserDID, shared[0], "the removals keep the bytes")
+	assertBlobRefused(t, h, ubUserDID, shared[0], "every post referencing the image is removed")
 }
 
 // TestARemovedPostRematerializedWhileItsImageOriginFailsKeepsTheImageRefused.
@@ -591,13 +781,14 @@ func TestAnOperatorWithholdOutlivesACommunityRemovalAndItsRestore(t *testing.T) 
 	}
 }
 
-// TestASharedImageStaysWithheldUntilEveryRemovedPostUsingItIsRestored (B6).
+// TestASharedImageOfTwoRemovedPostsIsServedOnceEitherIsRestored (B6).
 //
 // GIVEN U's two postv2s in C carrying byte-identical images (one CID), both
-// removed by C; WHEN C restores the first THEN the shared CID is still refused
-// (the second post's removal withholds it); WHEN C then restores the second
-// THEN it is served.
-func TestASharedImageStaysWithheldUntilEveryRemovedPostUsingItIsRestored(t *testing.T) {
+// removed by C (the CID refused); WHEN C restores the first THEN the shared
+// CID is served (the first post is live again) while the second post's
+// community-removal row stands; WHEN C then restores the second THEN no row is
+// active and it is still served.
+func TestASharedImageOfTwoRemovedPostsIsServedOnceEitherIsRestored(t *testing.T) {
 	world := newUpstreamBanWorld(t)
 	h := world.h
 
@@ -617,9 +808,10 @@ func TestASharedImageStaysWithheldUntilEveryRemovedPostUsingItIsRestored(t *test
 	}
 	assert.ElementsMatch(t, []string{atURIOf(t, h, firstID), atURIOf(t, h, secondID)}, subjects,
 		"one active community-removal row per removed post referencing the shared CID")
+	assertBlobRefused(t, h, ubUserDID, sharedCID, "every post referencing the image is removed")
 
 	world.restoreInC("rw-b6-first", firstID)
-	assertBlobRefused(t, h, ubUserDID, sharedCID, "the second post is still removed")
+	assertBlobServed(t, h, ubUserDID, sharedCID, "the restored first post is live and references the image")
 	assertOneRemovalWithhold(t, h, sharedCID, atURIOf(t, h, secondID), ubUserDID)
 
 	world.restoreInC("rw-b6-second", secondID)

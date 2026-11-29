@@ -77,6 +77,10 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 	// the actor's profile collection and rkey "self". Refused before anything
 	// is ensured, so the refusal costs no community or author a DID.
 	existing, err := m.objects.GetByAPID(ctx, page.ID)
+	// boundCommunityDID is the community the post is bound to: its stored
+	// community when it has a mapping, else the delivering community's DID
+	// (set once that community is ensured).
+	var boundCommunityDID string
 	switch {
 	case err == nil:
 		if existing.Collection != CollectionPost && existing.Collection != CollectionPostV2 {
@@ -93,6 +97,7 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 		if err := m.requireBoundCommunity(ctx, stored, communityIRI, page.ID); err != nil {
 			return nil, err
 		}
+		boundCommunityDID = stored
 		// The refusal commitRecord would make, made before the record is
 		// built: building fetches and stores the Page's media, and a deleted
 		// post's image stored now would sit under the author's DID with no
@@ -111,6 +116,9 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 	community, err := m.EnsureCommunity(ctx, groupRef)
 	if err != nil {
 		return nil, err
+	}
+	if existing == nil {
+		boundCommunityDID = community.DID
 	}
 	author, err := m.EnsureActor(ctx, authorRef)
 	if err != nil {
@@ -153,10 +161,20 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 		}
 		record = m.buildPostV2Record(ctx, page, community.DID, author, authorDoc, did)
 	}
+	// The media store counts the post as a live reference of its images
+	// only when its community has no removal of it standing, so a
+	// community-removal withhold of another post by the same author does not
+	// refuse them. A removed post's media is stored only where nothing
+	// withholds it. A legacy post record, or one whose community is unknown,
+	// always counts: only postv2 records and comments are removable.
+	mediaSubjectURI, err := m.postMediaSubjectURI(ctx, did, collection, rkey, boundCommunityDID)
+	if err != nil {
+		return nil, err
+	}
 	// Embed media is fetched into the record's repo. A byte-store failure
 	// fails the post before anything is committed for it, so it is retried
 	// with its images rather than bridged without them.
-	embed, err := m.buildPostEmbed(ctx, page, did)
+	embed, err := m.buildPostEmbed(ctx, page, mediaTarget{did: did, subjectURI: mediaSubjectURI})
 	if err != nil {
 		return nil, err
 	}
@@ -343,14 +361,14 @@ func (m *Materializer) fillPostContent(page *ap.Object, record map[string]any, m
 	}
 }
 
-// fetchEmbedImage stores one embed image in repoDID and returns its
+// fetchEmbedImage stores one embed image in target.did and returns its
 // social.coves.embed.images#image entry with the aspect ratio of the stored
 // bytes, so clients can size the frame before the image loads. It returns
 // nil when the image is omitted, and an error only for a byte-store failure.
-func (m *Materializer) fetchEmbedImage(ctx context.Context, repoDID, url string) (map[string]any, error) {
+func (m *Materializer) fetchEmbedImage(ctx context.Context, target mediaTarget, url string) (map[string]any, error) {
 	// A fetch failure is logged in fetchMedia; post images are optional, but
 	// a byte-store failure fails the post so it is retried with its image.
-	blob, data, err := m.fetchMedia(ctx, repoDID, url, slotEmbedImage)
+	blob, data, err := m.fetchMedia(ctx, target, url, slotEmbedImage)
 	if errors.IsBlobStoreUnavailable(err) {
 		return nil, err
 	}
@@ -368,13 +386,15 @@ func (m *Materializer) fetchEmbedImage(ctx context.Context, repoDID, url string)
 }
 
 // buildPostEmbed maps the Page's attachments onto the post embed union:
-// image attachments → social.coves.embed.images (blobs in repoDID, the repo
+// image attachments → social.coves.embed.images (blobs in target.did, the repo
 // that will hold the record); a link attachment (or `url`) →
 // social.coves.embed.external with the Lemmy-provided thumbnail as thumb,
 // falling back to the link's unfurled thumbnail (YouTube oEmbed or og:image)
-// when the Page has none or it fails to fetch. A byte-store failure for any
-// of that media is returned as an error.
-func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, repoDID string) (map[string]any, error) {
+// when the Page has none or it fails to fetch. The media is stored for
+// target (see mediaTarget): its subjectURI is the at-uri of the record the
+// media is for when that record is not removed, or "" (see PutRecordBlob). A
+// byte-store failure for any of that media is returned as an error.
+func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, target mediaTarget) (map[string]any, error) {
 	var images []any
 	var externalLink *ap.Link
 	for i := range page.Attach {
@@ -390,7 +410,7 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, repo
 			if len(images) >= 8 {
 				continue // lexicon maxLength
 			}
-			image, err := m.fetchEmbedImage(ctx, repoDID, href)
+			image, err := m.fetchEmbedImage(ctx, target, href)
 			if err != nil {
 				return nil, err
 			}
@@ -427,7 +447,7 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, repo
 		// No link, no images. A Lemmy thumbnail alone (image posts sometimes
 		// deliver the pictrs file in `image`) still makes an images embed.
 		if thumbURL := imageURL(page.Image); thumbURL != "" {
-			image, err := m.fetchEmbedImage(ctx, repoDID, thumbURL)
+			image, err := m.fetchEmbedImage(ctx, target, thumbURL)
 			if err != nil {
 				return nil, err
 			}
@@ -446,7 +466,7 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, repo
 		external["title"] = truncateGraphemes(title, 500)
 	}
 	if thumbURL := imageURL(page.Image); thumbURL != "" {
-		blob, err := m.fetchBlob(ctx, repoDID, thumbURL, slotExternalThumb)
+		blob, err := m.fetchBlob(ctx, target, thumbURL, slotExternalThumb)
 		if err != nil {
 			return nil, err
 		}
@@ -455,7 +475,7 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, repo
 		}
 	}
 	if _, ok := external["thumb"]; !ok && m.linkPreviews != nil {
-		blob, err := m.unfurlThumb(ctx, repoDID, uri)
+		blob, err := m.unfurlThumb(ctx, target, uri)
 		if err != nil {
 			return nil, err
 		}
@@ -475,10 +495,10 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, repo
 // never cuts it. Every failure is logged (fetchAndStoreMedia logs its own)
 // and leaves the embed without a thumb, except a byte-store failure, which
 // is returned so the materialization is retried with its thumb.
-func (m *Materializer) unfurlThumb(ctx context.Context, repoDID, uri string) (*atdata.Blob, error) {
+func (m *Materializer) unfurlThumb(ctx context.Context, target mediaTarget, uri string) (*atdata.Blob, error) {
 	if err := ctx.Err(); err != nil {
 		m.logger.Warn("link thumbnail unfurl skipped",
-			"uri", uri, "did", repoDID, "reason", "context ended", "error", err)
+			"uri", uri, "did", target.did, "reason", "context ended", "error", err)
 		return nil, nil
 	}
 	// One deadline covers the resolve and the thumbnail download, so a slow
@@ -491,22 +511,43 @@ func (m *Materializer) unfurlThumb(ctx context.Context, repoDID, uri string) (*a
 		// own deadline expiring with the parent still live is a failure.
 		if ctx.Err() != nil && (stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded)) {
 			m.logger.Warn("link thumbnail unfurl skipped",
-				"uri", uri, "did", repoDID, "reason", "context ended", "error", err)
+				"uri", uri, "did", target.did, "reason", "context ended", "error", err)
 			return nil, nil
 		}
-		m.logger.Warn("link thumbnail unfurl failed", "uri", uri, "did", repoDID, "error", err)
+		m.logger.Warn("link thumbnail unfurl failed", "uri", uri, "did", target.did, "error", err)
 		return nil, nil
 	}
 	if thumbURL == "" {
 		return nil, nil
 	}
-	blob, _, err := m.fetchAndStoreMedia(unfurlCtx, ctx, repoDID, thumbURL, slotExternalThumb)
+	blob, _, err := m.fetchAndStoreMedia(unfurlCtx, ctx, target, thumbURL, slotExternalThumb)
 	if errors.IsBlobStoreUnavailable(err) {
 		return nil, err
 	}
 	// Any other error is the origin's (fetchAndStoreMedia logged it): the
 	// embed goes without a thumb, as fetchBlob does.
 	return blob, nil
+}
+
+// postMediaSubjectURI is the at-uri of the post record at did/collection/rkey
+// for its media store, or "" when the community the post is bound to has a
+// removal of it standing, read from that community's removal record. A
+// legacy social.coves.community.post record, or one whose community is
+// unknown (communityDID ""), always gets its at-uri: only postv2 records and
+// comments are removable.
+func (m *Materializer) postMediaSubjectURI(ctx context.Context, did, collection, rkey, communityDID string) (string, error) {
+	subjectURI := "at://" + did + "/" + collection + "/" + rkey
+	if collection != CollectionPostV2 || communityDID == "" {
+		return subjectURI, nil
+	}
+	removed, err := m.removalStands(ctx, communityDID, SubjectRKey(subjectURI))
+	if err != nil {
+		return "", err
+	}
+	if removed {
+		return "", nil
+	}
+	return subjectURI, nil
 }
 
 // isSafeLinkScheme restricts bridge-authored clickable URIs (external

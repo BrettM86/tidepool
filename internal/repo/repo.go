@@ -916,6 +916,10 @@ func (m *Manager) finalizeCommit(ctx context.Context, tx *sql.Tx, did string, pa
 		return nil, cid.Cid{}, fmt.Errorf("repo: update repo_state for %s: %w", did, err)
 	}
 
+	if err := writeRecordBlobRefs(ctx, tx, did, records, ops); err != nil {
+		return nil, cid.Cid{}, err
+	}
+
 	// The firehose event rides the same transaction: a commit either
 	// appears on the stream exactly once or does not exist at all.
 	seq, err := appendFirehoseEvent(ctx, tx, firehoseEvent{

@@ -532,7 +532,7 @@ func (m *Materializer) fetchBlobWithCarryForward(ctx context.Context, did, colle
 	if url == "" {
 		return nil, nil
 	}
-	blob, fetchErr := m.fetchBlobClassified(ctx, did, url, slot)
+	blob, fetchErr := m.fetchRecordBlobClassified(ctx, did, "at://"+did+"/"+collection+"/"+ProfileRKey, url, slot)
 	if errors.IsBlobStoreUnavailable(fetchErr) {
 		return nil, fetchErr
 	}

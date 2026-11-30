@@ -1,0 +1,31 @@
+{
+  "type": "Application",
+  "id": "https://lemmy10.test/",
+  "name": "Lemmy10",
+  "preferredUsername": "lemmy10.test",
+  "description": "A test instance",
+  "content": "<p>Lemmy10 sidebar</p>\\n",
+  "mediaType": "text/html",
+  "source": {
+    "content": "Lemmy10 sidebar",
+    "mediaType": "text/markdown"
+  },
+  "inbox": "https://lemmy10.test/inbox",
+  "outbox": "https://lemmy10.test/outbox",
+  "publicKey": {
+    "id": "https://lemmy10.test/#main-key",
+    "owner": "https://lemmy10.test/",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+  },
+  "language": [
+    {
+      "identifier": "fr",
+      "name": "Français"
+    },
+    {
+      "identifier": "es",
+      "name": "Español"
+    }
+  ],
+  "published": "2022-01-19T21:52:11.110741Z"
+}

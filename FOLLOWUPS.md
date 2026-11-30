@@ -26,14 +26,72 @@ git history, not here.
 
 ## Other platforms
 
-- PieFed, Mbin and Pylova are untested. Mbin is partly handled: `communityRef`
-  (`internal/materialize/posts.go`) reads `audience` first, which Mbin sets, and
-  Mbin's bare-URL `source` parses. If `audience` is missing, the `to`/`cc`
-  fallback only recognises Lemmy's `/c/` paths (`containsCommunityPath` in
-  `internal/ingest/handler.go` has the same rule), so Mbin's `/m/` groups are
-  missed. PieFed and Pylova have no captured fixtures.
-- Lemmy 1.0 (API v4) is untested. The harness, seeder and WebFinger code target
-  Lemmy 0.19.x (API v3), pinned at 0.19.20.
+- PieFed 1.8.8, PyLova 0.3.0, Mbin 1.11.0 and Lemmy 1.0.0-beta.3 are
+  unit-tested from fixtures taken from their source at the pinned tag.
+  Lemmy 0.19.20 has an e2e lane on every run, and Lemmy 1.0.0-beta.3
+  (`PEER=lemmy10 make e2e`) and PieFed 1.8.8 (`PEER=piefed make e2e`) one
+  on demand. The README "Supported peers" matrix lists
+  the open gaps by ID. Each gap ID below has a backlog issue that is its
+  record:
+  - Mbin bare activities (Q1 deferred, G5): mbin-bare-create-page-dropped,
+    mbin-bare-update-dropped, mbin-bare-create-comment-dropped,
+    mbin-favourite-like-bare-dropped, mbin-boost-person-announce-skipped,
+    mbin-boosts-lost-in-mixed-communities,
+    mbin-mod-delete-same-host-treated-as-self-delete,
+    mbin-mod-removal-cross-host-ignored, mbin-lock-bare-ignored,
+    mbin-magazine-ban-bare-ignored.
+  - Consent, attended (G16):
+    lemmy10-consent-nobridge-in-group-description-missed,
+    lemmy10-fidelity-post-flairs-dropped. Tidepool already shows a Lemmy 1.0
+    community's short `description` on its bridged profile, but `#nobridge`
+    in that `description` is not yet honoured. Do not deploy the
+    `description` change without the G16 fix unless that window is accepted.
+  - Consent, attended, no README cell (with G16):
+    generic-users-nobot-string-source-ignored. `#nobot` in a string-form
+    `source` on a Person is not read as an opt-out. No pinned peer sends that
+    shape (Mbin sends no `source` on a Person), so it is an edge case, not a
+    peer gap.
+  - Privacy, attended (G4, Q3 refuse private communities):
+    lemmy10-communities-private-content-bridged-publicly,
+    lemmy10-outbound-private-community-rejects-public.
+  - Moderation authority, attended, investigate, no README cell:
+    lemmy-mod-comment-removal-lifted-by-author-undelete (a comment-removal
+    lift by a summary-less Undo{Delete} not attributable to the moderator or
+    the author). `liftBridgedCommentRemoval` in `internal/ingest/consent.go`
+    has no software gate, unlike `postRemovalLift`. An author's own undelete
+    does not lift: `deleteIsCommunityRemoval` returns false when
+    `deleteIsByAuthor` matches, so the lift returns early. The lift runs only
+    after `fetchBoundSameAuthority` succeeds, and a Lemmy origin that serves a
+    removed comment as 410 skips the restore, so reachability on Lemmy is
+    unshown.
+  - piefed-backfill-null-author-dropped, pylova-telegram-spoiler-unrendered.
+  - PieFed permanent ban (found by the PieFed lane, does not downgrade a cell):
+    piefed-permanent-ban-far-future-expiry. PieFed sends a permanent
+    community ban with `endTime`/`expires` 2100-01-01, and Tidepool copies
+    it into the ban record's `expiresAt`. The ban is in force; the README
+    lists it as documented behaviour, as it does
+    pylova-permanent-ban-as-2100-expiry. Pinned on the piefed e2e lane.
+  - Instance listing on a development bridge (found by the PieFed and PyLova
+    lanes, not scheduled): http-bridge-instance-listing-https-peer. The
+    lister reads every host over `BRIDGE_SCHEME`, not over each host's own
+    scheme. On an http bridge an https peer redirects to https and every
+    `https://` actor id fails the scheme match (`actorIDOnHost`), so an
+    `instances` entry follows nothing; on Mbin, `mbinMagazineRef.actorID`
+    builds `http://<host>/m/<name>`, which passes the host check as a wrong
+    id. Dev and e2e only: `internal/config/config.go` refuses
+    `BRIDGE_SCHEME=http` in production. Fix: an https profile on the piefed
+    and pylova lanes, or a per-host lister scheme. Pinned on the piefed and
+    pylova e2e lanes.
+  - Mbin post walk, upstream, no Tidepool fix:
+    mbin-entries-count-cached-forever. Mbin caches the `/api/entries` count
+    with no expiry while it is at most 1000
+    (mbin src/Pagination/NativeQueryAdapter.php), so `maxPage` can be stale
+    and a page past it answers 500. Tidepool stops at `maxPage` and cannot
+    reach entries past a stale count. Documented on the mbin e2e lane.
+- If `audience` is missing, the `to`/`cc` community fallback only recognises
+  Lemmy's `/c/` paths (`containsCommunityPath` in `internal/ingest/handler.go`
+  and the materializer have the same rule), so Mbin's `/m/` groups are missed.
+  Mbin sets `audience`, so this matters only when it is absent.
 - Lemmy does not federate a post author's own automatic upvote. A newly bridged
   post can show one upvote fewer than Lemmy until a backfill re-seed.
 - Lemmy 0.19.x does not federate profile edits. A user who adds `#nobridge` is

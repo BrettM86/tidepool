@@ -1,0 +1,58 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "actor": "https://piefed.test/c/tidetest",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000041",
+    "type": "Create",
+    "actor": "https://mbin.test/u/alice",
+    "published": "2026-11-02T13:00:00+00:00",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public",
+      "https://piefed.test/u/alice"
+    ],
+    "cc": [
+      "https://piefed.test/c/tidetest",
+      "https://mbin.test/u/alice/followers"
+    ],
+    "object": {
+      "id": "https://mbin.test/m/tidetest@piefed.test/t/6/-/comment/9",
+      "type": "Note",
+      "attributedTo": "https://mbin.test/u/alice",
+      "inReplyTo": "https://piefed.test/post/42",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public",
+        "https://piefed.test/u/alice"
+      ],
+      "cc": [
+        "https://piefed.test/c/tidetest",
+        "https://mbin.test/u/alice/followers"
+      ],
+      "audience": "https://piefed.test/c/tidetest",
+      "sensitive": false,
+      "content": "<p>An Mbin reply, as announced.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "An Mbin reply, as announced.",
+        "mediaType": "text/markdown"
+      },
+      "url": "https://mbin.test/m/tidetest@piefed.test/t/6/-/comment/9",
+      "tag": [],
+      "published": "2026-11-02T13:00:00+00:00",
+      "contentMap": {
+        "en": "<p>An Mbin reply, as announced.</p>\n"
+      }
+    },
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "type": "Announce",
+  "id": "https://piefed.test/activities/announce/Mb3aB4cD5eF6gH7"
+}

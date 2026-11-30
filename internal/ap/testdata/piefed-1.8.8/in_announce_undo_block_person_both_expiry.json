@@ -1,0 +1,45 @@
+{
+  "id": "https://piefed.test/activities/announce/Ub2aN5nC8eU1bK4",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/undo/Ub3nD6oB9lO2cK5",
+    "type": "Undo",
+    "actor": "https://piefed.test/u/bob",
+    "object": {
+      "id": "https://piefed.test/activities/block/Ub4lO7cK0bA3nE6",
+      "type": "Block",
+      "actor": "https://piefed.test/u/bob",
+      "object": "https://piefed.test/u/mallory",
+      "target": "https://piefed.test/c/tidetest",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://piefed.test/c/tidetest"
+      ],
+      "endTime": "2026-11-03T09:30:12.345678+00:00",
+      "expires": "2026-11-03T09:30:12.345678+00:00",
+      "removeData": false,
+      "summary": "Un-banned",
+      "audience": "https://piefed.test/c/tidetest"
+    },
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://piefed.test/c/tidetest"
+    ],
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ]
+}

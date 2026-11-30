@@ -200,6 +200,123 @@ func TestMigration035_DownRefusesWithIdentityEvents(t *testing.T) {
 	assert.Equal(t, int64(35), version, "the refused Down must leave the schema at 035")
 }
 
+// TestMigration073_SeedsPostHistoryForPendingDeliveries pins that 073 gives a
+// delivery already pending at deploy the POST history its last outcome
+// implies, as postHistory would have recorded it: a no-answer class
+// (transport, timeout, 5xx) counts one unanswered POST; a definitive 4xx,
+// inbox_gone or inbox_resolve status keeps its status as the rejection, but
+// 401/408/429 do not. A 4xx whose excerpt is a Lemmy dedupe body is a 4xx like
+// any other: the columns cannot say whether the earlier POST was refused or
+// timed out, so 073 records the 400 as the rejection and the next dedupe
+// poisons the row (TestWorker_PreFixRefusalThenDedupeIsPoisonedAfterMigration073
+// drives that dedupe through the worker). Terminal rows are left without
+// history.
+func TestMigration073_SeedsPostHistoryForPendingDeliveries(t *testing.T) {
+	database := testDB(t) // already migrated up by the harness
+	ctx := context.Background()
+	testutil.Truncate(t, database, "outbound_deliveries", "outbound_activities")
+	t.Cleanup(func() {
+		assert.NoError(t, db.MigrateUp(ctx, database))
+		testutil.Truncate(t, database, "outbound_deliveries", "outbound_activities")
+	})
+
+	require.NoError(t, db.MigrateDownTo(ctx, database, 72))
+	for _, row := range []struct {
+		activityID string
+		state      string
+		class      string
+		status     any
+		excerpt    string
+	}{
+		{"https://coves.test/ap/activity/m068transport", "pending", "transport", nil, ""},
+		{"https://coves.test/ap/activity/m068timeout", "pending", "timeout", nil, ""},
+		{"https://coves.test/ap/activity/m068server", "pending", "5xx", 503, "Service Unavailable"},
+		{"https://coves.test/ap/activity/m068rejected", "pending", "4xx", 400, `{"error":"invalid_community"}`},
+		{"https://coves.test/ap/activity/m068ratelimited", "pending", "4xx", 429, "Too Many Requests"},
+		{"https://coves.test/ap/activity/m068inboxgone", "pending", "inbox_gone", 404, "Not Found"},
+		{"https://coves.test/ap/activity/m068inboxresolve", "pending", "inbox_resolve", 404, "Not Found"},
+		{"https://coves.test/ap/activity/m068dedupe019", "pending", "4xx", 400, `{"error":"unknown","message":""}`},
+		{"https://coves.test/ap/activity/m068dedupe10", "pending", "4xx", 400, `{"error":"couldnt_create","cause":"CouldntCreate"}`},
+		// POST 1 refused, POST 2 met the dedupe: what the old worker left behind.
+		{"https://coves.test/ap/activity/m068refusaldedupe", "pending", "4xx", 400, `{"error":"couldnt_create","cause":"CouldntCreate"}`},
+		{"https://coves.test/ap/activity/m068poisoned", "poisoned", "4xx", 400, ""},
+	} {
+		_, err := database.ExecContext(ctx, `
+			INSERT INTO outbound_activities (activity_id, actor_did, kind, payload)
+			VALUES ($1, 'did:plc:m068actor0000000000000', 'Create', '{}')`, row.activityID)
+		require.NoError(t, err)
+		_, err = database.ExecContext(ctx, `
+			INSERT INTO outbound_deliveries
+				(activity_id, target_inbox, ordering_key, state, attempts, last_error_class, last_status_code, response_excerpt)
+			VALUES ($1, 'https://lemmy.test/inbox', 'https://lemmy.test/c/tech', $2, 1, $3, $4, $5)`,
+			row.activityID, row.state, row.class, row.status, row.excerpt)
+		require.NoError(t, err)
+	}
+	_, err := database.ExecContext(ctx, `UPDATE outbound_deliveries SET attempts = 2
+		WHERE activity_id = 'https://coves.test/ap/activity/m068refusaldedupe'`)
+	require.NoError(t, err)
+	require.NoError(t, db.MigrateUp(ctx, database))
+
+	deliveries := NewOutboundDeliveries(database)
+	get := func(activityID string) *OutboundDelivery {
+		t.Helper()
+		d, err := deliveries.Get(ctx, activityID, "https://lemmy.test/inbox")
+		require.NoError(t, err)
+		require.NotNil(t, d)
+		return d
+	}
+
+	transport := get("https://coves.test/ap/activity/m068transport")
+	assert.Equal(t, 1, transport.UnansweredPosts, "a pending transport failure counts one unanswered POST")
+	assert.Nil(t, transport.RejectedStatusCode)
+
+	for _, unanswered := range []struct{ activityID, reason string }{
+		{"https://coves.test/ap/activity/m068timeout", "a pending timeout counts one unanswered POST"},
+		{"https://coves.test/ap/activity/m068server", "a pending 5xx counts one unanswered POST"},
+	} {
+		d := get(unanswered.activityID)
+		assert.Equal(t, 1, d.UnansweredPosts, unanswered.reason)
+		assert.Nil(t, d.RejectedStatusCode, unanswered.reason+" and carries no rejection")
+	}
+
+	for _, gone := range []struct{ activityID, reason string }{
+		{"https://coves.test/ap/activity/m068inboxgone", "a pending inbox_gone 404 keeps its status as the rejection"},
+		{"https://coves.test/ap/activity/m068inboxresolve", "a pending inbox_resolve 404 keeps its status as the rejection"},
+	} {
+		d := get(gone.activityID)
+		assert.Equal(t, 0, d.UnansweredPosts, gone.reason)
+		if assert.NotNil(t, d.RejectedStatusCode, gone.reason) {
+			assert.Equal(t, 404, *d.RejectedStatusCode, gone.reason)
+		}
+	}
+
+	for _, dedupe := range []struct{ activityID, reason string }{
+		{"https://coves.test/ap/activity/m068dedupe019", "a pending 4xx carrying the Lemmy 0.19 dedupe body keeps its 400 as the rejection"},
+		{"https://coves.test/ap/activity/m068dedupe10", "a pending 4xx carrying the Lemmy 1.0 dedupe body keeps its 400 as the rejection"},
+		{"https://coves.test/ap/activity/m068refusaldedupe", "a refusal then the dedupe keeps its 400 as the rejection, so the next dedupe poisons it"},
+	} {
+		d := get(dedupe.activityID)
+		assert.Equal(t, 0, d.UnansweredPosts, dedupe.reason+" and counts no unanswered POST")
+		if assert.NotNil(t, d.RejectedStatusCode, dedupe.reason) {
+			assert.Equal(t, 400, *d.RejectedStatusCode, dedupe.reason)
+		}
+	}
+
+	rateLimited := get("https://coves.test/ap/activity/m068ratelimited")
+	assert.Equal(t, 0, rateLimited.UnansweredPosts)
+	assert.Nil(t, rateLimited.RejectedStatusCode, "a pending 429 is not a rejection")
+
+	rejected := get("https://coves.test/ap/activity/m068rejected")
+	assert.Equal(t, 0, rejected.UnansweredPosts)
+	if assert.NotNil(t, rejected.RejectedStatusCode, "a pending 4xx keeps its status as the rejection") {
+		assert.Equal(t, 400, *rejected.RejectedStatusCode)
+	}
+
+	poisoned := get("https://coves.test/ap/activity/m068poisoned")
+	assert.Equal(t, 0, poisoned.UnansweredPosts, "a terminal row gets no history")
+	assert.Nil(t, poisoned.RejectedStatusCode)
+}
+
 // migration050Vote inserts one outbound_votes row by raw SQL (the store layer
 // may not match the schema version under test).
 func migration050Vote(t *testing.T, database *sql.DB, voteATURI, subjectATURI, activityID, state string) {
@@ -319,4 +436,21 @@ func TestMigration050_DownRefusesWithTwoRowsPerPair(t *testing.T) {
 	require.NoError(t, database.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM outbound_votes WHERE vote_at_uri IN ($1, $2)`, m050VoteA, m050VoteA2).Scan(&n))
 	assert.Equal(t, 2, n, "both rows survive")
+}
+
+// TestMigration075_DownRefusesWithARefusedVote: the pre-075 CHECK has no
+// 'refused', and Down rewrites nothing, so it must refuse while a refused
+// vote exists, leaving the row as it was.
+func TestMigration075_DownRefusesWithARefusedVote(t *testing.T) {
+	database := migration050Fixture(t)
+	ctx := context.Background()
+
+	migration050Vote(t, database, m050VoteA, m050SubjectA, m050LikeA, "refused")
+
+	require.Error(t, db.MigrateDownTo(ctx, database, 74), "075 Down must refuse")
+
+	var state string
+	require.NoError(t, database.QueryRowContext(ctx,
+		`SELECT delivered_state FROM outbound_votes WHERE vote_at_uri = $1`, m050VoteA).Scan(&state))
+	assert.Equal(t, "refused", state, "the refused row survives")
 }

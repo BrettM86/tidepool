@@ -80,24 +80,28 @@ type facetScenario struct {
 // TestNativeFacets_LemmyStoresRenderedMarkdown is the real-infrastructure
 // acceptance test for rendering native Coves facets into Lemmy markdown.
 func TestNativeFacets_LemmyStoresRenderedMarkdown(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 
 	// A Lemmy community the bridge follows: the acceptance engine admits
 	// native posts only into communities with an ACCEPTED Follow.
-	owner := h.registerUser(t, h.uniqueName(t, "fct_own"))
+	owner := h.peer.RegisterUser(t, h.uniqueName(t, "fct_own"))
 	name := h.uniqueName(t, "fct_comm")
-	community := owner.createCommunity(t, name, "native facets "+name)
-	sub := h.subscribeCommunity(t, "!"+name+"@lemmy")
+	community := owner.CreateCommunity(t, name, "native facets "+name)
+	sub := h.subscribeCommunity(t, "!"+name+"@"+h.peer.Host(t))
 	if sub.DID == "" {
 		t.Fatalf("subscribed %s but the bridge reported no community DID: %+v", name, sub)
 	}
 	t.Logf("bridged community %s → %s", community.APID, sub.DID)
 
-	pds := &pdsClient{http: h.http}
-	if err := pds.createSession(nativeHandle, nativePassword); err != nil {
-		t.Fatalf("createSession as the native bootstrap account %q at %s: %v", nativeHandle, pdsURL(), err)
-	}
+	// The posts are split across fresh native accounts, at most 4 from each:
+	// PieFed refuses the fifth post of a persona younger than a day (piefed
+	// app/utils.py:2105).
+	const postsPerAuthor = 4
+	var authors []*pdsClient
 
 	scenarios := []facetScenario{
 		{
@@ -161,9 +165,9 @@ func TestNativeFacets_LemmyStoresRenderedMarkdown(t *testing.T) {
 			name:    "literal bang before a link is escaped",
 			content: "Wow!click",
 			facets: func(t *testing.T, c string) []any {
-				return []any{facetOver(t, c, "click", map[string]any{"$type": facetLink, "uri": "https://example.com/p.png"})}
+				return []any{facetOver(t, c, "click", map[string]any{"$type": facetLink, "uri": fixtureURL("/p.png")})}
 			},
-			want: `Wow\![click](https://example.com/p.png)`,
+			want: `Wow\![click](` + fixtureURL("/p.png") + ")",
 		},
 		{
 			name:    "bold",
@@ -177,9 +181,9 @@ func TestNativeFacets_LemmyStoresRenderedMarkdown(t *testing.T) {
 			name:    "plain link",
 			content: "visit the site",
 			facets: func(t *testing.T, c string) []any {
-				return []any{facetOver(t, c, "the site", map[string]any{"$type": facetLink, "uri": "https://example.com/page"})}
+				return []any{facetOver(t, c, "the site", map[string]any{"$type": facetLink, "uri": fixtureURL("/page")})}
 			},
-			want: "visit [the site](https://example.com/page)",
+			want: "visit [the site](" + fixtureURL("/page") + ")",
 		},
 	}
 
@@ -198,7 +202,11 @@ func TestNativeFacets_LemmyStoresRenderedMarkdown(t *testing.T) {
 			"facets":    sc.facets(t, sc.content),
 			"createdAt": time.Now().UTC().Format(time.RFC3339),
 		}
-		uri, _, err := pds.createRecord(colPostV2, rkey, record)
+		if i%postsPerAuthor == 0 {
+			author, _ := newNativeAccount(t, h, fmt.Sprintf("fct%d", i/postsPerAuthor))
+			authors = append(authors, author)
+		}
+		uri, _, err := authors[i/postsPerAuthor].createRecord(colPostV2, rkey, record)
 		if err != nil {
 			t.Fatalf("createRecord for %q: %v", sc.name, err)
 		}
@@ -238,7 +246,7 @@ func (h *harness) awaitLemmyPostBody(t *testing.T, communityID int, title, commu
 	for {
 		var body string
 		var found bool
-		body, found, lastErr = h.lemmyPostBody(communityID, title)
+		body, found, lastErr = h.peer.ReadPost(communityID, title)
 		if found {
 			return body
 		}
@@ -248,34 +256,6 @@ func (h *harness) awaitLemmyPostBody(t *testing.T, communityID int, title, commu
 		}
 		time.Sleep(time.Second)
 	}
-}
-
-// lemmyPostBody reads the community's newest posts from Lemmy once and returns
-// the stored markdown body of the post titled title. found is false with a nil
-// err only when Lemmy answered and the post is not there.
-func (h *harness) lemmyPostBody(communityID int, title string) (body string, found bool, err error) {
-	query := url.Values{
-		"community_id": {fmt.Sprint(communityID)},
-		"sort":         {"New"},
-		"limit":        {"50"},
-	}
-	var out struct {
-		Posts []struct {
-			Post struct {
-				Name string `json:"name"`
-				Body string `json:"body"`
-			} `json:"post"`
-		} `json:"posts"`
-	}
-	if err := h.admin.do(http.MethodGet, "/api/v3/post/list?"+query.Encode(), nil, &out); err != nil {
-		return "", false, err
-	}
-	for _, p := range out.Posts {
-		if p.Post.Name == title {
-			return p.Post.Body, true, nil
-		}
-	}
-	return "", false, nil
 }
 
 // admissionFor describes the bridge's admission ledger row for a post.

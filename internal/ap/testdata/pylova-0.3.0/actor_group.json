@@ -1,0 +1,53 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "type": "Group",
+  "id": "https://pylova.test/c/gardening",
+  "name": "Gardening",
+  "postingWarning": null,
+  "sensitive": true,
+  "preferredUsername": "gardening",
+  "inbox": "https://pylova.test/c/gardening/inbox",
+  "outbox": "https://pylova.test/c/gardening/outbox",
+  "followers": "https://pylova.test/c/gardening/followers",
+  "moderators": "https://pylova.test/c/gardening/moderators",
+  "featured": "https://pylova.test/c/gardening/featured",
+  "attributedTo": "https://pylova.test/c/gardening/moderators",
+  "postingRestrictedToMods": false,
+  "questionAnswer": false,
+  "defaultPostType": "link",
+  "newModsWanted": false,
+  "privateMods": false,
+  "genAI": false,
+  "url": "https://pylova.test/c/gardening",
+  "publicKey": {
+    "id": "https://pylova.test/c/gardening#main-key",
+    "owner": "https://pylova.test/c/gardening",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+  },
+  "endpoints": {
+    "sharedInbox": "https://pylova.test/inbox"
+  },
+  "published": "2026-10-01T12:00:00.123456+00:00",
+  "updated": "2026-11-01T09:30:00.654321+00:00",
+  "lemmy:tagsForPosts": [],
+  "tag": [],
+  "postUrlType": "friendly",
+  "summary": "<p>Growing <strong>food</strong> and flowers.</p>\n",
+  "source": {
+    "content": "Growing **food** and flowers.",
+    "mediaType": "text/markdown"
+  },
+  "icon": {
+    "type": "Image",
+    "url": "https://pylova.test/static/media/community/ga/rd/gardening_icon.webp"
+  },
+  "language": [
+    {
+      "identifier": "en",
+      "name": "English"
+    }
+  ]
+}

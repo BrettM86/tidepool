@@ -171,7 +171,7 @@ func TestInboxDefersUnreachableContent(t *testing.T) {
 				map[string]error{unreachableHost: connectionRefused()},
 				map[string]probeAnswer{unreachableHost: probeJSON},
 				func(opts *BackfillOptions) {
-					seeder, err := votes.NewLemmySeeder(aggregator,
+					seeder, err := votes.NewLemmySeeder(aggregator, fixedSoftware("lemmy"),
 						&http.Client{Transport: rewriteTransport{target: h.fixtures.Listener.Addr().String()}},
 						"tidepool-test/1.0", nil)
 					require.NoError(t, err)
@@ -525,3 +525,43 @@ func TestRecoveredInboxPostIsAnnouncedWhileRepliesHostIsGone(t *testing.T) {
 		CreatedAt: backfillNow, NextRetryAt: time.Date(2026, 11, 8, 18, 0, 0, 0, time.UTC),
 	}}, deferredRows(t, h), "the row is kept for the replies, rescheduled to its 6h step")
 }
+
+// TestRecoveredMbinRelayMarksNativeEntry: an Mbin magazine relays carol's
+// third-host comment while the comment's origin (lemmy3.test) is down, so
+// the event is deferred. Once lemmy3.test is back, a RetryDeferred sweep
+// lands the comment under the magazine's native entry, which the recovery
+// fetched through the ancestor walk. The relay vouches for the entry as it
+// does on the live inbox path: both are community-announced.
+func TestRecoveredMbinRelayMarksNativeEntry(t *testing.T) {
+	const commentHost = "lemmy3.test"
+	ctx := context.Background()
+	h := newHarness(t)
+	h.serveMbinNodeInfo(t)
+	group := subscribePeer(t, h, mbinPeer)
+	h.newRemoteActor(mbinAliceID, mbinPeer.fixture(t, "actor_person.json"))
+	h.newRemoteActor(mbinCarolID, person(mbinCarolID, "carol", nil))
+	h.serveJSONIRI(mbinEntry, mbinPeer.fixtureBytes(t, "page_entry.json"))
+	rig := newInboxDeferRig(t, h,
+		map[string]error{commentHost: connectionRefused()},
+		map[string]probeAnswer{commentHost: probeJSON}, nil)
+
+	h.relayMbinThirdHostComment(t, group)
+	rows := deferredRows(t, h)
+	require.Len(t, rows, 1, "precondition: the relay is deferred")
+	require.Equal(t, mbinGroupID, rows[0].CommunityAPID, "precondition: the row is the magazine's")
+	require.Equal(t, commentHost, rows[0].Host, "precondition: the row waits on the comment's origin")
+
+	rig.transport.heal(commentHost)
+	rig.backfill.now = func() time.Time { return backfillNow.Add(61 * time.Minute) }
+	require.NoError(t, rig.backfill.RetryDeferred(ctx, 50))
+	require.Equal(t, []store.DeferredItem{}, deferredRows(t, h), "precondition: the comment landed")
+
+	assert.Equal(t, "community_announced", h.arrival(mbinThirdHostComment), "the recovered relay is community-announced")
+	assert.Equal(t, "community_announced", h.arrival(mbinEntry), "the recovered relay marks the magazine's native entry")
+}
+
+// fixedSoftware is a votes.SoftwareLookup naming the same software for every
+// host: "lemmy" keeps the seeder on its Lemmy 0.19 path.
+type fixedSoftware string
+
+func (s fixedSoftware) Software(context.Context, string, string) string { return string(s) }

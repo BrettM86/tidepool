@@ -31,6 +31,8 @@ import (
 //     containment is fine), clamped at level 6
 //   - Lemmy's non-CommonMark `::: spoiler Title` containers parse via
 //     spoiler.go and become a spoiler facet whose reason is the title
+//   - PyLova/Reddit inline `>!secret!<` spoilers (spoiler.go) become a
+//     reason-less spoiler facet; a closed one at line start is not a quote
 //   - inline bold/italic/strikethrough/code/link map directly
 //   - lists have no facet by design: markers are normalized into the text
 //     ("• ", "1. ") and degrade as plain lines
@@ -72,8 +74,12 @@ const (
 
 var richTextMarkdown = goldmark.New(
 	goldmark.WithExtensions(extension.Strikethrough, extension.Table, extension.Linkify),
-	goldmark.WithParserOptions(parser.WithBlockParsers(
-		util.Prioritized(spoilerBlockParser{}, spoilerParserPriority),
+	goldmark.WithParser(parser.NewParser(
+		parser.WithBlockParsers(richTextBlockParsers()...),
+		parser.WithInlineParsers(append(parser.DefaultInlineParsers(),
+			util.Prioritized(redditSpoilerParser{}, redditSpoilerParserPriority))...),
+		parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
+		parser.WithASTTransformers(util.Prioritized(redditSpoilerTransformer{}, 100)),
 	)),
 )
 
@@ -682,6 +688,11 @@ func (c *richTextConverter) renderInline(n ast.Node) {
 		c.renderImage(t)
 	case *ast.RawHTML:
 		c.renderRawHTML(t)
+	case *redditSpoilerNode:
+		c.inlineSpan(n, spoilerFeature(""))
+	case *redditSpoilerMarker:
+		// Unpaired: the delimiter stays literal text.
+		c.writeText(string(t.Segment.Value(c.source)))
 	default:
 		// Unknown inline: degrade to its children's text.
 		c.renderInlines(n)

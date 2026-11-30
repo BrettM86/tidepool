@@ -336,3 +336,115 @@ func TestResolveActorHandle(t *testing.T) {
 	assert.Equal(t, "LeftLeaningFreedomFighters@lemmy.world", handle)
 	assert.Equal(t, TypePerson, actor.Type)
 }
+
+// TestResolveHandle_TwoSelfLinks is row ap/webfinger_two_self_links. When a
+// user and a magazine share a name, Mbin answers acct:tech@<host> with two
+// rel=self application/activity+json links and no properties: the user's
+// /u/tech first, then the magazine's /m/tech (mbin
+// src/EventSubscriber/ActivityPub/UserWebFingerProfileSubscriber.php:51-52,68-69,
+// GroupWebFingerProfileSubscriber.php:48-49; both subscribers run at
+// priority 999). A "!" lookup asks for the community, so it must land on the
+// candidate whose actor document is a Group; a lookup without "!" keeps the
+// first self link.
+func TestResolveHandle_TwoSelfLinks(t *testing.T) {
+	var host string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/webfinger", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/jrd+json")
+		_, _ = fmt.Fprintf(w, `{"subject":"acct:tech@%s","links":[
+			{"rel":"self","type":"application/activity+json","href":"https://%s/u/tech"},
+			{"rel":"self","type":"application/activity+json","href":"https://%s/m/tech"}
+		]}`, host, host, host)
+	})
+	serveActor := func(path, actorType string) {
+		mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", ContentTypeActivityJSON)
+			_, _ = fmt.Fprintf(w, `{"@context":"https://www.w3.org/ns/activitystreams",
+				"id":"https://%s%s","type":%q,"preferredUsername":"tech",
+				"inbox":"https://%s%s/inbox","outbox":"https://%s%s/outbox"}`,
+				host, path, actorType, host, path, host, path)
+		})
+	}
+	serveActor("/u/tech", TypePerson)
+	serveActor("/m/tech", TypeGroup)
+	_, client, h := webfingerTestServer(t, mux)
+	host = h
+
+	cases := []struct {
+		name   string
+		handle string
+		want   string
+	}{
+		{"community lookup picks the Group", "!tech@" + host, "https://" + host + "/m/tech"},
+		{"plain lookup keeps the first self link", "tech@" + host, "https://" + host + "/u/tech"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			actorURL, err := client.ResolveHandle(context.Background(), tc.handle)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, actorURL)
+		})
+	}
+}
+
+// TestResolveHandle_TwoSelfLinks_CandidateFails covers a "!" lookup whose
+// Mbin JRD lists the same-name user before the magazine. A deleted user
+// answers 410 with a Tombstone and an unapproved user answers 404 while still
+// appearing in WebFinger (mbin UserController); neither may sink the lookup
+// of a healthy /m/tech Group. When no candidate is a Group, the first self
+// link wins, as for a handle without "!".
+func TestResolveHandle_TwoSelfLinks_CandidateFails(t *testing.T) {
+	type route struct {
+		status int
+		body   string // %[1]s is the host, %[2]s the path
+	}
+	actorBody := func(actorType string) string {
+		return `{"@context":"https://www.w3.org/ns/activitystreams",
+			"id":"https://%[1]s%[2]s","type":"` + actorType + `","preferredUsername":"tech",
+			"inbox":"https://%[1]s%[2]s/inbox","outbox":"https://%[1]s%[2]s/outbox"}`
+	}
+	tombstone := `{"@context":"https://www.w3.org/ns/activitystreams",
+		"id":"https://%[1]s%[2]s","type":"Tombstone"}`
+
+	cases := []struct {
+		name     string
+		user     route
+		magazine route
+		wantPath string
+	}{
+		{"deleted user 410 Tombstone then Group",
+			route{http.StatusGone, tombstone}, route{http.StatusOK, actorBody(TypeGroup)}, "/m/tech"},
+		{"unapproved user 404 then Group",
+			route{http.StatusNotFound, `{"error":"not found"}`}, route{http.StatusOK, actorBody(TypeGroup)}, "/m/tech"},
+		{"no Group keeps the first self link",
+			route{http.StatusOK, actorBody(TypePerson)}, route{http.StatusOK, actorBody(TypePerson)}, "/u/tech"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var host string
+			mux := http.NewServeMux()
+			mux.HandleFunc("/.well-known/webfinger", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/jrd+json")
+				_, _ = fmt.Fprintf(w, `{"subject":"acct:tech@%s","links":[
+					{"rel":"self","type":"application/activity+json","href":"https://%s/u/tech"},
+					{"rel":"self","type":"application/activity+json","href":"https://%s/m/tech"}
+				]}`, host, host, host)
+			})
+			serve := func(path string, r route) {
+				mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", ContentTypeActivityJSON)
+					w.WriteHeader(r.status)
+					_, _ = fmt.Fprintf(w, r.body, host, path)
+				})
+			}
+			serve("/u/tech", tc.user)
+			serve("/m/tech", tc.magazine)
+			_, client, h := webfingerTestServer(t, mux)
+			host = h
+
+			actorURL, err := client.ResolveHandle(context.Background(), "!tech@"+host)
+			require.NoError(t, err)
+			assert.Equal(t, "https://"+host+tc.wantPath, actorURL)
+		})
+	}
+}

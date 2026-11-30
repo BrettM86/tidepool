@@ -43,15 +43,18 @@ import (
 //     post never bridges, and the repo stays ACTIVE (reversible posture —
 //     nobridge is not the terminal Deleted).
 func TestConsent_NobridgeLifecycle(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	community, sub := setupSubscribedCommunity(t, h, "cns")
 
 	markedName := h.uniqueName(t, "mallory")
-	marked := h.registerUser(t, markedName)
-	marked.saveBio(t, "opted out of bridging #nobridge")
+	marked := h.peer.RegisterUser(t, markedName)
+	marked.SetBio(t, "opted out of bridging #nobridge")
 	controlName := h.uniqueName(t, "norma")
-	control := h.registerUser(t, controlName)
+	control := h.peer.RegisterUser(t, controlName)
 
 	cursor := cursorNow()
 	// Unfiltered: a consent miss on ANY collection must be visible.
@@ -61,9 +64,9 @@ func TestConsent_NobridgeLifecycle(t *testing.T) {
 	// post in the SAME community, so its arrival proves the marked post's
 	// processing already finished (same queue ordering key).
 	suppressedTitle := "Suppressed " + h.suffix
-	marked.createPost(t, community.ID, suppressedTitle, "must never bridge")
+	marked.CreatePost(t, community.ID, suppressedTitle, "must never bridge")
 	control1Title := "Control one " + h.suffix
-	control.createPost(t, community.ID, control1Title, "positive control")
+	control.CreatePost(t, community.ID, control1Title, "positive control")
 
 	l.await("phase-1 control post", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "title")
@@ -86,7 +89,7 @@ func TestConsent_NobridgeLifecycle(t *testing.T) {
 	assertNoMarkedOutput("phase 1 (never-bridged suppression)", suppressedTitle)
 
 	// No DID was minted: the predicted bridge handle must not exist.
-	handle := bridgedHandle(markedName)
+	handle := h.peer.BridgedHandle(markedName)
 	if did, res := h.bridgeResolveHandle(t, handle); res.status != 400 || res.errCode != "HandleNotFound" {
 		t.Fatalf("phase 1: handle %s resolves (status %d, err %q, did %q) — a DID was minted for an opted-out actor",
 			handle, res.status, res.errCode, did)
@@ -94,9 +97,9 @@ func TestConsent_NobridgeLifecycle(t *testing.T) {
 
 	// Phase 2: marker removed → bridging resumes on the next post. No TTL
 	// wait needed: suppression stored NO row, so this is a fresh actor.
-	marked.saveBio(t, "changed my mind, bridge me")
+	marked.SetBio(t, "changed my mind, bridge me")
 	resumeTitle := "Resumed " + h.suffix
-	marked.createPost(t, community.ID, resumeTitle, "bridged after opt-in")
+	marked.CreatePost(t, community.ID, resumeTitle, "bridged after opt-in")
 
 	profileEv := l.await("marked user's actor.profile after opt-in", func(e *jsEvent) bool {
 		name, _ := fieldOf(e.Commit.Record, "displayName")
@@ -126,10 +129,10 @@ func TestConsent_NobridgeLifecycle(t *testing.T) {
 	// re-fetch, gated by PROFILE_REFRESH_TTL (2s in this stack) — wait out
 	// the TTL relative to the LAST profile-sync stamp (at most the resume
 	// post's materialization, which we have already observed).
-	marked.saveBio(t, "going dark #nobridge")
+	marked.SetBio(t, "going dark #nobridge")
 	time.Sleep(profileStaleWait)
 	scrubTriggerTitle := "Scrub trigger " + h.suffix
-	marked.createPost(t, community.ID, scrubTriggerTitle, "discovers the marker, must not bridge")
+	marked.CreatePost(t, community.ID, scrubTriggerTitle, "discovers the marker, must not bridge")
 
 	// The scrub: delete commits for the resumed post (community repo) and
 	// the actor profile (author repo), each on the exact rkey observed at
@@ -146,7 +149,7 @@ func TestConsent_NobridgeLifecycle(t *testing.T) {
 	// Bounded negative for the trigger post, again anchored by a same-
 	// community control.
 	control2Title := "Control two " + h.suffix
-	control.createPost(t, community.ID, control2Title, "positive control after scrub")
+	control.CreatePost(t, community.ID, control2Title, "positive control after scrub")
 	l.await("phase-3 control post", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "title")
 		return e.Commit.Collection == colPostV2 && got == control2Title
@@ -188,12 +191,15 @@ func TestConsent_NobridgeLifecycle(t *testing.T) {
 // on the bridge's own subscribeRepos AND its relay-side consequence — bigsky
 // consumes it, marks the repo tombstoned, and stops listing it.
 func TestDeleteActor_ScrubsAndTombstones(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	community, sub := setupSubscribedCommunity(t, h, "del")
 
 	username := h.uniqueName(t, "walt")
-	user := h.registerUser(t, username)
+	user := h.peer.RegisterUser(t, username)
 
 	cursor := cursorNow()
 	// colCommunityProfile is included ONLY for the over-scrub guard below:
@@ -203,7 +209,7 @@ func TestDeleteActor_ScrubsAndTombstones(t *testing.T) {
 	l := h.newListener(t, cursor, colActorProfile, colPostV2, colAcceptance, colComment, colCommunityProfile)
 
 	title := "Doomed post " + h.suffix
-	post := user.createPost(t, community.ID, title, "author will self-delete")
+	post := user.CreatePost(t, community.ID, title, "author will self-delete")
 
 	profileEv := l.await("author actor.profile", func(e *jsEvent) bool {
 		name, _ := fieldOf(e.Commit.Record, "displayName")
@@ -215,7 +221,7 @@ func TestDeleteActor_ScrubsAndTombstones(t *testing.T) {
 		return e.Commit.Collection == colPostV2 && e.Did == authorDID &&
 			e.Commit.Operation == opCreate && got == title
 	})
-	user.createComment(t, post.ID, 0, "doomed comment")
+	user.CreateComment(t, post.ID, 0, "doomed comment")
 	commentEv := l.await("comment create", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "reply", "parent", "uri")
 		return e.Commit.Collection == colComment && e.Commit.Operation == opCreate &&
@@ -226,7 +232,7 @@ func TestDeleteActor_ScrubsAndTombstones(t *testing.T) {
 	}
 
 	// Pre-delete: the handle resolves and the repo is active/served.
-	handle := bridgedHandle(username)
+	handle := h.peer.BridgedHandle(username)
 	if did, res := h.bridgeResolveHandle(t, handle); res.status != 200 || did != authorDID {
 		t.Fatalf("pre-delete: handle %s does not resolve to %s (status %d, did %q)", handle, authorDID, res.status, did)
 	}
@@ -235,7 +241,7 @@ func TestDeleteActor_ScrubsAndTombstones(t *testing.T) {
 	// so the #account frame cannot be missed.
 	fhConn := h.dialBridgeFirehose(t)
 
-	user.deleteAccount(t)
+	user.DeleteAccount(t)
 
 	// Scrub delete-commits for all three records, on their observed rkeys.
 	l.await("delete of the post (author repo)", func(e *jsEvent) bool {
@@ -393,12 +399,15 @@ func TestDeleteActor_ScrubsAndTombstones(t *testing.T) {
 // community's repo strictly newer than its last legitimate event); and
 // the bounded trailing drain.
 func TestUnsubscribe_StopsBridging(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	h := newHarness(t)
 
 	unsCommunity, unsSub := setupSubscribedCommunity(t, h, "uns")
 	ctlCommunity, ctlSub := setupSubscribedCommunity(t, h, "ctl")
 
-	user := h.registerUser(t, h.uniqueName(t, "ursula"))
+	user := h.peer.RegisterUser(t, h.uniqueName(t, "ursula"))
 
 	// Prove the doomed community flows BEFORE unsubscribing (otherwise the
 	// negative below would pass vacuously on a broken subscription).
@@ -413,7 +422,7 @@ func TestUnsubscribe_StopsBridging(t *testing.T) {
 	preCursor := cursorNow()
 	pre := h.newListener(t, preCursor, colPostV2, colAcceptance)
 	preTitle := "Pre-unsubscribe " + h.suffix
-	user.createPost(t, unsCommunity.ID, preTitle, "flows while subscribed")
+	user.CreatePost(t, unsCommunity.ID, preTitle, "flows while subscribed")
 	preEv := pre.await("pre-unsubscribe post", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "title")
 		return e.Commit.Collection == colPostV2 && got == preTitle
@@ -425,7 +434,7 @@ func TestUnsubscribe_StopsBridging(t *testing.T) {
 	})
 	pre.close()
 
-	handle := "!" + unsCommunity.Name + "@lemmy"
+	handle := "!" + unsCommunity.Name + "@" + h.peer.Host(t)
 	h.unsubscribeCommunity(t, handle) // asserts the response says follow_state none
 	// The admin list reports only accepted/pending communities (ingest
 	// follow.go handleList), so an unfollowed one must DISAPPEAR from it.
@@ -447,9 +456,9 @@ func TestUnsubscribe_StopsBridging(t *testing.T) {
 	l := h.newListener(t, preAcceptEv.TimeUs)
 
 	deadTitle := "Dead post " + h.suffix
-	user.createPost(t, unsCommunity.ID, deadTitle, "must not bridge")
+	user.CreatePost(t, unsCommunity.ID, deadTitle, "must not bridge")
 	liveTitle := "Live post " + h.suffix
-	user.createPost(t, ctlCommunity.ID, liveTitle, "control keeps flowing")
+	user.CreatePost(t, ctlCommunity.ID, liveTitle, "control keeps flowing")
 
 	ctlEv := l.await("control community post", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "title")
@@ -500,6 +509,9 @@ func TestUnsubscribe_StopsBridging(t *testing.T) {
 // re-materializes community.profile as an UPDATE on rkey `self` with the
 // new displayName/description.
 func TestCommunityUpdate_ProfileUpdateEvent(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 
@@ -514,7 +526,7 @@ func TestCommunityUpdate_ProfileUpdateEvent(t *testing.T) {
 
 	newTitle := "Renamed " + h.suffix
 	newDesc := "fresh sidebar " + h.suffix
-	h.admin.editCommunity(t, community.ID, lemmyCommunityEdit{Title: newTitle, Description: newDesc})
+	h.peer.EditCommunity(t, community.ID, newTitle, newDesc)
 
 	updateEv := l.await("community.profile update", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "displayName")
@@ -532,8 +544,8 @@ func TestCommunityUpdate_ProfileUpdateEvent(t *testing.T) {
 	if got := recordField(t, updateEv.Commit.Record, "name"); got != community.Name {
 		t.Errorf("community.profile name = %q, want the slug %q (renames change displayName, not name)", got, community.Name)
 	}
-	if got := recordField(t, updateEv.Commit.Record, "origin"); got != lemmyHostname(t) {
-		t.Errorf("community.profile origin = %q, want the Lemmy host %q (must survive a profile update)", got, lemmyHostname(t))
+	if got := recordField(t, updateEv.Commit.Record, "origin"); got != h.peer.Host(t) {
+		t.Errorf("community.profile origin = %q, want the Lemmy host %q (must survive a profile update)", got, h.peer.Host(t))
 	}
 	desc := recordField(t, updateEv.Commit.Record, "description")
 	if !strings.Contains(desc, newDesc) {

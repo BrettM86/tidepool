@@ -166,6 +166,8 @@ type recordingVotes struct {
 	mu        sync.Mutex
 	applied   []string
 	retracted []string
+	// appliedIn is the communityIRI each ApplyVote was handed, in order.
+	appliedIn []string
 	// delegate, when set, receives the hand-off after it is recorded: the echo
 	// tests need the REAL aggregator behind the dispatcher, because the
 	// aggregator-level voter guard is a different guard from the classifier and
@@ -176,6 +178,7 @@ type recordingVotes struct {
 func (v *recordingVotes) ApplyVote(ctx context.Context, vote *ap.Object, communityIRI string) error {
 	v.mu.Lock()
 	v.applied = append(v.applied, vote.Type+" "+refID(vote.Object))
+	v.appliedIn = append(v.appliedIn, communityIRI)
 	delegate := v.delegate
 	v.mu.Unlock()
 	if delegate != nil {
@@ -250,8 +253,12 @@ type harness struct {
 	// (with its served body, if any) instead of 200 (serveStatus).
 	statuses map[string]int
 	inboxLog [][]byte // POSTs captured at the fake Lemmy shared inbox
-	// onInbox, when set, runs inside every POST to the fake Lemmy shared
-	// inbox with its body, outside mu and before the answer.
+	// inboxURLs is the https://host/path each inboxLog entry was POSTed to.
+	inboxURLs []string
+	// inboxHeaders are the request headers of each inboxLog entry.
+	inboxHeaders []http.Header
+	// onInbox, when set, runs inside every POST to a captured shared inbox
+	// with its body, outside mu and before the answer.
 	onInbox func(body []byte)
 }
 
@@ -276,14 +283,46 @@ func testServiceActor(t *testing.T) *ap.ServiceActor {
 	}
 }
 
-func newHarness(t *testing.T) *harness {
+// harnessOption adjusts the bridge's service actor before the harness wires
+// the client, inbox and admin that sign with it.
+type harnessOption func(*ap.ServiceActor)
+
+// withBridgeScheme replaces the service actor with the one production's
+// ap.LoadOrCreateServiceActor (service_actor.go:76-128) builds for the
+// harness hostname under scheme (config BRIDGE_SCHEME). The key store hands
+// back the harness's key, so only the ids LoadOrCreateServiceActor derives
+// change.
+func withBridgeScheme(t *testing.T, scheme string) harnessOption {
+	return func(service *ap.ServiceActor) {
+		pemBytes, err := ap.EncodePrivateKeyPEM(service.Key)
+		require.NoError(t, err)
+		loaded, err := ap.LoadOrCreateServiceActor(context.Background(),
+			fixedServiceKeys{keyMaterial: pemBytes}, service.Hostname, scheme)
+		require.NoError(t, err)
+		*service = *loaded
+	}
+}
+
+// fixedServiceKeys is a store.ServiceKeys that always holds one key.
+type fixedServiceKeys struct{ keyMaterial []byte }
+
+// Create is never reached (Get always finds the key); it returns the held key.
+func (k fixedServiceKeys) Create(ctx context.Context, name string, _ []byte) (*store.ServiceKey, error) {
+	return k.Get(ctx, name)
+}
+
+func (k fixedServiceKeys) Get(_ context.Context, name string) (*store.ServiceKey, error) {
+	return &store.ServiceKey{Name: name, KeyMaterial: k.keyMaterial}, nil
+}
+
+func newHarness(t *testing.T, options ...harnessOption) *harness {
 	t.Helper()
-	return newHarnessWithRepoOptions(t, nil)
+	return newHarnessWithRepoOptions(t, nil, options...)
 }
 
 // newHarnessWithRepoOptions is newHarness with repoOptions passed to the
 // harness's repo manager (kept in h.repoOptions for a second manager).
-func newHarnessWithRepoOptions(t *testing.T, repoOptions []repo.Option) *harness {
+func newHarnessWithRepoOptions(t *testing.T, repoOptions []repo.Option, options ...harnessOption) *harness {
 	t.Helper()
 	database := testutil.DB(t)
 	testutil.Truncate(t, database,
@@ -371,18 +410,11 @@ func newHarnessWithRepoOptions(t *testing.T, repoOptions []repo.Option) *harness
 	t.Cleanup(h.fixtures.Close)
 
 	// The fake Lemmy shared inbox: captures the bridge's outbound
-	// deliveries (Follow, Undo{Follow}).
-	h.mux.HandleFunc("POST /inbox", func(w http.ResponseWriter, r *http.Request) {
-		body, _ := readAll(r)
-		h.mu.Lock()
-		h.inboxLog = append(h.inboxLog, body)
-		onInbox := h.onInbox
-		h.mu.Unlock()
-		if onInbox != nil {
-			onInbox(body)
-		}
-		w.WriteHeader(http.StatusOK)
-	})
+	// deliveries (Follow, Undo{Follow}). Mbin's shared inbox is /f/inbox
+	// (mbin config/mbin_routes/activity_pub.yaml:45-48), captured the same
+	// way; inboxURLs records which inbox each capture reached.
+	h.captureInboxAt("/inbox")
+	h.captureInboxAt("/f/inbox")
 	h.mux.HandleFunc("/pictrs/image/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, ".jpeg") || strings.HasSuffix(r.URL.Path, ".jpg") {
 			w.Header().Set("Content-Type", "image/jpeg")
@@ -394,6 +426,9 @@ func newHarnessWithRepoOptions(t *testing.T, repoOptions []repo.Option) *harness
 	})
 
 	h.service = testServiceActor(t)
+	for _, option := range options {
+		option(h.service)
+	}
 	h.client = ap.NewClient(ap.ClientOptions{
 		HTTPClient:            &http.Client{Transport: rewriteTransport{target: h.fixtures.Listener.Addr().String()}},
 		Signer:                h.service.Signer(),
@@ -457,6 +492,7 @@ func newHarnessWithRepoOptions(t *testing.T, repoOptions []repo.Option) *harness
 		Records:        manager,
 		Votes:          h.votes,
 		Backfill:       h.backfills,
+		Instances:      store.NewInstances(database),
 		Echo:           classifier,
 		ServiceActorID: h.service.ID,
 		Logger: slog.New(slog.NewTextHandler(h.logs,
@@ -528,6 +564,7 @@ func (h *harness) rebuildDispatch(materializer *materialize.Materializer, fetche
 		Records:        h.manager,
 		Votes:          h.votes,
 		Backfill:       h.backfills,
+		Instances:      store.NewInstances(h.db),
 		Echo:           h.classifier,
 		ServiceActorID: h.service.ID,
 		Logger:         slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
@@ -564,6 +601,8 @@ func (h *harness) adminOptions() AdminOptions {
 		Deliveries:    store.NewOutboundDeliveries(h.db),
 		APActors:      store.NewAPActors(h.db),
 		OutboundVotes: store.NewOutboundVotes(h.db),
+		// A re-subscribe's Undo-to-Follow wait, shrunk from its 3s default.
+		FollowAfterUndoDelay: 5 * time.Millisecond,
 		// The walks report only through the log (the 202 precedes the
 		// work), so their summaries land in h.logs for tests to assert.
 		Logger: slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
@@ -589,6 +628,24 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+// captureInboxAt answers POSTs at the mux pattern (a path, or host+path)
+// with 200 and captures each into inboxLog, inboxURLs and inboxHeaders.
+func (h *harness) captureInboxAt(pattern string) {
+	h.mux.HandleFunc("POST "+pattern, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := readAll(r)
+		h.mu.Lock()
+		h.inboxLog = append(h.inboxLog, body)
+		h.inboxURLs = append(h.inboxURLs, "https://"+r.Host+r.URL.Path)
+		h.inboxHeaders = append(h.inboxHeaders, r.Header.Clone())
+		onInbox := h.onInbox
+		h.mu.Unlock()
+		if onInbox != nil {
+			onInbox(body)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
 func readAll(r *http.Request) ([]byte, error) {
 	defer func() { _ = r.Body.Close() }()
 	var buf bytes.Buffer
@@ -596,18 +653,24 @@ func readAll(r *http.Request) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
-// serveJSON serves (or re-serves) body at path, counting hits. A nil body
-// answers 410 Gone.
+// serveJSON serves (or re-serves) body at path on any host, counting hits. A
+// nil body answers 410 Gone.
 func (h *harness) serveJSON(path string, body []byte) {
+	h.serveJSONKey(path, body)
+}
+
+// serveJSONKey serves (or re-serves) body at the mux pattern "GET "+key,
+// where key is a path or host+path; served, hits and onFetch use key.
+func (h *harness) serveJSONKey(key string, body []byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if _, registered := h.served[path]; !registered {
-		h.mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
+	if _, registered := h.served[key]; !registered {
+		h.mux.HandleFunc("GET "+key, func(w http.ResponseWriter, r *http.Request) {
 			h.mu.Lock()
-			current := h.served[path]
-			h.hits[path]++
-			onFetch := h.onFetch[path]
-			status := h.statuses[path]
+			current := h.served[key]
+			h.hits[key]++
+			onFetch := h.onFetch[key]
+			status := h.statuses[key]
 			h.mu.Unlock()
 			if onFetch != nil {
 				onFetch()
@@ -626,7 +689,7 @@ func (h *harness) serveJSON(path string, body []byte) {
 			_, _ = w.Write(current)
 		})
 	}
-	h.served[path] = body
+	h.served[key] = body
 }
 
 // serveGone answers path with 410 Gone, the way Lemmy serves a removed or
@@ -787,14 +850,27 @@ func (h *harness) deliverToUserInbox(actor *remoteActor, activity map[string]any
 
 func (h *harness) deliverThrough(handler http.Handler, path string, actor *remoteActor, activity map[string]any) int {
 	h.t.Helper()
-	body, err := json.Marshal(activity)
+	code, err := deliverSigned(handler, path, actor, activity)
 	require.NoError(h.t, err)
+	return code
+}
+
+// deliverSigned is deliverThrough without the test assertions, for callers
+// off the test goroutine (a fake peer's httptest handler), which must not call
+// require.
+func deliverSigned(handler http.Handler, path string, actor *remoteActor, activity map[string]any) (int, error) {
+	body, err := json.Marshal(activity)
+	if err != nil {
+		return 0, err
+	}
 	req := httptest.NewRequest(http.MethodPost, "https://"+bridgeHost+path, bytes.NewReader(body))
 	req.Header.Set("Content-Type", ap.ContentTypeActivityJSON)
-	require.NoError(h.t, actor.signer().SignRequest(req, body))
+	if err := actor.signer().SignRequest(req, body); err != nil {
+		return 0, err
+	}
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	return rec.Code
+	return rec.Code, nil
 }
 
 // drain synchronously processes queued events until the queue idles.
@@ -886,9 +962,17 @@ func originOf(apID string) string {
 // as the lemmy.world fixture does. Without it the bridge POSTs the Follow to a
 // per-community inbox nothing answers, and the subscribe fails as a bad gateway
 // — a fixture that looks like a bug in follow delivery.
-func (h *harness) subscribeCommunityURL(apGroupID, username string) *remoteActor {
+//
+// Options swap the synthetic Group document for a peer's own (withGroupDocument)
+// or stop before the Accept so the test can deliver the peer's own
+// (leaveFollowPending).
+func (h *harness) subscribeCommunityURL(apGroupID, username string, options ...subscribeOption) *remoteActor {
 	h.t.Helper()
-	group := h.serveCommunityGroup(apGroupID, username)
+	config := subscribeConfig{groupDoc: communityGroupDocument(apGroupID, username)}
+	for _, option := range options {
+		option(&config)
+	}
+	group := h.newRemoteActor(apGroupID, config.groupDoc)
 
 	rec := h.adminRequest(http.MethodPost, "/admin/communities",
 		map[string]any{"community": apGroupID})
@@ -901,6 +985,13 @@ func (h *harness) subscribeCommunityURL(apGroupID, username string) *remoteActor
 	follow, err := ap.ParseObject(followRaw)
 	require.NoError(h.t, err)
 	require.Equal(h.t, apGroupID, follow.Object.ID, "the Follow must name THIS community")
+	if config.pendingFollowID != nil {
+		*config.pendingFollowID = follow.ID
+		community, err := h.communities.GetByAPGroupID(context.Background(), apGroupID)
+		require.NoError(h.t, err)
+		require.Equal(h.t, store.FollowStatePending, community.FollowState)
+		return group
+	}
 
 	status := h.deliver(group, map[string]any{
 		"id":     apGroupID + "/activities/accept/follow-1",
@@ -918,11 +1009,41 @@ func (h *harness) subscribeCommunityURL(apGroupID, username string) *remoteActor
 	return group
 }
 
+// subscribeConfig is what subscribeCommunityURL's options set.
+type subscribeConfig struct {
+	// groupDoc is the Group document served at the community IRI. Its
+	// publicKey is replaced with the harness-generated one.
+	groupDoc map[string]any
+	// pendingFollowID, when set, receives the Follow's id and the subscribe
+	// stops before any Accept, leaving follow_state pending.
+	pendingFollowID *string
+}
+
+type subscribeOption func(*subscribeConfig)
+
+// withGroupDocument serves doc (a peer fixture) as the community's Group
+// document instead of the synthetic one. doc must advertise a sharedInbox the
+// harness captures (any host's /inbox).
+func withGroupDocument(doc map[string]any) subscribeOption {
+	return func(c *subscribeConfig) { c.groupDoc = doc }
+}
+
+// leaveFollowPending stops the subscribe after the Follow, storing its id in
+// *followID, so the test delivers the peer's own Accept.
+func leaveFollowPending(followID *string) subscribeOption {
+	return func(c *subscribeConfig) { c.pendingFollowID = followID }
+}
+
 // serveCommunityGroup serves the Group document subscribeCommunityURL
-// subscribes to, and returns its signing handle.
+// subscribes to by default, and returns its signing handle.
 func (h *harness) serveCommunityGroup(apGroupID, username string) *remoteActor {
 	h.t.Helper()
-	return h.newRemoteActor(apGroupID, map[string]any{
+	return h.newRemoteActor(apGroupID, communityGroupDocument(apGroupID, username))
+}
+
+// communityGroupDocument is the synthetic Group document of a community.
+func communityGroupDocument(apGroupID, username string) map[string]any {
+	return map[string]any{
 		"type":              "Group",
 		"id":                apGroupID,
 		"preferredUsername": username,
@@ -934,7 +1055,7 @@ func (h *harness) serveCommunityGroup(apGroupID, username string) *remoteActor {
 		// fan-out across instances expressible at all).
 		"endpoints": map[string]any{"sharedInbox": originOf(apGroupID) + "/inbox"},
 		"published": "2024-01-01T00:00:00.000000Z",
-	})
+	}
 }
 
 // firehoseOpCount counts firehose ops (any action, any repo) in collection.
@@ -961,4 +1082,41 @@ func (h *harness) firehoseOps() []string {
 		}
 	}
 	return paths
+}
+
+// iriKey is the host+path key of a full IRI (scheme ignored); the mux
+// matches it as a host pattern, which beats any path-only pattern. IRIs the
+// mux would misroute fail the test: ServeMux strips the port from r.Host,
+// ignores the query and fragment, treats a trailing slash as a subtree and
+// "{" as a wildcard.
+func (h *harness) iriKey(iri string) string {
+	h.t.Helper()
+	parsed, err := url.Parse(iri)
+	if err != nil || parsed.Host == "" || parsed.Path == "" {
+		h.t.Fatalf("harness IRI %q needs a host and a path (err: %v)", iri, err)
+	}
+	if parsed.Port() != "" || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		strings.HasSuffix(parsed.Path, "/") || strings.ContainsAny(parsed.Path, "{}") {
+		h.t.Fatalf("harness IRI %q must have no port, query, fragment, trailing slash or braces", iri)
+	}
+	return parsed.Host + parsed.Path
+}
+
+// serveJSONIRI serves (or re-serves) body at the full IRI only.
+func (h *harness) serveJSONIRI(iri string, body []byte) {
+	h.t.Helper()
+	h.serveJSONKey(h.iriKey(iri), body)
+}
+
+func (h *harness) serveObjectIRI(iri string, obj map[string]any) {
+	h.t.Helper()
+	body, err := json.Marshal(obj)
+	require.NoError(h.t, err)
+	h.serveJSONIRI(iri, body)
+}
+
+// hitCountIRI is how many GETs the full IRI has answered.
+func (h *harness) hitCountIRI(iri string) int {
+	h.t.Helper()
+	return h.hitCount(h.iriKey(iri))
 }

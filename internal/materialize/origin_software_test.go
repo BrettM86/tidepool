@@ -26,12 +26,14 @@ type instanceRow struct {
 	fetchedAt time.Time
 }
 
-// seedInstance writes an instances row directly; software "" stores NULL.
+// seedInstance writes an instances row directly, with the platform label
+// equal to the software name; software "" stores NULL for both.
 func seedInstance(t *testing.T, host, software string, fetchedAt time.Time) {
 	t.Helper()
+	name := sql.NullString{String: software, Valid: software != ""}
 	_, err := testutil.DB(t).ExecContext(context.Background(),
-		`INSERT INTO instances (host, software_name, fetched_at) VALUES ($1, $2, $3)`,
-		host, sql.NullString{String: software, Valid: software != ""}, fetchedAt)
+		`INSERT INTO instances (host, software_name, platform, fetched_at) VALUES ($1, $2, $3, $4)`,
+		host, name, name, fetchedAt)
 	require.NoError(t, err)
 }
 
@@ -267,7 +269,7 @@ func TestOriginSoftwareDiscoveryDeadline(t *testing.T) {
 	// delayEach delays every nodeinfo response by 200ms: each request fits
 	// the deadline, the two together do not.
 	delayEach := func(release <-chan struct{}) http.Handler {
-		fixture := nodeInfoFixture("lemmy")
+		fixture := nodeInfoFixture("lemmy", "0.19.0", "")
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			timer := time.NewTimer(200 * time.Millisecond)
 			defer timer.Stop()
@@ -364,7 +366,7 @@ func TestOriginSoftwareConcurrentDiscoveryCoordinated(t *testing.T) {
 			// The well-known response is held until all eight requests an
 			// uncoordinated implementation would send have arrived, or 2s,
 			// so their requests overlap whatever the scheduling.
-			fixture := nodeInfoFixture("mbin")
+			fixture := nodeInfoFixture("mbin", "0.19.0", "")
 			var mu sync.Mutex
 			arrivals := 0
 			allArrived := make(chan struct{})

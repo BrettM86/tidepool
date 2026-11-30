@@ -234,6 +234,11 @@ func (m *Materializer) collectUnmappedAncestors(ctx context.Context, note *ap.Ob
 		if parent.Type != ap.TypeNote {
 			return nil, skip(note.ID, fmt.Sprintf("ancestor %s has unsupported type %s", parent.ID, parent.Type))
 		}
+		if isPiefedDeletedPlaceholder(parent) {
+			// PieFed keeps serving a deleted comment with a placeholder body;
+			// it is an upstream tombstone, so the subtree is dropped.
+			return nil, skip(note.ID, fmt.Sprintf("ancestor %s is a deleted-comment placeholder upstream", parentID))
+		}
 		draft, err := draftComment(parent)
 		if err != nil {
 			return nil, err
@@ -241,6 +246,22 @@ func (m *Materializer) collectUnmappedAncestors(ctx context.Context, note *ap.Ob
 		chain = append([]unmappedAncestor{{object: parent, draft: draft}}, chain...)
 		current = parent
 	}
+}
+
+// isPiefedDeletedPlaceholder reports whether note is PieFed's stand-in for
+// a deleted comment: content and source.content are exactly the "Deleted by
+// author" or "Deleted by moderator" pair (piefed app/activitypub/util.py
+// reply_data).
+func isPiefedDeletedPlaceholder(note *ap.Object) bool {
+	if note.Source == nil {
+		return false
+	}
+	for _, text := range []string{"Deleted by author", "Deleted by moderator"} {
+		if note.Content == "<p>"+text+"</p>" && note.Source.Content == text {
+			return true
+		}
+	}
+	return false
 }
 
 // requireAnchorInBoundCommunity refuses note when the already-materialized
@@ -403,7 +424,7 @@ func (m *Materializer) commitCommentLeaf(ctx context.Context, note *ap.Object, d
 	if len(draft.facets) > 0 {
 		record["facets"] = draft.facets
 	}
-	if langs := recordLangs(note.Language); len(langs) > 0 {
+	if langs := recordLangs(note); len(langs) > 0 {
 		record["langs"] = langs
 	}
 	if note.Sensitive != nil && *note.Sensitive {

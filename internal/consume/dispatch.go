@@ -14,6 +14,7 @@ import (
 
 	"tidepool/internal/errors"
 	"tidepool/internal/materialize"
+	"tidepool/internal/repo"
 	"tidepool/internal/store"
 )
 
@@ -292,10 +293,15 @@ type Dispatcher struct {
 	bans           store.CommunityBans
 	deliveries     store.OutboundDeliveries
 	records        materialize.RecordGetter
-	hosted         *hostedRepos
-	gate           *RevGate
-	userOrigin     string
-	logger         *slog.Logger
+	// parentRecords reads a bridged comment's record for its reply.parent
+	// when its mapping predates the recorded parent edge (migration 076):
+	// Records when given, otherwise a keyless reader over DB, because the
+	// comment-subtree lock walk cannot answer without it.
+	parentRecords materialize.RecordGetter
+	hosted        *hostedRepos
+	gate          *RevGate
+	userOrigin    string
+	logger        *slog.Logger
 }
 
 var _ EventHandler = (*Dispatcher)(nil)
@@ -366,6 +372,7 @@ func NewDispatcher(opts Options) (*Dispatcher, error) {
 		bans:             orDefault[store.CommunityBans](opts.Bans, store.NewCommunityBans(opts.DB)),
 		deliveries:       orDefault[store.OutboundDeliveries](opts.Deliveries, store.NewOutboundDeliveries(opts.DB)),
 		records:          opts.Records,
+		parentRecords:    orDefault[materialize.RecordGetter](opts.Records, repo.NewRecordReader(opts.DB)),
 		hosted:           newHostedRepos(opts.DB),
 		gate:             NewRevGate(opts.DB),
 		userOrigin:       opts.UserOrigin,

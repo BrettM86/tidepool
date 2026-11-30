@@ -1,0 +1,42 @@
+{
+  "actor": "https://lemmy10.test/u/alice",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "type": "Page",
+    "id": "https://lemmy10.test/post/1",
+    "attributedTo": "https://lemmy10.test/u/alice",
+    "to": [
+      "https://lemmy10.test/c/tech",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "audience": "https://lemmy10.test/c/tech",
+    "name": "test post",
+    "content": "<p>test body</p>\n",
+    "mediaType": "text/html",
+    "source": {
+      "content": "test body",
+      "mediaType": "text/markdown"
+    },
+    "attachment": [
+      {
+        "type": "Link",
+        "href": "https://lemmy10.test/pictrs/image/xl8W7FZfk9.jpg"
+      }
+    ],
+    "sensitive": false,
+    "language": {
+      "identifier": "ko",
+      "name": "한국어"
+    },
+    "published": "2026-10-01T10:00:00.123456Z"
+  },
+  "cc": [
+    "https://lemmy10.test/c/tech"
+  ],
+  "audience": "https://lemmy10.test/c/tech",
+  "type": "Create",
+  "id": "https://lemmy10.test/activities/create/c290f40b44b12d8e0b0d22e2999304d88bf95f51c277bd3e392bb4e34aaf7d8d"
+}

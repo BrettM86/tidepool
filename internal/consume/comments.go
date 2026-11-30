@@ -9,6 +9,7 @@ import (
 
 	"tidepool/internal/apobject"
 	"tidepool/internal/errors"
+	"tidepool/internal/materialize"
 	"tidepool/internal/store"
 )
 
@@ -211,9 +212,13 @@ func (d *Dispatcher) refuseBannedAuthor(ctx context.Context, did, communityDID, 
 // It asks about the PARENT AND THE THREAD ROOT, because Lemmy locks threads and
 // a check on the parent alone stops only direct replies: anyone can keep talking
 // by hitting reply one level down, which is not an edge case but the ordinary
-// shape of a conversation. Both are asked in ONE statement, and the scope stays
-// per-object — a lock on one post says nothing about the community's other
-// threads.
+// shape of a conversation. The root's lock is asked first; then the parent and
+// every comment ancestor of it (commentAncestors), because a lock on a comment
+// holds its whole subtree until an Undo on a comment inside it opens that
+// comment's part (CommentLockAmong). The scope stays per-object — a
+// lock on one post says nothing about the community's other threads — except
+// where the ancestor walk cannot reach the top, which narrows to the comment
+// locks of this one thread (below).
 //
 // The refusal is PERMANENT, and that is the whole design:
 //
@@ -237,13 +242,76 @@ func (d *Dispatcher) refuseBannedAuthor(ctx context.Context, did, communityDID, 
 // read the lock" must never be answered with "there is no lock", which is
 // exactly the reply the lock exists to stop.
 func (d *Dispatcher) refuseInLockedThread(ctx context.Context, atURI string, thread *resolvedThread) error {
-	locked, err := d.moderation.LockedAmong(ctx, thread.ParentATURI, thread.RootATURI)
+	locked, err := d.moderation.LockedAmong(ctx, thread.RootATURI)
 	if err != nil {
 		return fmt.Errorf("read lock state of the thread above %s: %w", atURI, err)
 	}
 	if locked != "" {
 		return fmt.Errorf("%w: parent-locked: comment %s is in a thread its community locked (%s)",
 			ErrPermanentEvent, atURI, locked)
+	}
+
+	// A lock on a COMMENT holds its whole subtree, and both peers write a lock
+	// and its Undo onto every comment of the subtree (PieFed
+	// routes.py:1355-1361 and :1772-1775, Lemmy 1.0 community/lock.rs:80 and
+	// :140), so an Undo{Lock} on a comment under a locked one opens that
+	// comment's subtree alone. The parent and every comment above it are
+	// asked together, and the most recent decision among them stands
+	// (CommentLockAmong). The thread root is not in that question: a post
+	// lock is a separate flag no comment unlock lifts, asked above.
+	ancestors, stoppedAt, err := d.commentAncestors(ctx, thread.ParentATURI)
+	if err != nil {
+		return err
+	}
+	chain := make([]string, 0, len(ancestors)+1)
+	for _, ancestor := range append([]string{thread.ParentATURI}, ancestors...) {
+		if ancestor != thread.RootATURI {
+			chain = append(chain, ancestor)
+		}
+	}
+	locked, err = d.moderation.CommentLockAmong(ctx, chain...)
+	if err != nil {
+		return fmt.Errorf("read lock state of the comments above %s: %w", atURI, err)
+	}
+	if locked != "" {
+		return fmt.Errorf("%w: parent-locked: comment %s is under a comment its community locked (%s)",
+			ErrPermanentEvent, atURI, locked)
+	}
+	if stoppedAt != "" {
+		// The chain above the parent could not be followed to its end, so a
+		// locked ancestor past that point cannot be ruled out.
+		//
+		// This IS reachable from fediverse content, unlike the unresolved root
+		// below: a bridged comment mapped before migration 076 and deleted by
+		// its author before its edge was kept (record gone, no edge), a parent
+		// cycle, or a chain past maxCommentAncestorHops. None of those repairs
+		// itself, and a hold here is expensive — the comment burns its in-line
+		// retries, stalling the serial native consumer behind it, dead-letters,
+		// and is redriven against unchanged state. So the question narrows to
+		// the only lock the stopped walk can have missed: the thread root's own
+		// lock was asked above, so it is a lock on a COMMENT of this thread. A
+		// thread with none is admitted. With no thread root to narrow to, the
+		// question is the community-wide one the unresolved root asks.
+		var held bool
+		if thread.RootATURI != "" {
+			held, err = d.moderation.HoldsCommentLockInThread(ctx, thread.CommunityDID, thread.RootATURI)
+		} else {
+			held, err = d.moderation.CommunityHoldsAnyLock(ctx, thread.CommunityDID)
+		}
+		if err != nil {
+			return fmt.Errorf("read standing comment locks of %s above %s: %w", thread.CommunityDID, atURI, err)
+		}
+		if held {
+			// RETRYABLE, deliberately: the reply may not be under the lock at
+			// all, so it must not be discarded as a permanent refusal (which
+			// dead-letters with no redrive). What holds it is a moderator
+			// decision Undo{Lock} lifts, and a redrive after that admits it.
+			return fmt.Errorf(
+				"cannot tell whether comment %s is under a locked comment: the chain above it cannot be followed past %s, "+
+					"and %s holds a lock on a comment in its thread — the chain will not repair itself; "+
+					"a redrive admits it once that thread's comment locks are lifted",
+				atURI, stoppedAt, thread.CommunityDID)
+		}
 	}
 	if thread.RootATURI != "" {
 		return nil
@@ -285,6 +353,102 @@ func (d *Dispatcher) refuseInLockedThread(ctx context.Context, atURI string, thr
 		"cannot tell whether comment %s is in a locked thread: the chain above it cannot be followed past %s, "+
 			"and %s holds standing locks — redrive this once the lock is lifted or the row is repaired",
 		atURI, thread.RootUnresolved, thread.CommunityDID)
+}
+
+// maxCommentAncestorHops bounds commentAncestors. It is far past any real
+// thread (Lemmy caps native depth at 50, and no peer nests thousands deep), so
+// reaching it means the chain is pathological; the walk stops there rather
+// than reading without end.
+const maxCommentAncestorHops = 10000
+
+// commentAncestors returns the at-uris above parentATURI, nearest first, up to
+// the first post or object the bridge holds nothing for. It is not bounded by
+// the native depth cap — an inbound chain can be deeper than any native one —
+// but by maxCommentAncestorHops.
+//
+// Each step reads the object's recorded parent edge (ap_objects.parent_at_uri,
+// migration 076), which survives a soft delete, so the walk passes through a
+// deleted comment. A mapping written before 076 has no edge: a bridged
+// comment's parent is read from its record's reply.parent, a native one's from
+// its outbound snapshot.
+//
+// stoppedAt names the object the walk could not get past, and why — a comment
+// whose parent cannot be read (a pre-076 mapping whose record is gone), a
+// cycle, or the hop cap — and is "" when the walk reached the top. A failed
+// lookup is an error, never "nothing above".
+func (d *Dispatcher) commentAncestors(ctx context.Context, parentATURI string) (ancestors []string, stoppedAt string, err error) {
+	visited := map[string]bool{}
+	current := parentATURI
+	for current != "" {
+		if len(ancestors) == maxCommentAncestorHops {
+			return ancestors, fmt.Sprintf("%s (the walk's cap of %d hops)", current, maxCommentAncestorHops), nil
+		}
+		if visited[current] {
+			return ancestors, current + " (a cycle in the parent chain)", nil
+		}
+		visited[current] = true
+		next, known, err := d.commentParent(ctx, current)
+		if err != nil {
+			return nil, "", err
+		}
+		if !known {
+			return ancestors, current + " (its parent cannot be read)", nil
+		}
+		if next != "" {
+			ancestors = append(ancestors, next)
+		}
+		current = next
+	}
+	return ancestors, "", nil
+}
+
+// commentParent answers what the comment at atURI replies to. next is "" for
+// the top of the walk: a post, or an object the bridge has neither a mapping
+// nor outbound state for. known is false when atURI is a comment whose parent
+// cannot be established.
+//
+// A bridged comment answers from its mapping's parent edge, or for a row
+// written before that edge from its record's reply.parent. A NATIVE comment
+// answers from this consumer's own outbound snapshot first — the same state
+// the thread-root walk reads, so the two never disagree about where a chain
+// breaks — and from the mapping's edge only when no outbound state exists.
+func (d *Dispatcher) commentParent(ctx context.Context, atURI string) (next string, known bool, err error) {
+	mapping, err := d.objectMappings.GetByATURI(ctx, atURI)
+	if err != nil && !errors.IsNotFound(err) {
+		return "", false, fmt.Errorf("read mapping of %s for its parent: %w", atURI, err)
+	}
+	if mapping != nil && mapping.Collection != materialize.CollectionComment {
+		return "", true, nil
+	}
+	if mapping != nil && mapping.Origin != store.OriginBridge {
+		if mapping.ParentATURI != "" {
+			return mapping.ParentATURI, true, nil
+		}
+		record, _, err := d.parentRecords.GetRecord(ctx, mapping.DID, mapping.Collection, mapping.RKey)
+		if errors.IsNotFound(err) {
+			return "", false, nil
+		}
+		if err != nil {
+			return "", false, fmt.Errorf("read comment %s for its parent: %w", atURI, err)
+		}
+		parent := materialize.ReplyParentATURI(record)
+		return parent, parent != "", nil
+	}
+	state, err := d.objects.GetByATURI(ctx, atURI)
+	if errors.IsNotFound(err) {
+		if mapping == nil {
+			return "", true, nil // outside the bridge's view: the top of the walk
+		}
+		return mapping.ParentATURI, mapping.ParentATURI != "", nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("read outbound state of %s for its parent: %w", atURI, err)
+	}
+	if state.Depth == 0 {
+		return "", true, nil
+	}
+	parent := d.parentFromSnapshot(state.TranslatedSnapshot).ATURI
+	return parent, parent != "", nil
 }
 
 // refuseUnderRemovedComment refuses a native reply whose PARENT is a comment a

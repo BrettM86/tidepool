@@ -8,8 +8,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/text"
 
 	"tidepool/internal/ap"
+	"tidepool/internal/apobject"
 )
 
 // --- test helpers over the wire-form facet list ---
@@ -724,6 +727,235 @@ func TestRichTextNonSpoilerContainerStaysText(t *testing.T) {
 		content, facets := bridgedRichText(md, 10000, 100000)
 		assert.Contains(t, content, "body")
 		assert.Empty(t, findFacets(t, facets, "spoiler"), "input %q must not open a spoiler", md)
+	}
+}
+
+// --- Reddit spoilers ---
+
+// PyLova (app/utils.py:778-792) and other peers speaking the Reddit dialect
+// write an inline spoiler as `>!text!<`: same line only, non-greedy, one
+// optional whitespace character trimmed inside each delimiter. PyLova's
+// pre-markdown pass skips only HTML `<code>`, so it also rewrites inside
+// markdown code; Tidepool keeps inline and block code literal on purpose. It
+// becomes a reasonless spoiler facet over the text with both delimiters
+// removed.
+
+// requireNoSpoilerReason asserts an inline spoiler carries no reason key: the
+// Reddit dialect has no title to put there.
+func requireNoSpoilerReason(t *testing.T, spoiler any) {
+	t.Helper()
+	_, hasReason := facetFeatures(t, spoiler)[0]["reason"]
+	assert.False(t, hasReason, "an inline spoiler must omit reason")
+}
+
+func TestRichTextRedditSpoilerInline(t *testing.T) {
+	content, facets := bridgedRichText("a >!secret!< b", 10000, 100000)
+
+	assert.Equal(t, "a secret b", content)
+	spoiler := requireOneFacet(t, facets, "spoiler")
+	assert.Equal(t, "secret", facetText(t, content, spoiler))
+	requireNoSpoilerReason(t, spoiler)
+}
+
+// TestRichTextRedditSpoilerTrimAndMultiple: `>!\s?(.+?)\s?!<` trims one
+// whitespace character inside each delimiter and matches non-greedily, so two
+// spoilers on one line stay two facets.
+func TestRichTextRedditSpoilerTrimAndMultiple(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		md          string
+		wantContent string
+		wantCovered []string
+	}{
+		{"padded", ">! spoiler here !<", "spoiler here", []string{"spoiler here"}},
+		{"two on one line", "x >! one !< and >!two!< y", "x one and two y", []string{"one", "two"}},
+		{"second opener inside the first", "a >!b >!c!< d", "a b >!c d", []string{"b >!c"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content, facets := bridgedRichText(tc.md, 10000, 100000)
+
+			assert.Equal(t, tc.wantContent, content)
+			spoilers := findFacets(t, facets, "spoiler")
+			require.Len(t, spoilers, len(tc.wantCovered), "want one spoiler facet per >!…!< pair")
+			for i, want := range tc.wantCovered {
+				assert.Equal(t, want, facetText(t, content, spoilers[i]))
+				requireNoSpoilerReason(t, spoilers[i])
+			}
+		})
+	}
+}
+
+// TestRichTextRedditSpoilerAtLineStart: PyLova substitutes before markdown
+// runs, so a closed `>!x!<` at a line start is a spoiler, not a blockquote. A
+// real `> ` quote still quotes, with the spoiler inside it.
+func TestRichTextRedditSpoilerAtLineStart(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		md             string
+		wantContent    string
+		wantCovered    string
+		wantBlockquote bool
+	}{
+		{"alone", ">!secret!<", "secret", "secret", false},
+		{"after a soft break", "intro\n>!secret!<", "intro\nsecret", "secret", false},
+		{"inside a real quote", "> quoted >!x!<", "quoted x", "x", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content, facets := bridgedRichText(tc.md, 10000, 100000)
+
+			assert.Equal(t, tc.wantContent, content)
+			spoiler := requireOneFacet(t, facets, "spoiler")
+			assert.Equal(t, tc.wantCovered, facetText(t, content, spoiler))
+			if tc.wantBlockquote {
+				quote := requireOneFacet(t, facets, "blockquote")
+				assert.Equal(t, "quoted x", facetText(t, content, quote))
+			} else {
+				assert.Empty(t, findFacets(t, facets, "blockquote"), "a closed >!…!< must not open a blockquote")
+			}
+		})
+	}
+}
+
+// TestRichTextRedditSpoilerInlineMarkup: PyLova's <tg-spoiler> wraps the raw
+// text before markdown, so markup inside the spoiler still renders.
+func TestRichTextRedditSpoilerInlineMarkup(t *testing.T) {
+	content, facets := bridgedRichText(">!the **hidden** thing!<", 10000, 100000)
+
+	assert.Equal(t, "the hidden thing", content)
+	assert.Equal(t, "the hidden thing", facetText(t, content, requireOneFacet(t, facets, "spoiler")))
+	assert.Equal(t, "hidden", facetText(t, content, requireOneFacet(t, facets, "bold")))
+}
+
+// TestRichTextRedditSpoilerStaysLiteral: an unclosed opener, a pair split
+// across lines, and a pair inside code are not spoilers. A line-start opener
+// with no close stays the blockquote PyLova renders it as.
+func TestRichTextRedditSpoilerStaysLiteral(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		md          string
+		wantContent string // "" leaves the content unasserted
+		wantCode    string // facet suffix expected over wantContent, "" for none
+		wantQuote   bool   // exactly one blockquote facet over wantContent
+	}{
+		{"unclosed mid-line", "a >!secret b", "a >!secret b", "", false},
+		{"split across lines", "x >!a\nb!< y", "x >!a\nb!< y", "", false},
+		{"inside a code span", "`a >!x!< b`", "a >!x!< b", "code", false},
+		{"inside a fenced code block", "```\n>!x!<\n```", ">!x!<", "codeBlock", false},
+		{"unclosed at line start", ">!secret", "!secret", "", true},
+		{"split by emphasis", "*a >!b* c!<", "a >!b c!<", "", false},
+		{"empty between delimiters", "a >!!< b", "a >!!< b", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content, facets := bridgedRichText(tc.md, 10000, 100000)
+
+			if tc.wantContent != "" {
+				assert.Equal(t, tc.wantContent, content)
+			}
+			if tc.wantCode != "" {
+				assert.Equal(t, tc.wantContent, facetText(t, content, requireOneFacet(t, facets, tc.wantCode)))
+			}
+			if tc.wantQuote {
+				assert.Equal(t, tc.wantContent, facetText(t, content, requireOneFacet(t, facets, "blockquote")))
+			}
+			assert.Empty(t, findFacets(t, facets, "spoiler"), "input %q must not open a spoiler", tc.md)
+		})
+	}
+}
+
+// TestRichTextRedditSpoilerQuoteContinuation: a quote line that PyLova reads
+// as a closed spoiler ends the quote's own markers, and the spoiler continues
+// the quoted paragraph lazily — PyLova's pre-markdown rewrite leaves
+// `<tg-spoiler>x</tg-spoiler>` there. Ordinary quotes whose later lines are
+// shorter than an earlier line's indent must still parse.
+func TestRichTextRedditSpoilerQuoteContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		md          string
+		wantContent string
+		wantSpoiler string // "" for no spoiler facet
+	}{
+		{"spoiler line after a quote", "> quote\n>!x!<", "quote\nx", "x"},
+		{"spoiler line after a padded quote", ">  a\n>!x!<", "a\nx", "x"},
+		{"indented code then empty marker", ">         x\n>\n", "    x", ""},
+		{"padded paragraph then bare marker", ">    a\n>", "a", ""},
+		{"indented continuation then bare marker", "> a\n>     b\n>", "a\nb", ""},
+		{"lazy indented line then bare marker", "> a\n    b\n>", "a\nb", ""},
+		{"lazy indented line then blank", "> a\n    x\n ", "a\nx", ""},
+		{"colons then lazy indented line", ">:::\n    x\n ", ":::\nx", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var content string
+			var facets []any
+			require.NotPanics(t, func() { content, facets = bridgedRichText(tc.md, 10000, 100000) })
+
+			assert.Equal(t, tc.wantContent, content)
+			assert.Equal(t, tc.wantContent, facetText(t, content, requireOneFacet(t, facets, "blockquote")))
+			if tc.wantSpoiler == "" {
+				assert.Empty(t, findFacets(t, facets, "spoiler"), "input %q must not open a spoiler", tc.md)
+				return
+			}
+			spoiler := requireOneFacet(t, facets, "spoiler")
+			assert.Equal(t, tc.wantSpoiler, facetText(t, content, spoiler))
+			requireNoSpoilerReason(t, spoiler)
+		})
+	}
+}
+
+// TestRedditSpoilerOpenerOnLine pins the O(1) same-line check: a trigger can
+// pair with the pending opener only under the same parent and strictly before
+// the opener's recorded line end.
+func TestRedditSpoilerOpenerOnLine(t *testing.T) {
+	parent := ast.NewParagraph()
+	otherParent := ast.NewParagraph()
+	const lineEnd = 19
+	assert.True(t, redditSpoilerOpenerOnLine(parent, parent, lineEnd, lineEnd-1), "before line end")
+	assert.False(t, redditSpoilerOpenerOnLine(parent, parent, lineEnd, lineEnd), "at line end")
+	assert.False(t, redditSpoilerOpenerOnLine(parent, parent, lineEnd, lineEnd+1), "after line end")
+	assert.False(t, redditSpoilerOpenerOnLine(parent, otherParent, lineEnd, lineEnd-1), "different parent")
+	assert.False(t, redditSpoilerOpenerOnLine(nil, parent, lineEnd, lineEnd-1), "detached opener")
+}
+
+// TestRedditSpoilerOpenerRecordsLineEnd: the opener stores where its source
+// line stops (PeekLine's seg.Stop, which includes the newline), so the
+// same-line check never rescans. The opener sits on a middle line, so a zero
+// or end-of-document value fails.
+func TestRedditSpoilerOpenerRecordsLineEnd(t *testing.T) {
+	source := "first line\na >!b c\nnext line"
+	wantLineEnd := strings.Index(source, "\nnext") + len("\n")
+
+	document := richTextMarkdown.Parser().Parse(text.NewReader([]byte(source)))
+	var openers []*redditSpoilerMarker
+	_ = ast.Walk(document, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if marker, ok := n.(*redditSpoilerMarker); ok && entering && marker.open == nil {
+			openers = append(openers, marker)
+		}
+		return ast.WalkContinue, nil
+	})
+	require.Len(t, openers, 1)
+	assert.Equal(t, wantLineEnd, openers[0].lineEnd)
+}
+
+// BenchmarkRichTextRedditSpoilerPendingOpener: while an opener waits for its
+// closer, every later `>` or `!` on the line asks whether the pair can still
+// close. These are the adversarial single-line inputs at the post size
+// bridgedRichText parses (the content byte cap plus parseSlack, as
+// fillPostContent calls it); TestRedditSpoilerOpenerOnLine pins the O(1)
+// check that keeps them linear.
+func BenchmarkRichTextRedditSpoilerPendingOpener(b *testing.B) {
+	size := apobject.MaximumPostContentBytes + parseSlack
+	for _, tc := range []struct {
+		name string
+		md   string
+	}{
+		{"opener then closing angle brackets", "x >!" + strings.Repeat(">", size-4)},
+		{"opener then exclamation marks", "x >!" + strings.Repeat("!", size-4)},
+		{"repeated openers", strings.Repeat(">!", size/2)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				bridgedRichText(tc.md, apobject.MaximumPostContentGraphemes, apobject.MaximumPostContentBytes)
+			}
+		})
 	}
 }
 

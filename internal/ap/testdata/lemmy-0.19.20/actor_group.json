@@ -1,0 +1,28 @@
+{
+  "id": "https://lemmy019.test/c/tech",
+  "type": "Group",
+  "preferredUsername": "tech",
+  "name": "Tech",
+  "summary": "<p>A community about tech on Lemmy 0.19.</p>\n",
+  "source": {
+    "content": "A community about tech on Lemmy 0.19.",
+    "mediaType": "text/markdown"
+  },
+  "sensitive": false,
+  "featured": "https://lemmy019.test/c/tech/featured",
+  "inbox": "https://lemmy019.test/c/tech/inbox",
+  "outbox": "https://lemmy019.test/c/tech/outbox",
+  "followers": "https://lemmy019.test/c/tech/followers",
+  "endpoints": {
+    "sharedInbox": "https://lemmy019.test/inbox"
+  },
+  "publicKey": {
+    "id": "https://lemmy019.test/c/tech#main-key",
+    "owner": "https://lemmy019.test/c/tech",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----\n"
+  },
+  "language": [],
+  "published": "2026-10-01T09:00:00.000000Z",
+  "postingRestrictedToMods": false,
+  "attributedTo": "https://lemmy019.test/c/tech/moderators"
+}

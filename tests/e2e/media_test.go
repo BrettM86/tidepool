@@ -102,13 +102,16 @@ func numberAt(t *testing.T, root any, path ...string) float64 {
 // extension fallback) is what the materializer classifies on — plus
 // sensitive=true and a top-level thumbnail image.
 func TestImagePost_EmbedImagesAndNSFWLabel(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	community, sub := setupSubscribedCommunity(t, h, "img")
-	user := h.registerUser(t, h.uniqueName(t, "iris"))
+	user := h.peer.RegisterUser(t, h.uniqueName(t, "iris"))
 
 	pngBytes := makeTestPNG(t)
-	imageURL := user.uploadImage(t, "e2e.png", pngBytes)
+	imageURL := user.UploadImage(t, "e2e.png", pngBytes)
 	t.Logf("uploaded image: %s", imageURL)
 
 	cursor := cursorNow()
@@ -116,7 +119,7 @@ func TestImagePost_EmbedImagesAndNSFWLabel(t *testing.T) {
 
 	title := "Image post " + h.suffix
 	const altText = "tiny e2e gradient"
-	user.createImagePost(t, community.ID, title, imageURL, altText, true /* nsfw */)
+	user.CreateImagePost(t, community.ID, title, imageURL, altText, true /* nsfw */)
 
 	ev := l.await("image post create", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "title")
@@ -204,15 +207,18 @@ func TestImagePost_EmbedImagesAndNSFWLabel(t *testing.T) {
 // exists and holds NULL bytes, so the bytes went to the bucket. getBlob alone
 // cannot tell, because a row holding its bytes is served from Postgres.
 func TestImagePost_BlobBytesInObjectStore(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	community, _ := setupSubscribedCommunity(t, h, "imgs3")
-	user := h.registerUser(t, h.uniqueName(t, "oscar"))
-	imageURL := user.uploadImage(t, "e2e.png", makeTestPNG(t))
+	user := h.peer.RegisterUser(t, h.uniqueName(t, "oscar"))
+	imageURL := user.UploadImage(t, "e2e.png", makeTestPNG(t))
 
 	listener := h.newListener(t, cursorNow(), colPostV2)
 	title := "Object store image post " + h.suffix
-	user.createImagePost(t, community.ID, title, imageURL, "e2e object store gradient", false)
+	user.CreateImagePost(t, community.ID, title, imageURL, "e2e object store gradient", false)
 	event := listener.await("image post create", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "title")
 		return e.Commit.Collection == colPostV2 &&

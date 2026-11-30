@@ -2450,6 +2450,7 @@ func (h *harness) swapHandlerStores(objects store.APObjects, actors store.Bridge
 		Records:      h.manager,
 		Votes:        h.votes,
 		Backfill:     h.backfills,
+		Instances:    store.NewInstances(h.db),
 		// The SAME classifier, deliberately over the harness's real stores: this
 		// helper swaps the dispatcher's store VIEWS, and pointing the guard at a
 		// substitute view would change what is being tested here into a test of

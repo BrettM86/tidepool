@@ -1,0 +1,14 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "actor": "https://piefed.test/u/alice",
+  "id": "https://piefed.test/activities/delete/Dl6mN9pQ2rS5tU8",
+  "object": "https://piefed.test/u/alice",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "removeData": true,
+  "type": "Delete"
+}

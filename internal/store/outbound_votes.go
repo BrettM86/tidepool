@@ -265,9 +265,10 @@ func (r *postgresOutboundVotes) SetDeliveredState(ctx context.Context, voteATURI
 	//
 	// Re-setting undone stays allowed, so the write is idempotent.
 	//
-	// A ROW THAT MOVES TO DELIVERED RETIRES ITS RETRACTING SIBLINGS in the same
-	// statement. Lemmy holds one vote per (person, post), so a delivered
-	// replacement has replaced the withdrawn vote on the peer; that vote's
+	// A ROW THAT MOVES TO DELIVERED OR REFUSED RETIRES ITS RETRACTING SIBLINGS
+	// in the same statement. Lemmy holds one vote per (person, post), so a
+	// delivered replacement has replaced the withdrawn vote on the peer, and a
+	// refused one (vote_not_allowed) made Lemmy remove it; that vote's
 	// Undo may still be queued, poisoned or refused, and leaving its row
 	// `delivered` makes the reseed subtract it again once the replacement is
 	// itself withdrawn. `undone` is our decision to stop counting it. One
@@ -283,7 +284,7 @@ func (r *postgresOutboundVotes) SetDeliveredState(ctx context.Context, voteATURI
 		), retired AS (
 			UPDATE outbound_votes sibling SET delivered_state = $3, updated_at = now()
 			  FROM moved
-			 WHERE $2 = $4
+			 WHERE $2 IN ($4, $5)
 			   AND sibling.actor_did = moved.actor_did
 			   AND sibling.subject_at_uri = moved.subject_at_uri
 			   AND sibling.vote_at_uri <> moved.vote_at_uri
@@ -291,7 +292,8 @@ func (r *postgresOutboundVotes) SetDeliveredState(ctx context.Context, voteATURI
 			   AND sibling.delivered_state = $4
 		)
 		SELECT count(*) FROM moved`,
-		voteATURI, string(state), string(DeliveredStateUndone), string(DeliveredStateDelivered)).Scan(&affected)
+		voteATURI, string(state), string(DeliveredStateUndone), string(DeliveredStateDelivered),
+		string(DeliveredStateRefused)).Scan(&affected)
 	if err != nil {
 		return fmt.Errorf("set delivered_state for outbound_vote %q: %w", voteATURI, err)
 	}

@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 	"time"
 
 	"github.com/bluesky-social/indigo/atproto/atdata"
@@ -174,6 +175,9 @@ type Fetcher interface {
 	FetchActor(ctx context.Context, iri string) (*ap.Object, error)
 	FetchActorSameAuthorityReportingHostGone(ctx context.Context, iri string) (*ap.Object, error)
 	FetchMedia(ctx context.Context, iri string, maxBytes int64) (data []byte, contentType string, err error)
+	// FetchCollectionSameAuthority reads a Group's moderators collection with
+	// every request bound to the collection IRI's authority.
+	FetchCollectionSameAuthority(ctx context.Context, iri string, visit func(*ap.Object) error) error
 }
 
 // ActorMinter mints atproto identities for unseen fediverse actors.
@@ -305,8 +309,8 @@ type Materializer struct {
 	strict      bool
 	catalog     *lexicon.BaseCatalog
 	logger      *slog.Logger
-	// software serves each origin host's nodeinfo software name for
-	// profiles' originSoftware.
+	// software serves each origin host's nodeinfo platform label for
+	// profiles' originSoftware and posts' federatedFrom.platform.
 	software *nodeinfo.Cache
 	// linkPreviews unfurls link thumbnails; nil disables unfurling.
 	linkPreviews LinkPreviewer
@@ -539,6 +543,9 @@ func (m *Materializer) commitRecord(ctx context.Context, did, collection, rkey s
 		// an update whose reply refs were carried forward maps the thread the
 		// record actually names rather than one this delivery asserted.
 		mapping.ThreadRootATURI = mappingThreadRootATURI(collection, record, storedThreadRoot)
+		// The parent edge too: what the committed record replies to, which a
+		// withReplies removal walks down.
+		mapping.ParentATURI = mappingParentATURI(collection, record)
 		var mapErr error
 		stored, mapErr = m.objects.PutMappingTx(ctx, tx, mapping)
 		if mapErr != nil {
@@ -815,20 +822,42 @@ func selfLabels(values ...string) map[string]any {
 	}
 }
 
-// recordLangs extracts up to three valid language tags.
-func recordLangs(langs ap.Languages) []any {
+// recordLangs extracts up to three valid language tags: from `language`
+// when it yields one, else from the contentMap keys (sorted), which is the
+// only place Mbin sends a language.
+func recordLangs(obj *ap.Object) []any {
 	var out []any
-	for _, lang := range langs {
-		if lang.Identifier == "" {
-			continue
+	for _, lang := range obj.Language {
+		if validLangTag(lang.Identifier) {
+			out = append(out, lang.Identifier)
+			if len(out) == 3 {
+				return out
+			}
 		}
-		if _, err := syntax.ParseLanguage(lang.Identifier); err != nil {
-			continue
+	}
+	if len(out) > 0 {
+		return out
+	}
+	keys := make([]string, 0, len(obj.ContentMap))
+	for key := range obj.ContentMap {
+		if validLangTag(key) {
+			keys = append(keys, key)
 		}
-		out = append(out, lang.Identifier)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		out = append(out, key)
 		if len(out) == 3 {
 			break
 		}
 	}
 	return out
+}
+
+func validLangTag(tag string) bool {
+	if tag == "" {
+		return false
+	}
+	_, err := syntax.ParseLanguage(tag)
+	return err == nil
 }

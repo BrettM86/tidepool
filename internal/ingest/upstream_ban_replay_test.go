@@ -684,16 +684,20 @@ func TestReplayingOverlappingBansOfOneAuthorListsEachActionOnce(t *testing.T) {
 // TestReplayingBansAppliesTheAnnounceGates (review): a recorded announced ban
 // the live dispatch would have refused before deciding it — the Block targets
 // something other than the announcing community, or the announcing community
-// is no longer followed — lists nothing and removes nothing on replay.
+// is no longer followed (none, or rejected: a community that refused our
+// Follow is not followed either) — lists nothing and removes nothing on
+// replay.
 func TestReplayingBansAppliesTheAnnounceGates(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		extra    map[string]any
-		unfollow bool
+		name  string
+		extra map[string]any
+		// followState, when set, is the announcing community's state at replay.
+		followState store.FollowState
 	}{
 		{name: "the Block targets the instance, not the announcing community",
 			extra: map[string]any{"target": ubWorldRoot}},
-		{name: "the announcing community is no longer followed", unfollow: true},
+		{name: "the announcing community is no longer followed", followState: store.FollowStateNone},
+		{name: "the announcing community rejected our Follow", followState: store.FollowStateRejected},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			world := newUpstreamBanWorld(t)
@@ -704,8 +708,8 @@ func TestReplayingBansAppliesTheAnnounceGates(t *testing.T) {
 			const banID = "https://lemmy.world/activities/announce/block/ub-rpgate"
 			enqueueProcessed(t, h, world.communityC,
 				communityBlockAnnounce(world.communityC, banID, ubOtherUserID, tc.extra), ubBanTime)
-			if tc.unfollow {
-				require.NoError(t, h.communities.SetFollowState(context.Background(), groupID, store.FollowStateNone))
+			if tc.followState != "" {
+				require.NoError(t, h.communities.SetFollowState(context.Background(), groupID, tc.followState))
 			}
 
 			for _, dryRun := range []bool{true, false} {

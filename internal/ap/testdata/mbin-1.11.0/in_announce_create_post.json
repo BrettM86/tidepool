@@ -1,0 +1,68 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000005",
+  "type": "Announce",
+  "actor": "https://mbin.test/m/tech",
+  "object": {
+    "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000006",
+    "type": "Create",
+    "actor": "https://mbin.test/u/alice",
+    "published": "2026-09-20T10:00:00+00:00",
+    "to": [
+      "https://mbin.test/m/tech",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://mbin.test/u/alice/followers"
+    ],
+    "object": {
+      "id": "https://mbin.test/m/tech/p/43",
+      "type": "Note",
+      "attributedTo": "https://mbin.test/u/alice",
+      "inReplyTo": null,
+      "to": [
+        "https://mbin.test/m/tech",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://mbin.test/u/alice/followers"
+      ],
+      "audience": "https://mbin.test/m/tech",
+      "sensitive": false,
+      "stickied": false,
+      "content": "<p>test</p>\n<p><a href=\"https://mbin.test/tag/tech\">#tech</a></p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "test\n\n #tech",
+        "mediaType": "text/markdown"
+      },
+      "url": "https://mbin.test/m/tech/p/43",
+      "tag": [
+        {
+          "type": "Hashtag",
+          "href": "https://mbin.test/tag/tech",
+          "name": "#tech"
+        }
+      ],
+      "commentsEnabled": true,
+      "published": "2026-09-20T10:00:00+00:00",
+      "contentMap": {
+        "en": "<p>test</p>\n<p><a href=\"https://mbin.test/tag/tech\">#tech</a></p>\n"
+      }
+    },
+    "audience": "https://mbin.test/m/tech"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://mbin.test/m/tech/followers",
+    "https://mbin.test/u/alice/followers"
+  ],
+  "published": "2026-09-20T10:00:00+00:00",
+  "audience": "https://mbin.test/m/tech"
+}

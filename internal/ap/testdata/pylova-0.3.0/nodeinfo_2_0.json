@@ -1,0 +1,20 @@
+{
+  "version": "2.0",
+  "software": {
+    "name": "piefed",
+    "version": "0.3.0"
+  },
+  "protocols": [
+    "activitypub"
+  ],
+  "usage": {
+    "users": {
+      "total": 4,
+      "activeHalfyear": 3,
+      "activeMonth": 2
+    },
+    "localPosts": 7,
+    "localComments": 3
+  },
+  "openRegistrations": true
+}

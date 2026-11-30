@@ -20,6 +20,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -91,6 +92,9 @@ const (
 	// ledger says why the post was refused, the removal record says why an older
 	// one went. Two literals is how those drift apart.
 	DecisionAuthorBanned = materialize.RemovalCodeAuthorBanned
+	// DecisionPostingRestricted: the community restricts new posts to its
+	// moderators and the author's persona is not one of them.
+	DecisionPostingRestricted = "posting-restricted"
 )
 
 // ErrModeratorRemovalStands reports that an edit was refused because the
@@ -567,6 +571,28 @@ func (e *Engine) decide(ctx context.Context, did string, commit *consume.CommitE
 	}
 	if banned {
 		return DecisionAuthorBanned, false, nil
+	}
+
+	// 4a. Posting restricted to moderators (PRD G10): the community's Group
+	// document says postingRestrictedToMods and the author's persona is not in
+	// its moderators collection, so the peer would drop the Create (PieFed
+	// app/utils.py:2111-2118, Mbin src/Entity/Magazine.php:517-532). Refusing
+	// here records a StatusRejected admission row with this decision code,
+	// listed on GET /admin/admissions and logged at Debug, instead of sending a
+	// Create the peer drops; the author's post.getStatus shows only that no
+	// acceptance stands. Only a new publication is judged: refusing an edit of
+	// a post the peer already holds would remove it and send a Delete. Lemmy
+	// re-checks the restriction on Update as well as Create (0.19
+	// crates/apub/src/activities/create_or_update/post.rs:122 calls from_json,
+	// crates/apub/src/objects/post.rs:187-196; 1.0
+	// crates/apub/activities/src/create_or_update/post.rs:145 calls from_json,
+	// crates/apub/objects/src/objects/post.rs:220), so a non-moderator's edit
+	// admitted here after a Lemmy community turns restricted is dropped there
+	// and Lemmy's copy stays at the earlier version. A tombstoned post's next
+	// publication is a Create, so it faces the gate.
+	if !priorAccepted && community.PostingRestrictedToMods &&
+		!slices.Contains(community.PostingModerators, e.userOrigin+"/ap/actor/"+did) {
+		return DecisionPostingRestricted, false, nil
 	}
 
 	// 5. Opt-out (decision 11): content pushed outward is exactly what an

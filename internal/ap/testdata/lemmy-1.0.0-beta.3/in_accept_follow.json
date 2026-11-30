@@ -1,0 +1,17 @@
+{
+  "actor": "https://lemmy10.test/c/tech",
+  "to": [
+    "https://bridge.test/actor"
+  ],
+  "object": {
+    "actor": "https://bridge.test/actor",
+    "to": [
+      "https://lemmy10.test/c/tech"
+    ],
+    "object": "https://lemmy10.test/c/tech",
+    "type": "Follow",
+    "id": "https://bridge.test/activities/follow/REPLACED-BY-TEST"
+  },
+  "type": "Accept",
+  "id": "https://lemmy10.test/activities/accept/7e1a0c2e-0000-4000-8000-000000000002"
+}

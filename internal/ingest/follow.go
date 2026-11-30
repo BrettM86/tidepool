@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -83,7 +84,55 @@ type AdminOptions struct {
 	// lets a walk observe shutdown, as BackfillOptions.BaseContext does for
 	// async backfills. Defaults to context.Background().
 	BaseContext context.Context
-	Logger      *slog.Logger
+	// FollowAfterUndoDelay is how long a re-subscribe of a pending community
+	// waits between its Undo{Follow} and its fresh Follow. Outside debug mode
+	// PieFed and PyLova queue each inbox POST on celery (piefed
+	// app/activitypub/routes.py:728-731), so two POSTs sent back to back can
+	// be processed in either order, and an Undo processed after the Follow
+	// deletes the new membership. Zero means defaultFollowAfterUndoDelay.
+	FollowAfterUndoDelay time.Duration
+	Logger               *slog.Logger
+}
+
+// defaultFollowAfterUndoDelay is the AdminOptions.FollowAfterUndoDelay
+// default: long enough for a peer's queue to take up the Undo before the
+// Follow arrives, short enough for an operator call to wait out.
+const defaultFollowAfterUndoDelay = 3 * time.Second
+
+// followSendTimeout bounds each Follow or Undo{Follow} POST made while the
+// community's subscription lock is held (store.Communities.LockSubscription),
+// and with it how long the lock and its pooled connection stay held per send.
+// ap.Client.SendActivity already caps itself at DefaultMaxAttempts (3)
+// attempts of DefaultRequestTimeout (30s) plus backoff, about 92s; two minutes
+// leaves that budget intact and also cuts off a wait for the per-host rate
+// limiter, which no request timeout covers.
+const followSendTimeout = 2 * time.Minute
+
+// subscribeTailTimeout bounds subscribe once its attempt is consumed and its
+// context detached: the Undo and the Follow sends (each followSendTimeout)
+// plus a minute for the store calls around them. The configured
+// followAfterUndoDelay is added on top where it is applied.
+const subscribeTailTimeout = 2*followSendTimeout + time.Minute
+
+// sendFollowActivity POSTs a Follow or Undo{Follow} under followSendTimeout.
+func sendFollowActivity(ctx context.Context, client FollowClient, inbox string, activity any) error {
+	ctx, cancel := context.WithTimeout(ctx, followSendTimeout)
+	defer cancel()
+	return client.SendActivity(ctx, inbox, activity)
+}
+
+// lockSubscription takes the community's subscription lock and returns its
+// release, which logs a failure to end the hold.
+func lockSubscription(ctx context.Context, communities store.Communities, groupIRI string, logger *slog.Logger) (func(), error) {
+	release, err := communities.LockSubscription(ctx, groupIRI)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		if err := release(); err != nil {
+			logger.Error("release subscription lock", "community", groupIRI, "error", err)
+		}
+	}, nil
 }
 
 // Admin is the operator API driving the community subscription lifecycle,
@@ -126,6 +175,9 @@ type Admin struct {
 	apActors    store.APActors
 	votes       store.OutboundVotes
 	logger      *slog.Logger
+	// followAfterUndoDelay separates a re-subscribe's Undo from its Follow
+	// (AdminOptions.FollowAfterUndoDelay).
+	followAfterUndoDelay time.Duration
 	// reconciler serves POST /admin/communities/reconcile; nil (the
 	// endpoint answers 501) unless a follow list is configured. Set once
 	// during startup via SetFollowReconciler, before the server listens.
@@ -203,6 +255,10 @@ func NewAdmin(opts AdminOptions) (*Admin, error) {
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
+	followAfterUndoDelay := opts.FollowAfterUndoDelay
+	if followAfterUndoDelay <= 0 {
+		followAfterUndoDelay = defaultFollowAfterUndoDelay
+	}
 	return &Admin{
 		token:       opts.Token,
 		client:      opts.Client,
@@ -221,6 +277,8 @@ func NewAdmin(opts AdminOptions) (*Admin, error) {
 		votes:       opts.OutboundVotes,
 		logger:      logger,
 		baseCtx:     baseCtx,
+
+		followAfterUndoDelay: followAfterUndoDelay,
 	}, nil
 }
 
@@ -426,8 +484,8 @@ func writeAdminError(w http.ResponseWriter, err error) {
 }
 
 // handleSubscribe resolves, bridges, and follows a community:
-// WebFinger → fetch Group → materialize community profile → signed Follow
-// from the service actor → follow_state pending (Accept arrives via the
+// WebFinger → fetch Group → materialize community profile → follow_state
+// pending → signed Follow from the service actor (Accept arrives via the
 // inbox and flips it to accepted, which triggers backfill). A community a
 // Coves moderator removed is refused with 409.
 func (a *Admin) handleSubscribe(w http.ResponseWriter, r *http.Request) {
@@ -452,16 +510,37 @@ func (a *Admin) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 
 // subscribe is the transport-agnostic core of handleSubscribe, shared with
 // the follow-list reconciler. On success the returned community is either
-// already accepted (idempotent no-op) or freshly pending, with provenance
-// recorded as how it was followed. A removed community is refused with a 409
-// carrying a *communityRemovedError, before any fetch when Tidepool already
-// has it, and after the mint when the label arrived before the community. With
-// refuseNSFW, an instance or post-walk add fetches the Group before the mint and
-// refuses a sensitive one with a 422 that errors.Is errCommunityNSFW.
+// already accepted (idempotent no-op, or an Accept that arrived during the
+// Follow POST) or pending, with provenance recorded as how it was followed. A
+// removed community is refused with a 409 carrying a *communityRemovedError,
+// before any fetch when Tidepool already has it, after the mint when the label
+// arrived before the community, at the pending write, and after the Follow
+// send when the removal committed while the Follow was in flight (the Follow
+// is then taken back).
+//
+// From reading the state it records pending over through the Follow send and
+// its read-back, subscribe holds the community's subscription lock, so neither
+// an unsubscribe nor a retrier claim sends anything for the community
+// meanwhile (a retrier Undo landing after this Follow's Accept would remove
+// the membership under an accepted row). Once the pending write has consumed
+// an attempt, the rest (a re-subscribe's Undo, the delay, the outstanding
+// Follow's record, the Follow and the read-back) runs detached from ctx: an
+// abandoned tail would leave the row pending with no Follow out until a
+// retrier claim, and with a budget of one attempt the retrier would give it
+// up without any Follow sent. Each send is bounded by followSendTimeout.
+//
+// With refuseNSFW, an instance or post-walk add fetches the Group before the
+// mint and refuses a sensitive one with a 422 that errors.Is errCommunityNSFW.
 func (a *Admin) subscribe(ctx context.Context, ref string, provenance store.FollowProvenance, refuseNSFW bool) (*store.Community, error) {
 	groupIRI, err := a.resolveCommunity(ctx, ref)
 	if err != nil {
 		return nil, a.resolveError(ref, err)
+	}
+	groupIRI, err = a.canonicalGroupIRI(ctx, groupIRI)
+	if err != nil {
+		a.logger.Error("subscribe: canonicalize group IRI", "community", groupIRI, "error", err)
+		return nil, &adminError{status: http.StatusBadGateway,
+			public: "failed to fetch community actor", err: err}
 	}
 
 	known, err := a.communities.GetByAPGroupID(ctx, groupIRI)
@@ -515,32 +594,154 @@ func (a *Admin) subscribe(ctx context.Context, ref string, provenance store.Foll
 		return community, nil
 	}
 
-	if err := a.deliverFollow(ctx, groupIRI); err != nil {
+	group, err = a.client.FetchActor(ctx, groupIRI)
+	if err != nil {
+		a.logger.Error("subscribe: fetch group", "community", groupIRI, "error", err)
+		return nil, &adminError{status: http.StatusBadGateway,
+			public: "failed to fetch community actor", err: err}
+	}
+	inbox := group.SharedInboxOrInbox()
+	if inbox == "" {
+		return nil, &adminError{status: http.StatusUnprocessableEntity,
+			public: "community actor advertises no inbox"}
+	}
+
+	follow, err := a.buildFollow(groupIRI)
+	if err != nil {
+		a.logger.Error("subscribe: build follow", "community", groupIRI, "error", err)
+		return nil, &adminError{status: http.StatusInternalServerError,
+			public: "failed to build Follow", err: err}
+	}
+	release, err := lockSubscription(ctx, a.communities, groupIRI, a.logger)
+	if err != nil {
+		a.logger.Error("subscribe: lock subscription", "community", groupIRI, "error", err)
+		return nil, &adminError{status: http.StatusInternalServerError,
+			public: "failed to lock subscription", err: err}
+	}
+	defer release()
+	community, err = a.readFollowState(ctx, groupIRI)
+	if err != nil {
 		return nil, err
 	}
-	if err := a.markFollowPending(ctx, groupIRI, provenance); err != nil {
-		if stderrors.Is(err, store.ErrCommunityRemoved) {
-			// Removed between the check and the send: take the Follow back. A
-			// failed take-back is owed by the removal, so the follow retrier
-			// sends it.
-			if err := a.sendUndoFollow(ctx, groupIRI); err != nil {
-				a.logger.Warn("subscribe: removed community's Follow not taken back; the follow retrier sends the Undo{Follow}",
-					"community", groupIRI, "error", err)
-				if err := markUnfollowOwed(ctx, a.communities, community.DID); err != nil {
-					a.logger.Error("subscribe: removed community's Undo{Follow} not recorded as owed; Lemmy may list Tidepool as a follower",
-						"community", groupIRI, "error", err)
-				}
-			}
-			return nil, removedRefusal(groupIRI)
-		}
+	if community.FollowState == store.FollowStateAccepted {
+		return community, nil
+	}
+
+	// Pending is recorded before the send, with the Follow's id: PieFed and
+	// PyLova in debug mode POST the Accept before answering the Follow (piefed
+	// routes.py:728-733), and that Accept must find the subscription pending
+	// and waiting on this Follow, and stand. A re-subscribe that withdraws first
+	// records no outstanding Follow until its Undo has gone out, so the Accept
+	// of the Follow being withdrawn does not count. The write is conditional
+	// on the state read above: when an Accept moved the row since, nothing is
+	// sent and the current row is the answer.
+	prior := community.FollowState
+	// A pending or gave_up row whose Follow went out may already count us as
+	// a member (a gave_up peer may have processed the final Follow without
+	// its Accept reaching us), so its Follow is withdrawn first. A pending
+	// row with no follow_requested_at has its Follow owed and not yet sent (a
+	// removal's negation re-pends it so), so the peer holds no membership to
+	// withdraw.
+	withdrawFirst := (prior == store.FollowStatePending || prior == store.FollowStateGaveUp) &&
+		community.FollowRequestedAt != nil
+	outstanding := follow.ID
+	if withdrawFirst {
+		outstanding = ""
+	}
+	recorded, err := a.communities.SetFollowPendingIf(ctx, groupIRI, prior, outstanding, provenance)
+	if stderrors.Is(err, store.ErrCommunityRemoved) {
+		a.logger.Info("follow refused: community is removed", "community", groupIRI)
+		return nil, removedRefusal(groupIRI)
+	}
+	if err != nil {
 		a.logger.Error("subscribe: record pending follow", "community", groupIRI, "error", err)
 		return nil, &adminError{status: http.StatusInternalServerError,
 			public: "failed to record follow state", err: err}
 	}
+	if !recorded {
+		current, err := a.readFollowState(ctx, groupIRI)
+		if err != nil {
+			return nil, err
+		}
+		a.logger.Info("subscribe: follow state changed before the Follow was recorded; nothing sent",
+			"community", groupIRI, "read", prior, "follow_state", current.FollowState)
+		return current, nil
+	}
+	// The attempt is consumed: a cancel from here on must not strand the row.
+	// The detached tail still has a deadline, so a wedged store call cannot
+	// hold the subscription lock forever.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscribeTailTimeout+a.followAfterUndoDelay)
+	defer cancel()
+	if withdrawFirst {
+		// A re-subscribe of a pending or gave_up community: the peer may
+		// already hold the membership and never re-Accepts a member's Follow (piefed
+		// routes.py:942-959), so withdraw it first. The Undo and the Follow
+		// stay in this one call (an operator re-subscribe expects a Follow to
+		// go out now), separated by followAfterUndoDelay so a peer queueing
+		// inbox POSTs (piefed routes.py:728-731) processes the Undo first.
+		sendUndoFollow(ctx, a.client, a.service, inbox, groupIRI, a.logger)
+		stop, err := a.awaitFollowAfterUndo(ctx, groupIRI, follow.ID)
+		if err != nil || stop != nil {
+			return stop, err
+		}
+	}
+	if err := sendFollowActivity(ctx, a.client, inbox, follow); err != nil {
+		if prior != store.FollowStateNone {
+			// A re-subscribe (of a pending, rejected or gave_up row) is left
+			// pending at attempt 1, not reverted: the Undo may have withdrawn
+			// the membership, and reverted to none the row would drop out of
+			// the tracked set and the follow-list sweep would subscribe it
+			// again as missing. The retrier spends the restarted budget and
+			// gives up again if the peer stays unreachable.
+			a.logger.Error("subscribe: deliver follow; the subscription stays pending, "+
+				"and the retrier follows again while attempts remain",
+				"community", groupIRI, "error", err)
+		} else {
+			a.logger.Error("subscribe: deliver follow", "community", groupIRI, "error", err)
+			if _, revertErr := a.communities.RevertPendingFollow(ctx, groupIRI, follow.ID); revertErr != nil {
+				a.logger.Error("subscribe: revert pending follow", "community", groupIRI, "error", revertErr)
+			}
+		}
+		return nil, &adminError{status: http.StatusBadGateway,
+			public: "failed to deliver Follow", err: err}
+	}
+	// A removal that committed while the Follow was in flight may have sent
+	// its Undo{Follow} first: take this Follow back. A failed take-back, or a
+	// removal that cannot be read, is owed by an active removal (marking one
+	// owes nothing without an active removal), so the follow retrier sends it.
+	removed, err := communityRemoved(ctx, a.communities, community.DID)
+	if err != nil {
+		a.logger.Warn("subscribe: read community removal after the send failed; an active removal owes the Undo{Follow}",
+			"community", groupIRI, "error", err)
+		a.markUnfollowOwedAfterSubscribe(ctx, groupIRI, community.DID)
+	} else if removed {
+		if err := a.sendUndoFollow(ctx, groupIRI); err != nil {
+			a.logger.Warn("subscribe: removed community's Follow not taken back; the follow retrier sends the Undo{Follow}",
+				"community", groupIRI, "error", err)
+			a.markUnfollowOwedAfterSubscribe(ctx, groupIRI, community.DID)
+		}
+		return nil, removedRefusal(groupIRI)
+	}
 	a.logger.Info("follow sent; awaiting accept", "community", groupIRI, "did", community.DID)
 
+	// Re-read: an Accept may have landed during the send.
+	current, err := a.communities.GetByAPGroupID(ctx, groupIRI)
+	if err == nil {
+		return current, nil
+	}
+	a.logger.Warn("subscribe: re-read after follow send failed; answering pending",
+		"community", groupIRI, "error", err)
 	community.FollowState = store.FollowStatePending
 	return community, nil
+}
+
+// markUnfollowOwedAfterSubscribe records the Undo{Follow} taking back
+// subscribe's Follow as owed by the community's active removal, if it has one.
+func (a *Admin) markUnfollowOwedAfterSubscribe(ctx context.Context, groupIRI, did string) {
+	if err := markUnfollowOwed(ctx, a.communities, did); err != nil {
+		a.logger.Error("subscribe: removed community's Undo{Follow} not recorded as owed; Lemmy may list Tidepool as a follower",
+			"community", groupIRI, "error", err)
+	}
 }
 
 // errCommunityNSFW is the cause of a skip_nsfw host's refusal of a community
@@ -640,42 +841,146 @@ func markUnfollowOwed(ctx context.Context, communities store.Communities, did st
 	return nil
 }
 
-// markFollowPending records the Follow just sent, with its provenance, unless
-// the community is removed (store.ErrCommunityRemoved).
-func (a *Admin) markFollowPending(ctx context.Context, groupIRI string, provenance store.FollowProvenance) error {
-	if removals, ok := a.communities.(store.CommunityRemovals); ok {
-		return removals.SetFollowPending(ctx, groupIRI, provenance)
+// canonicalGroupIRI returns the lowercased form of a Group IRI whose path has
+// upper case when the peer serves the same Group there. PieFed serves
+// /c/TideTest echoing the requested case (piefed routes.py:480-524) but signs
+// and addresses everything it sends with the lowercase public_url()
+// (models.py:822-824). The lowercase id is adopted only when it serves an actor
+// with that exact id and the same public key. The IRI is kept as given when
+// either spelling is definitively absent (not found, gone, not an actor) or the
+// lowercase IRI serves a different actor; every such fall-back is logged. Any
+// other fetch failure (timeout, 5xx, 429) is returned, so the subscribe fails
+// and is retried instead of minting the community under the wrong IRI.
+func (a *Admin) canonicalGroupIRI(ctx context.Context, groupIRI string) (string, error) {
+	parsed, err := url.Parse(groupIRI)
+	if err != nil {
+		a.logger.Warn("canonical group IRI: unparsable; keeping as given", "community", groupIRI, "error", err)
+		return groupIRI, nil
 	}
-	return a.communities.SetFollowState(ctx, groupIRI, store.FollowStatePending)
+	if parsed.Path == strings.ToLower(parsed.Path) {
+		return groupIRI, nil
+	}
+	parsed.Path = strings.ToLower(parsed.Path)
+	parsed.RawPath = ""
+	lowered := parsed.String()
+
+	given, err := a.client.FetchActor(ctx, groupIRI)
+	if err != nil {
+		if !definitelyAbsent(err) {
+			return groupIRI, fmt.Errorf("fetch group %s: %w", groupIRI, err)
+		}
+		a.logger.Info("canonical group IRI: given IRI not found; keeping as given",
+			"community", groupIRI, "error", err)
+		return groupIRI, nil
+	}
+	if given.PublicKey == nil {
+		a.logger.Warn("canonical group IRI: given actor has no public key; keeping as given", "community", groupIRI)
+		return groupIRI, nil
+	}
+	canonical, err := a.client.FetchActor(ctx, lowered)
+	if err != nil {
+		if !definitelyAbsent(err) {
+			return groupIRI, fmt.Errorf("fetch lowercase group %s: %w", lowered, err)
+		}
+		a.logger.Info("canonical group IRI: lowercase IRI not found; keeping as given",
+			"community", groupIRI, "lowered", lowered, "error", err)
+		return groupIRI, nil
+	}
+	if canonical.ID != lowered {
+		a.logger.Warn("canonical group IRI: lowercase actor has a different id; keeping as given",
+			"community", groupIRI, "lowered", lowered, "lowered_id", canonical.ID)
+		return groupIRI, nil
+	}
+	if canonical.PublicKey == nil ||
+		strings.TrimSpace(canonical.PublicKey.PublicKeyPem) != strings.TrimSpace(given.PublicKey.PublicKeyPem) {
+		loweredKeyID := ""
+		if canonical.PublicKey != nil {
+			loweredKeyID = canonical.PublicKey.ID
+		}
+		a.logger.Warn("canonical group IRI: lowercase actor has a different key; keeping as given",
+			"community", groupIRI, "lowered", lowered,
+			"given_key_id", given.PublicKey.ID, "lowered_key_id", loweredKeyID)
+		return groupIRI, nil
+	}
+	a.logger.Info("canonical group IRI: adopting lowercase Group IRI", "community", groupIRI, "lowered", lowered)
+	return lowered, nil
 }
 
-// deliverFollow sends the service actor's Follow to the community's inbox:
-// the send path of subscribe.
-func (a *Admin) deliverFollow(ctx context.Context, groupIRI string) error {
-	group, err := a.client.FetchActor(ctx, groupIRI)
-	if err != nil {
-		a.logger.Error("subscribe: fetch group", "community", groupIRI, "error", err)
-		return &adminError{status: http.StatusBadGateway,
-			public: "failed to fetch community actor", err: err}
-	}
-	inbox := group.SharedInboxOrInbox()
-	if inbox == "" {
-		return &adminError{status: http.StatusUnprocessableEntity,
-			public: "community actor advertises no inbox"}
-	}
+// definitelyAbsent reports whether an actor fetch failure means the IRI serves
+// no actor (not found, gone, or not an actor document) rather than a failure
+// worth retrying.
+func definitelyAbsent(err error) bool {
+	return errors.IsNotFound(err) || errors.IsTombstoned(err) || errors.IsValidation(err)
+}
 
-	follow, err := a.buildFollow(groupIRI)
+// lookupCommunity reads the bridged community for an admin request's Group
+// IRI. subscribe stores a mixed-case IRI under its lowercase form when the
+// peer serves the same Group there (canonicalGroupIRI), so a NotFound for an
+// IRI whose path has upper case is retried with the path lowercased. It does
+// no network fetch: unsubscribing from a dead instance must still work.
+func (a *Admin) lookupCommunity(ctx context.Context, groupIRI string) (*store.Community, error) {
+	community, err := a.communities.GetByAPGroupID(ctx, groupIRI)
+	if !errors.IsNotFound(err) {
+		return community, err
+	}
+	parsed, parseErr := url.Parse(groupIRI)
+	if parseErr != nil || parsed.Path == strings.ToLower(parsed.Path) {
+		return nil, err
+	}
+	parsed.Path = strings.ToLower(parsed.Path)
+	parsed.RawPath = ""
+	return a.communities.GetByAPGroupID(ctx, parsed.String())
+}
+
+// awaitFollowAfterUndo waits followAfterUndoDelay after a re-subscribe's Undo,
+// then records followActivityID as the Follow the row waits on. It runs in
+// subscribe's detached tail under the subscription lock, so the wait is not
+// cut short by a cancel. A non-nil community means subscribe stops and answers
+// with it, sending no Follow: the row left pending meanwhile. With the lock
+// held only the Accept inbox path can move it; an Accept of the Follow the
+// Undo withdrew matched nothing (no Follow was outstanding), so the row it
+// left is still pending.
+func (a *Admin) awaitFollowAfterUndo(ctx context.Context, groupIRI, followActivityID string) (*store.Community, error) {
+	time.Sleep(a.followAfterUndoDelay)
+	recorded, err := a.communities.SetPendingFollowActivity(ctx, groupIRI, followActivityID)
 	if err != nil {
-		a.logger.Error("subscribe: build follow", "community", groupIRI, "error", err)
-		return &adminError{status: http.StatusInternalServerError,
-			public: "failed to build Follow", err: err}
+		a.logger.Error("subscribe: record outstanding follow", "community", groupIRI, "error", err)
+		return nil, &adminError{status: http.StatusInternalServerError,
+			public: "failed to record follow state", err: err}
 	}
-	if err := a.client.SendActivity(ctx, inbox, follow); err != nil {
-		a.logger.Error("subscribe: deliver follow", "community", groupIRI, "error", err)
-		return &adminError{status: http.StatusBadGateway,
-			public: "failed to deliver Follow", err: err}
+	if recorded {
+		return nil, nil
 	}
-	return nil
+	current, err := a.readFollowState(ctx, groupIRI)
+	if err != nil {
+		return nil, err
+	}
+	a.logger.Info("subscribe: subscription left pending between undo and follow; no Follow sent",
+		"community", groupIRI, "follow_state", current.FollowState)
+	return current, nil
+}
+
+// readFollowState re-reads a community subscribe is working on.
+func (a *Admin) readFollowState(ctx context.Context, groupIRI string) (*store.Community, error) {
+	current, err := a.communities.GetByAPGroupID(ctx, groupIRI)
+	if err != nil {
+		a.logger.Error("subscribe: read follow state", "community", groupIRI, "error", err)
+		return nil, &adminError{status: http.StatusInternalServerError,
+			public: "failed to read follow state", err: err}
+	}
+	return current, nil
+}
+
+// sendUndoFollow delivers Undo{Follow} best-effort, under followSendTimeout:
+// a failure is logged and the caller's fresh Follow goes out anyway.
+func sendUndoFollow(ctx context.Context, client FollowClient, service *ap.ServiceActor, inbox, groupIRI string, logger *slog.Logger) {
+	undo, err := buildUndoFollowActivity(service, groupIRI)
+	if err == nil {
+		err = sendFollowActivity(ctx, client, inbox, undo)
+	}
+	if err != nil {
+		logger.Warn("undo before re-follow failed; sending the Follow anyway", "community", groupIRI, "error", err)
+	}
 }
 
 // handleUnsubscribe sends Undo{Follow} and clears the follow state. The
@@ -706,9 +1011,11 @@ func (a *Admin) handleUnsubscribe(w http.ResponseWriter, r *http.Request) {
 // shared with the follow-list reconciler (which diffs by canonical group IRI
 // and so never needs the resolve step). Undo{Follow} delivery is best-effort;
 // clearing local follow state is the authoritative effect. Materialized
-// records are never deleted — content just stops flowing.
+// records are never deleted — content just stops flowing. The community's
+// subscription lock is held across the Undo send and the state clear, so a
+// concurrent subscribe or retrier claim never interleaves with them.
 func (a *Admin) unsubscribeByGroupIRI(ctx context.Context, groupIRI string) (*store.Community, error) {
-	community, err := a.communities.GetByAPGroupID(ctx, groupIRI)
+	community, err := a.lookupCommunity(ctx, groupIRI)
 	if errors.IsNotFound(err) {
 		return nil, &adminError{status: http.StatusNotFound,
 			public: "community is not bridged", err: err}
@@ -718,6 +1025,15 @@ func (a *Admin) unsubscribeByGroupIRI(ctx context.Context, groupIRI string) (*st
 		return nil, &adminError{status: http.StatusInternalServerError,
 			public: "internal error", err: err}
 	}
+	groupIRI = community.APGroupID
+
+	release, err := lockSubscription(ctx, a.communities, groupIRI, a.logger)
+	if err != nil {
+		a.logger.Error("unsubscribe: lock subscription", "community", groupIRI, "error", err)
+		return nil, &adminError{status: http.StatusInternalServerError,
+			public: "failed to lock subscription", err: err}
+	}
+	defer release()
 
 	if err := a.sendUndoFollow(ctx, groupIRI); err != nil {
 		a.logger.Warn("unsubscribe: Undo{Follow} not delivered (state cleared anyway)",
@@ -767,17 +1083,21 @@ func sendUndoFollowActivity(ctx context.Context, client FollowClient, service *a
 	if err != nil {
 		return fmt.Errorf("build undo: %w", err)
 	}
-	if err := client.SendActivity(ctx, inbox, undo); err != nil {
+	if err := sendFollowActivity(ctx, client, inbox, undo); err != nil {
 		return fmt.Errorf("deliver undo: %w", err)
 	}
 	return nil
 }
 
-// handleList reports every community in accepted or pending state.
+// handleList reports every community a Follow went to and that was not
+// unfollowed: accepted, pending, rejected (the peer refused it) and gave_up
+// (the retrier's final Follow went unanswered), so the operator sees the
+// refused and exhausted ones too.
 func (a *Admin) handleList(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	out := []communityResponse{}
-	for _, state := range []store.FollowState{store.FollowStateAccepted, store.FollowStatePending} {
+	for _, state := range []store.FollowState{store.FollowStateAccepted, store.FollowStatePending,
+		store.FollowStateRejected, store.FollowStateGaveUp} {
 		communities, err := a.communities.ListByFollowState(ctx, state)
 		if err != nil {
 			a.logger.Error("list communities", "state", state, "error", err)
@@ -809,7 +1129,7 @@ func (a *Admin) handleBackfill(w http.ResponseWriter, r *http.Request) {
 		a.writeResolveError(w, req.Community, err)
 		return
 	}
-	community, err := a.communities.GetByAPGroupID(ctx, groupIRI)
+	community, err := a.lookupCommunity(ctx, groupIRI)
 	if errors.IsNotFound(err) {
 		http.Error(w, "community is not bridged", http.StatusNotFound)
 		return

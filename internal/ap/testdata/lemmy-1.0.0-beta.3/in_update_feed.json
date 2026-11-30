@@ -1,0 +1,32 @@
+{
+  "actor": "https://lemmy10.test/u/alice",
+  "to": [
+    "https://lemmy10.test/m/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "type": "Feed",
+    "id": "https://lemmy10.test/m/tech",
+    "inbox": "https://lemmy10.test/inbox",
+    "publicKey": {
+      "id": "https://lemmy10.test/#main-key",
+      "owner": "https://lemmy10.test/",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+    },
+    "following": "https://lemmy10.test/m/tech/following",
+    "preferredUsername": "tech",
+    "name": "Tech feed (renamed)",
+    "description": "Every tech community in one feed.",
+    "source": {
+      "content": "A feed of tech communities.",
+      "mediaType": "text/markdown"
+    },
+    "mediaType": "text/html",
+    "summary": "<p>A feed of tech communities.</p>\n",
+    "attributedTo": "https://lemmy10.test/u/alice"
+  },
+  "cc": [],
+  "type": "Update",
+  "id": "https://lemmy10.test/activities/update/7e1a0c2e-0000-4000-8000-000000000005",
+  "audience": "https://lemmy10.test/m/tech"
+}

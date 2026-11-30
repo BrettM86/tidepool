@@ -40,13 +40,19 @@ const (
 // post (the same envelope commentSnapshot uses): the postv2 record plus context.
 func postSnapshot(t *testing.T, record map[string]any) []byte {
 	t.Helper()
+	return postSnapshotAt(t, pagePostATURI, pageCommunityAPI, record)
+}
+
+// postSnapshotAt is postSnapshot for a post at atURI in communityAPID.
+func postSnapshotAt(t *testing.T, atURI, communityAPID string, record map[string]any) []byte {
+	t.Helper()
 	snap, err := json.Marshal(map[string]any{
-		"atUri":         pagePostATURI,
+		"atUri":         atURI,
 		"cid":           pagePostCID,
 		"rev":           "3lzpostrev0001",
 		"collection":    "social.coves.community.postv2",
 		"record":        record,
-		"communityApId": pageCommunityAPI,
+		"communityApId": communityAPID,
 	})
 	require.NoError(t, err)
 	return snap

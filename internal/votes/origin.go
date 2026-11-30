@@ -4,6 +4,7 @@ import (
 	"context"
 	stderrors "errors"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -19,12 +20,18 @@ import (
 // the community's Announce, which signs only the community; nothing proves the
 // voter cast it. Before a vote may become a record in the voter's repo, its
 // activity is fetched from the voter's own instance and must match the claim.
-// Anything not verified stays in the aggregate.
+// The one exception: a PieFed vote whose Like answers 404/410 is vouched for
+// by the community that signed its Announce when that community is on the
+// voter's own host; this adds no forgery power, since that host could serve
+// a forged Like anyway. Anything not verified stays in the aggregate.
 
 // VoteClaim is what an inbound vote claims: its activity id, voter, subject
-// and type (ap.TypeLike or ap.TypeDislike).
+// and type (ap.TypeLike or ap.TypeDislike). Announcer is the AP id of the
+// community whose signature-verified Announce delivered the vote, "" when
+// unknown (a vote stored before migration 083).
 type VoteClaim struct {
 	ActivityID, Actor, Object, Type string
+	Announcer                       string
 }
 
 // OriginVerdict is the stored outcome of checking a vote at the voter's origin.
@@ -43,8 +50,18 @@ const (
 	// OriginExpired: still unavailable when the vote left the window. Final.
 	OriginExpired OriginVerdict = "expired"
 	// OriginUnavailable: timeout, network error, 429, 5xx, an unparseable
-	// body or an egress refusal (the SSRF guard). Retried inside the window.
+	// body, an egress refusal (the SSRF guard), or a missing Like whose
+	// voter host's software is unknown. Retried inside the window.
 	OriginUnavailable OriginVerdict = "unavailable"
+	// OriginCommunityVouched: PieFed (and PyLova, which reports "piefed")
+	// federates a vote in its own local community only inside that
+	// community's Announce and serves no Like at its id. Such a vote is
+	// vouched for by the community when the Like answered 404 or 410 (any
+	// 410 body; not a 200 Tombstone body, not 401/403), the signing
+	// Announcer shares the voter's host, that host's nodeinfo software is
+	// "piefed", and the voter resolves there to an actor document with the
+	// claimed id. Final; it becomes a record like OriginVerified.
+	OriginCommunityVouched OriginVerdict = "community_vouched"
 )
 
 // OriginVerifier checks a vote claim at the voter's origin. deferred means no
@@ -89,11 +106,15 @@ const (
 	originMaxBackoffShift = 5
 )
 
-// NewOriginVerifier builds the origin verifier. Non-positive options take the
-// defaults.
-func NewOriginVerifier(fetcher OriginFetcher, opts OriginVerifierOptions, logger *slog.Logger) (OriginVerifier, error) {
+// NewOriginVerifier builds the origin verifier. software answers a voter
+// host's nodeinfo software name, which gates OriginCommunityVouched; it must
+// not be nil. Non-positive options take the defaults.
+func NewOriginVerifier(fetcher OriginFetcher, software SoftwareLookup, opts OriginVerifierOptions, logger *slog.Logger) (OriginVerifier, error) {
 	if fetcher == nil {
 		return nil, errors.NewValidationError("fetcher", "must not be nil")
+	}
+	if software == nil {
+		return nil, errors.NewValidationError("software", "must not be nil")
 	}
 	if !fetcher.RefusesRedirects() {
 		// An open redirect on the voter's host could serve any document as
@@ -116,18 +137,19 @@ func NewOriginVerifier(fetcher OriginFetcher, opts OriginVerifierOptions, logger
 		logger = slog.Default()
 	}
 	return &originVerifier{
-		fetcher: fetcher, hostRPS: rate.Limit(opts.HostRPS), timeout: opts.Timeout, now: opts.Now, logger: logger,
+		fetcher: fetcher, software: software, hostRPS: rate.Limit(opts.HostRPS), timeout: opts.Timeout, now: opts.Now, logger: logger,
 		global: rate.NewLimiter(rate.Limit(opts.GlobalRPS), 1),
 		hosts:  map[string]*originHost{},
 	}, nil
 }
 
 type originVerifier struct {
-	fetcher OriginFetcher
-	hostRPS rate.Limit
-	timeout time.Duration
-	now     func() time.Time
-	logger  *slog.Logger
+	fetcher  OriginFetcher
+	software SoftwareLookup
+	hostRPS  rate.Limit
+	timeout  time.Duration
+	now      func() time.Time
+	logger   *slog.Logger
 
 	// mu guards the buckets and backoffs; it is never held during a fetch.
 	// The host map grows with the hosts of eligible voters only (all in
@@ -159,11 +181,85 @@ func (v *originVerifier) Verify(ctx context.Context, claim VoteClaim) (OriginVer
 		return "", true
 	}
 	verdict := classifyOrigin(claim, fetched, err)
+	if verdict == OriginNotFound && likeMissing(err) &&
+		claim.Announcer != "" && ap.SameAuthority(claim.Announcer, claim.Actor) {
+		var deferred bool
+		if verdict, deferred = v.communityVouch(ctx, claim); deferred {
+			return "", true
+		}
+	}
 	v.settle(host, verdict)
 	if verdict == OriginUnavailable {
 		v.logger.Debug("vote origin unavailable", "activity", claim.ActivityID, "error", err)
 	}
 	return verdict, false
+}
+
+// communityVouch decides a vote whose Like is missing at a voter host that
+// also signed the vote's Announce: community_vouched when the host runs
+// PieFed and the voter resolves to an actor document with the claimed id;
+// unavailable when the host's software is unknown ("", which may be a
+// failed read) or the actor fetch fails transiently; mismatch when the
+// actor fetch is a refused redirect; otherwise not_found. deferred means the
+// caller's context ended first. The actor fetch rides the Like fetch's
+// admission; a nodeinfo discovery for a host with no stored software name
+// can make up to 2 more requests outside the verifier's buckets.
+func (v *originVerifier) communityVouch(ctx context.Context, claim VoteClaim) (OriginVerdict, bool) {
+	actor, err := url.Parse(claim.Actor)
+	if err != nil {
+		return OriginNotFound, false
+	}
+	software := v.software.Software(ctx, actor.Scheme, strings.ToLower(actor.Host))
+	if ctx.Err() != nil {
+		return "", true
+	}
+	if software == "" {
+		v.logger.Debug("vote origin voter software unknown", "host", actor.Host)
+		return OriginUnavailable, false
+	}
+	if !strings.EqualFold(software, "piefed") {
+		return OriginNotFound, false
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, v.timeout)
+	fetched, err := v.fetcher.FetchObjectSameAuthority(fetchCtx, claim.Actor)
+	cancel()
+	if ctx.Err() != nil {
+		return "", true
+	}
+	if err != nil {
+		verdict := fetchErrorVerdict(err)
+		if verdict == OriginUnavailable {
+			v.logger.Debug("vote origin voter unavailable", "actor", claim.Actor, "error", err)
+		}
+		return verdict, false
+	}
+	if fetched == nil || fetched.ID != claim.Actor || !fetched.IsActor() {
+		return OriginNotFound, false
+	}
+	return OriginCommunityVouched, false
+}
+
+// likeMissing reports whether a Like fetch failed because the origin
+// answered 404 or 410 (any 410 counts, whatever its body, as a GoneError):
+// not a 401/403 refusal, a 400, or a 200 Tombstone body (the vote was
+// undone). It must stay a subset of fetchErrorVerdict's not_found cases.
+func likeMissing(err error) bool {
+	var gone ap.GoneError
+	var refused ap.AccessRefusedError
+	var httpErr ap.HTTPError
+	switch {
+	case stderrors.As(err, &gone):
+		return true
+	case stderrors.As(err, &refused):
+		return false
+	case errors.IsNotFound(err):
+		return true
+	case stderrors.As(err, &httpErr):
+		// Reached only by fakes: *ap.Client returns a NotFoundError for 404
+		// and a GoneError for 410.
+		return httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusGone
+	}
+	return false
 }
 
 // admit is the paired admission check: a fetch starts only when the host is
@@ -203,20 +299,7 @@ func (v *originVerifier) settle(host string, verdict OriginVerdict) {
 // classifyOrigin maps a fetch outcome to a verdict.
 func classifyOrigin(claim VoteClaim, fetched *ap.Object, err error) OriginVerdict {
 	if err != nil {
-		var httpErr ap.HTTPError
-		switch {
-		case errors.IsNotFound(err), errors.IsTombstoned(err):
-			return OriginNotFound
-		case isRefusedRedirect(err):
-			return OriginMismatch
-		case stderrors.As(err, &httpErr):
-			switch httpErr.StatusCode {
-			case 400, 401, 403, 404, 410:
-				// Lemmy answers a missing activity with 400.
-				return OriginNotFound
-			}
-		}
-		return OriginUnavailable
+		return fetchErrorVerdict(err)
 	}
 	if fetched == nil {
 		return OriginUnavailable
@@ -229,6 +312,24 @@ func classifyOrigin(claim VoteClaim, fetched *ap.Object, err error) OriginVerdic
 		return OriginMismatch
 	}
 	return OriginVerified
+}
+
+// fetchErrorVerdict maps a failed fetch to a verdict.
+func fetchErrorVerdict(err error) OriginVerdict {
+	var httpErr ap.HTTPError
+	switch {
+	case errors.IsNotFound(err), errors.IsTombstoned(err):
+		return OriginNotFound
+	case isRefusedRedirect(err):
+		return OriginMismatch
+	case stderrors.As(err, &httpErr):
+		switch httpErr.StatusCode {
+		case 400, 401, 403, 404, 410:
+			// Lemmy answers a missing activity with 400.
+			return OriginNotFound
+		}
+	}
+	return OriginUnavailable
 }
 
 // isRefusedRedirect reports the fetcher's refusal to follow a redirect (the

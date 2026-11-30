@@ -1,0 +1,87 @@
+{
+  "id": "https://piefed.test/activities/announce/Ta9nN2oU5nC8eE1",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/create/Tc0rE3aT6eT9aG2",
+    "type": "Create",
+    "actor": "https://piefed.test/u/alice",
+    "object": {
+      "id": "https://piefed.test/post/48",
+      "type": "Page",
+      "attributedTo": "https://piefed.test/u/alice",
+      "to": [
+        "https://piefed.test/c/tidetest",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://piefed.test/u/bob"
+      ],
+      "tag": [
+        {
+          "type": "lemmy:CommunityTag",
+          "id": "https://piefed.test/c/tidetest/tag/1",
+          "display_name": "Discussion",
+          "text_color": "#000000",
+          "background_color": "#dedede",
+          "blur_images": false
+        },
+        {
+          "type": "Hashtag",
+          "href": "https://piefed.test/tag/tides",
+          "name": "#tides"
+        },
+        {
+          "href": "https://piefed.test/u/bob",
+          "name": "@bob@piefed.test",
+          "type": "Mention"
+        }
+      ],
+      "audience": "https://piefed.test/c/tidetest",
+      "content": "<p>Spring <a href=\"https://piefed.test/tag/tides\" rel=\"nofollow ugc\" target=\"_blank\">#tides</a> are here, <a href=\"https://piefed.test/u/bob\" rel=\"nofollow noindex\">@bob@piefed.test</a>.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Spring #tides are here, @bob@piefed.test.",
+        "mediaType": "text/markdown"
+      },
+      "published": "2026-11-02T16:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "name": "Tagged post from PieFed",
+      "attachment": [],
+      "commentsEnabled": true,
+      "sensitive": false,
+      "nsfl": false,
+      "genAI": false,
+      "stickied": false,
+      "interactionPolicy": {
+        "canQuote": {
+          "automaticApproval": [
+            "https://www.w3.org/ns/activitystreams#Public"
+          ]
+        }
+      }
+    },
+    "to": [
+      "https://piefed.test/c/tidetest",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://piefed.test/u/bob"
+    ],
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "to": [
+    "https://piefed.test/c/tidetest",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

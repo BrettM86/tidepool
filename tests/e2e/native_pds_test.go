@@ -210,8 +210,11 @@ func (c *pdsClient) putRecord(collection, rkey string, record map[string]any) (u
 // is the transit proven at once), carrying the exact CID the PDS assigned;
 // and the relay advanced its own repo state to the commit it emitted.
 func TestNativePDS_RecordTransitsRelayToJetstream(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
-	h := newHarness(t)
+	h := newStackHarness(t)
 
 	pds := &pdsClient{http: h.http}
 	if err := pds.createSession(nativeHandle, nativePassword); err != nil {

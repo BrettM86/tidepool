@@ -2,13 +2,17 @@ package materialize
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rivo/uniseg"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"tidepool/internal/errors"
+	"tidepool/internal/nodeinfo"
 	"tidepool/internal/store"
 )
 
@@ -31,11 +35,44 @@ func limitsPage(t *testing.T, body string) map[string]any {
 	}
 }
 
+// notFoundTransport answers every request 404: the origin publishes no
+// nodeinfo.
+type notFoundTransport struct{}
+
+func (notFoundTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
+}
+
+// emptyInstances is a store.InstanceDiscovery with no rows that stores
+// nothing.
+type emptyInstances struct{}
+
+func (emptyInstances) Get(context.Context, string) (*store.Instance, error) {
+	return nil, errors.NewNotFoundError("instance", "")
+}
+
+func (emptyInstances) RecordSoftware(context.Context, string, string, string, string, time.Time) error {
+	return nil
+}
+
+func (emptyInstances) RecordFetchFailure(context.Context, string, time.Time) error { return nil }
+
+// limitsMaterializer is a Materializer with only the nodeinfo cache the
+// record builders read; the origin's nodeinfo is unreadable.
+func limitsMaterializer(t *testing.T) *Materializer {
+	t.Helper()
+	fetcher, err := nodeinfo.NewFetcher(&http.Client{Transport: notFoundTransport{}}, "tidepool-test")
+	require.NoError(t, err)
+	cache, err := nodeinfo.NewCache(nodeinfo.CacheOptions{Fetcher: fetcher, Store: emptyInstances{}})
+	require.NoError(t, err)
+	return &Materializer{software: cache}
+}
+
 func postV2Content(t *testing.T, body string) string {
 	t.Helper()
 	page := mustObject(t, limitsPage(t, body))
 	author := &store.BridgedActor{APActorID: "https://lemmy.example/u/alice"}
-	record := (&Materializer{}).buildPostV2Record(context.Background(), page, "did:plc:community", author, nil, "did:plc:alice")
+	record := limitsMaterializer(t).buildPostV2Record(context.Background(), page, "did:plc:community", author, nil, "did:plc:alice")
 	content, _ := record["content"].(string)
 	return content
 }
@@ -69,7 +106,7 @@ func TestBuildPostV2Record_BodyOverThePostLimitIsTruncated(t *testing.T) {
 
 func TestBuildPostRecord_LegacyBodyKeepsTheDeprecatedPostLimit(t *testing.T) {
 	page := mustObject(t, limitsPage(t, strings.Repeat("a", 20000)))
-	record := (&Materializer{}).buildPostRecord(context.Background(), page, "did:plc:community", "did:plc:alice", "did:plc:alice")
+	record := limitsMaterializer(t).buildPostRecord(context.Background(), page, "did:plc:community", "did:plc:alice", "did:plc:alice")
 	content, _ := record["content"].(string)
 	require.NotEmpty(t, content)
 	assert.LessOrEqual(t, uniseg.GraphemeClusterCount(content), 10000)

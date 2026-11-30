@@ -44,6 +44,9 @@ type BanRecord struct {
 	ExpiresAt *time.Time
 	// CID is the record's CID, the precondition a guarded delete names.
 	CID string
+	// CreatedAt is the record's createdAt (the bridge writes the time the ban
+	// was received), or the zero Time when the record carries none readable.
+	CreatedAt time.Time
 }
 
 // InForce reports whether the ban is still in force at now: permanent, or
@@ -181,6 +184,11 @@ func (m *Materializer) StandingBanRecord(ctx context.Context, communityDID, subj
 	standing := &BanRecord{CID: storedCID}
 	standing.Subject, _ = stored["subject"].(string)
 	standing.Reason, _ = stored["reason"].(string)
+	if text, ok := stored["createdAt"].(string); ok {
+		// Unreadable reads as absent: the stale-unban rule then falls back to
+		// comparing expiries alone, its behaviour before createdAt was read.
+		standing.CreatedAt, _ = time.Parse(time.RFC3339Nano, text)
+	}
 	if raw, present := stored["expiresAt"]; present {
 		text, _ := raw.(string)
 		when, perr := time.Parse(time.RFC3339Nano, text)

@@ -1,0 +1,141 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "type": "OrderedCollection",
+  "id": "https://pylova.test/c/gardening/outbox",
+  "totalItems": 2,
+  "orderedItems": [
+    {
+      "actor": "https://pylova.test/c/gardening",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "object": {
+        "id": "https://pylova.test/activities/create/Ob5cR8eA1tE4dX7",
+        "actor": "https://pylova.test/u/alice",
+        "to": [
+          "https://www.w3.org/ns/activitystreams#Public"
+        ],
+        "object": {
+          "type": "Page",
+          "id": "https://pylova.test/c/gardening/p/45/second-outbox-post",
+          "context": "https://pylova.test/post/45/context",
+          "attributedTo": "https://pylova.test/u/alice",
+          "to": [
+            "https://pylova.test/c/gardening",
+            "https://www.w3.org/ns/activitystreams#Public"
+          ],
+          "name": "Second outbox post",
+          "cc": [],
+          "content": "<p>Garlic goes in <em>now</em>.</p>\n",
+          "mediaType": "text/html",
+          "source": {
+            "content": "Garlic goes in *now*.",
+            "mediaType": "text/markdown"
+          },
+          "attachment": [],
+          "commentsEnabled": true,
+          "sensitive": false,
+          "genAI": false,
+          "published": "2026-11-01T18:00:00.000001+00:00",
+          "stickied": false,
+          "audience": "https://pylova.test/c/gardening",
+          "tag": [],
+          "replies": "https://pylova.test/post/45/replies",
+          "language": {
+            "identifier": "en",
+            "name": "English"
+          },
+          "interactionPolicy": {
+            "canQuote": {
+              "automaticApproval": [
+                "https://www.w3.org/ns/activitystreams#Public"
+              ]
+            }
+          },
+          "contentMap": {
+            "en": "<p>Garlic goes in <em>now</em>.</p>\n"
+          },
+          "searchableBy": "https://www.w3.org/ns/activitystreams#Public"
+        },
+        "cc": [
+          "https://pylova.test/c/gardening"
+        ],
+        "type": "Create",
+        "audience": "https://pylova.test/c/gardening"
+      },
+      "cc": [
+        "https://pylova.test/c/gardening/followers"
+      ],
+      "type": "Announce",
+      "id": "https://pylova.test/activities/announce/Ob5aN8nC1eE4dX7"
+    },
+    {
+      "actor": "https://pylova.test/c/gardening",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "object": {
+        "id": "https://pylova.test/activities/create/Ob4cR7eA0tE3dX6",
+        "actor": "https://pylova.test/u/alice",
+        "to": [
+          "https://www.w3.org/ns/activitystreams#Public"
+        ],
+        "object": {
+          "type": "Page",
+          "id": "https://pylova.test/c/gardening/p/44/first-outbox-post",
+          "context": "https://pylova.test/post/44/context",
+          "attributedTo": "https://pylova.test/u/alice",
+          "to": [
+            "https://pylova.test/c/gardening",
+            "https://www.w3.org/ns/activitystreams#Public"
+          ],
+          "name": "First outbox post",
+          "cc": [],
+          "content": "<p>Mulch the beds.</p>\n",
+          "mediaType": "text/html",
+          "source": {
+            "content": "Mulch the beds.",
+            "mediaType": "text/markdown"
+          },
+          "attachment": [],
+          "commentsEnabled": true,
+          "sensitive": false,
+          "genAI": false,
+          "published": "2026-11-01T17:00:00.000001+00:00",
+          "stickied": false,
+          "audience": "https://pylova.test/c/gardening",
+          "tag": [],
+          "replies": "https://pylova.test/post/44/replies",
+          "language": {
+            "identifier": "en",
+            "name": "English"
+          },
+          "interactionPolicy": {
+            "canQuote": {
+              "automaticApproval": [
+                "https://www.w3.org/ns/activitystreams#Public"
+              ]
+            }
+          },
+          "contentMap": {
+            "en": "<p>Mulch the beds.</p>\n"
+          },
+          "searchableBy": "https://www.w3.org/ns/activitystreams#Public"
+        },
+        "cc": [
+          "https://pylova.test/c/gardening"
+        ],
+        "type": "Create",
+        "audience": "https://pylova.test/c/gardening"
+      },
+      "cc": [
+        "https://pylova.test/c/gardening/followers"
+      ],
+      "type": "Announce",
+      "id": "https://pylova.test/activities/announce/Ob4aN7nC0eE3dX6"
+    }
+  ]
+}

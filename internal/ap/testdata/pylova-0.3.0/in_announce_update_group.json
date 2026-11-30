@@ -1,0 +1,66 @@
+{
+  "id": "https://pylova.test/activities/announce/Gu8nO1uN4cE7uP0",
+  "type": "Announce",
+  "actor": "https://pylova.test/c/gardening",
+  "object": {
+    "id": "https://pylova.test/activities/update/Gu3dA6tE9gR2oU5",
+    "type": "Update",
+    "actor": "https://pylova.test/u/bob",
+    "object": {
+      "id": "https://pylova.test/c/gardening",
+      "type": "Group",
+      "attributedTo": "https://pylova.test/c/gardening/moderators",
+      "name": "Gardening (renamed)",
+      "preferredUsername": "gardening",
+      "sensitive": true,
+      "published": "2026-10-01T12:00:00.123456+00:00",
+      "updated": "2026-11-03T15:00:00.000001+00:00",
+      "postingRestrictedToMods": false,
+      "featured": "https://pylova.test/c/gardening/featured",
+      "followers": "https://pylova.test/c/gardening/followers",
+      "endpoints": {
+        "sharedInbox": "https://pylova.test/inbox"
+      },
+      "inbox": "https://pylova.test/c/gardening/inbox",
+      "outbox": "https://pylova.test/c/gardening/outbox",
+      "publicKey": {
+        "id": "https://pylova.test/c/gardening#main-key",
+        "owner": "https://pylova.test/c/gardening",
+        "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+      },
+      "summary": "<p>The <em>renamed</em> gardening community.</p>\n",
+      "source": {
+        "content": "The *renamed* gardening community.",
+        "mediaType": "text/markdown"
+      },
+      "icon": {
+        "type": "Image",
+        "url": "https://pylova.test/static/media/community/ga/rd/gardening_icon.webp"
+      },
+      "language": [
+        {
+          "identifier": "en",
+          "name": "English"
+        }
+      ],
+      "tag": []
+    },
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://pylova.test/c/gardening"
+    ],
+    "audience": "https://pylova.test/c/gardening"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://pylova.test/c/gardening"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

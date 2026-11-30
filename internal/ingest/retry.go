@@ -16,6 +16,17 @@ import (
 // a given Lemmy instance is usually skipped — the subscription sits in
 // pending forever unless the Follow is re-sent (fresh activity id →
 // fresh Accept).
+//
+// PieFed and PyLova never re-Accept a Follow from a member they already hold
+// (piefed app/activitypub/routes.py:942-959), so a re-follow must withdraw
+// the membership with Undo{Follow} first. Outside debug mode both queue each
+// inbox POST on celery (piefed routes.py:728-731), so an Undo and a Follow
+// sent back to back can be processed in either order, and a late Undo deletes
+// the membership the Follow just created. The retrier therefore sends them on
+// separate claims: an even attempt short of the budget is an Undo claim, every
+// other claim a Follow claim. Subscribe's own Follow is attempt 1, so the
+// default budget gives Follow (subscribe), Undo, Follow, Undo, Follow: the
+// last claim always follows.
 const (
 	// defaultFollowResendAfter is how long a subscription may sit pending
 	// before its Follow is re-sent. Accepts normally arrive within seconds;
@@ -24,11 +35,14 @@ const (
 	defaultFollowResendAfter = 2 * time.Minute
 	// defaultFollowRetryInterval is the sweep cadence.
 	defaultFollowRetryInterval = time.Minute
-	// defaultFollowMaxAttempts bounds TOTAL Follow sends per subscription
-	// (the admin subscribe's own send counts as the first). A community
-	// that never answers five Follows is not racing — it is refusing,
-	// unreachable, or misconfigured; the operator re-subscribing resets
-	// the budget.
+	// defaultFollowMaxAttempts bounds the attempts per subscription: the
+	// admin subscribe's own send is the first, and every retrier claim, Undo
+	// claims included, consumes one. A community that never answers three
+	// Follows is not racing — it is refusing, unreachable, or misconfigured.
+	// Once the final Follow has gone unanswered for ResendAfter the sweep
+	// moves the row to gave_up (GiveUpStalePendingFollows). Every subscribe or
+	// re-subscribe, of a pending, rejected or gave_up community too, restarts
+	// the budget at attempt 1 (SetFollowPendingIf).
 	defaultFollowMaxAttempts = 5
 )
 
@@ -41,13 +55,15 @@ type FollowRetrierOptions struct {
 	Logger      *slog.Logger
 
 	// ResendAfter is the pending-age threshold; Interval the sweep cadence;
-	// MaxAttempts the total-send budget. Tests shrink them.
+	// MaxAttempts the attempt budget (defaultFollowMaxAttempts). Tests
+	// shrink them.
 	ResendAfter time.Duration
 	Interval    time.Duration
 	MaxAttempts int
 }
 
-// FollowRetrier re-sends the Follow for subscriptions stuck in pending.
+// FollowRetrier re-follows subscriptions stuck in pending, sending the Undo
+// and the fresh Follow on alternate claims (see defaultFollowMaxAttempts).
 type FollowRetrier struct {
 	client      FollowClient
 	communities store.Communities
@@ -116,8 +132,11 @@ func (r *FollowRetrier) Run(ctx context.Context) {
 
 // Sweep sends the Undo{Follow}s community removals owe, then atomically claims
 // every subscription pending past the threshold with attempt budget left and
-// delivers a fresh Follow to each. The Undo{Follow}s go first, so none reaches
-// a community after a Follow this sweep sends it. Exported so tests (and
+// runs that claim's step for each: the Undo{Follow} on an Undo claim, a fresh
+// Follow otherwise. The owed Undo{Follow}s go first, so none reaches a
+// community after a Follow this sweep sends it. Last, every pending row whose
+// final Follow went unanswered for the threshold moves to gave_up: no claim
+// would ever send it anything again, and pending would hide that. Exported so tests (and
 // operators via a future admin hook) can drive one sweep synchronously.
 func (r *FollowRetrier) Sweep(ctx context.Context) {
 	r.sendOwedUnfollows(ctx)
@@ -132,22 +151,54 @@ func (r *FollowRetrier) Sweep(ctx context.Context) {
 		}
 		r.resend(ctx, community)
 	}
+	gaveUp, err := r.communities.GiveUpStalePendingFollows(ctx, r.now().Add(-r.resendAfter), r.maxAttempts)
+	if err != nil {
+		r.logger.Error("follow retrier: give up exhausted pending subscriptions", "error", err)
+		return
+	}
+	for _, community := range gaveUp {
+		r.logger.Error("follow retrier: gave up; the final Follow went unanswered, "+
+			"and only an operator subscribe follows the community again",
+			"community", community.APGroupID, "attempts", community.FollowAttempts,
+			"max_attempts", r.maxAttempts)
+	}
 }
 
-// resend delivers a fresh Follow for a claimed subscription. The claim (a
+// resend runs one claim's step for a claimed subscription. The claim (a
 // single row-locked UPDATE ... RETURNING in ClaimStalePendingFollows) has
-// already consumed the attempt and re-stamped follow_requested_at, so resend
-// itself never writes follow_state: an Accept that flipped this row to
-// accepted between the claim and here is left as accepted (the claim never
-// matched it, and even a redundant stale re-send is harmless — the bridge
-// dedupes duplicate Follows). community.FollowAttempts carries the
-// post-increment value, so a row at the budget is on its LAST send: no later
-// sweep will ever claim it again, so exhaustion is logged loudly rather than
-// leaving the misleading "will retry" on a subscription that is now stuck
-// pending until an operator re-subscribes.
+// already consumed the attempt and re-stamped follow_requested_at, and
+// community.FollowAttempts carries the post-increment value, which picks the
+// step: an even attempt short of the budget sends only Undo{Follow}; any
+// other sends only a fresh Follow. A failed send leaves the row pending for
+// the next claim.
+//
+// Each step first records which Follow the row waits on, conditional on the
+// row still being pending and still carrying this claim's follow_attempts and
+// follow_requested_at (SetClaimedFollowActivity): a Follow claim records the
+// fresh Follow's id, an Undo claim records none. When the row left pending
+// since the claim (an Accept confirmed a membership an Undo would withdraw),
+// or a later pending write superseded the claim (an operator re-subscribe
+// that took the lock first, whose Follow a stale Undo would withdraw or a
+// stale Follow would replace), nothing is sent. Because an Accept counts only for the recorded Follow
+// (store.Communities.AcceptFollow), the Accept of a Follow an Undo withdrew,
+// whenever it arrives, leaves the row pending for the next claim, and no
+// write but a claim changes follow_attempts.
+//
+// The record and the send run under the community's subscription lock
+// (store.Communities.LockSubscription), shared with the admin subscribe and
+// unsubscribe, so an operator re-subscribe cannot get its Follow Accepted
+// while this claim's Undo is still on its way to the peer. Each send is
+// bounded by followSendTimeout. The claim UPDATE itself takes no lock, which
+// is why the record under the lock checks the claim is still current.
+//
+// A Follow claim at the budget is the LAST claim this row gets, so
+// exhaustion is logged loudly rather than leaving a misleading "will retry":
+// the row stays pending while that Follow's Accept may still come, then a
+// later sweep gives it up.
 func (r *FollowRetrier) resend(ctx context.Context, community *store.Community) {
 	logger := r.logger.With("community", community.APGroupID, "attempts", community.FollowAttempts)
 	final := community.FollowAttempts >= r.maxAttempts
+	undoClaim := community.FollowAttempts%2 == 0 && !final
 
 	// giveUpOrRetry logs a delivery failure loudly when the budget is spent
 	// (this was the last claim this row will ever get) and as a routine
@@ -155,7 +206,8 @@ func (r *FollowRetrier) resend(ctx context.Context, community *store.Community) 
 	giveUpOrRetry := func(what string, args ...any) {
 		if final {
 			args = append(args, "max_attempts", r.maxAttempts)
-			logger.Error("follow retrier: giving up; subscription stuck pending, operator must re-subscribe: "+what, args...)
+			logger.Error("follow retrier: giving up; the subscription moves to gave_up after the threshold "+
+				"and waits for the operator to re-subscribe (which restores the retry budget): "+what, args...)
 			return
 		}
 		logger.Warn("follow retrier: "+what+"; will retry after threshold", args...)
@@ -171,9 +223,28 @@ func (r *FollowRetrier) resend(ctx context.Context, community *store.Community) 
 		giveUpOrRetry("group advertises no inbox")
 		return
 	}
+	if undoClaim {
+		r.withdraw(ctx, community, inbox, logger)
+		return
+	}
 	follow, err := buildFollowActivity(r.service, community.APGroupID)
 	if err != nil {
 		logger.Error("follow retrier: build follow", "error", err)
+		return
+	}
+	release, err := lockSubscription(ctx, r.communities, community.APGroupID, logger)
+	if err != nil {
+		giveUpOrRetry("lock subscription failed", "error", err)
+		return
+	}
+	defer release()
+	recorded, err := r.communities.SetClaimedFollowActivity(ctx, community, follow.ID)
+	if err != nil {
+		giveUpOrRetry("record outstanding follow failed", "error", err)
+		return
+	}
+	if !recorded {
+		logger.Info("follow retrier: claim superseded or subscription left pending since the claim; nothing sent")
 		return
 	}
 	// The claim excluded removed communities, but a removal can commit
@@ -187,7 +258,7 @@ func (r *FollowRetrier) resend(ctx context.Context, community *store.Community) 
 		logger.Info("follow retrier: community removed since the claim; no Follow sent")
 		return
 	}
-	if err := r.client.SendActivity(ctx, inbox, follow); err != nil {
+	if err := sendFollowActivity(ctx, r.client, inbox, follow); err != nil {
 		giveUpOrRetry("deliver follow failed", "error", err)
 		return
 	}
@@ -214,11 +285,46 @@ func (r *FollowRetrier) resend(ctx context.Context, community *store.Community) 
 		return
 	}
 	if final {
-		logger.Error("follow retrier: final Follow sent; subscription still pending will require an operator to re-subscribe",
+		logger.Error("follow retrier: final Follow sent; a subscription still pending after the threshold "+
+			"moves to gave_up and waits for the operator to re-subscribe (which restores the retry budget)",
 			"activity_id", follow.ID, "max_attempts", r.maxAttempts)
 		return
 	}
 	logger.Info("follow re-sent for stale pending subscription", "activity_id", follow.ID)
+}
+
+// withdraw is an Undo claim: it clears the outstanding Follow, so an Accept of
+// the Follow being withdrawn no longer matches, then sends Undo{Follow} and
+// nothing else, so a peer that queues inbox POSTs processes it well before the
+// next claim's Follow. An Undo claim is never the last claim, so a failure is
+// a routine retry: the row stays pending and the next claim follows. The clear
+// and the Undo send hold the subscription lock (see resend).
+func (r *FollowRetrier) withdraw(ctx context.Context, community *store.Community, inbox string, logger *slog.Logger) {
+	undo, err := buildUndoFollowActivity(r.service, community.APGroupID)
+	if err != nil {
+		logger.Error("follow retrier: build undo follow", "error", err)
+		return
+	}
+	release, err := lockSubscription(ctx, r.communities, community.APGroupID, logger)
+	if err != nil {
+		logger.Warn("follow retrier: lock subscription failed; will retry after threshold", "error", err)
+		return
+	}
+	defer release()
+	cleared, err := r.communities.SetClaimedFollowActivity(ctx, community, "")
+	if err != nil {
+		logger.Warn("follow retrier: clear outstanding follow failed; will retry after threshold", "error", err)
+		return
+	}
+	if !cleared {
+		logger.Info("follow retrier: claim superseded or subscription left pending since the claim; nothing sent")
+		return
+	}
+	if err := sendFollowActivity(ctx, r.client, inbox, undo); err != nil {
+		logger.Warn("follow retrier: deliver undo follow failed; the next claim follows anyway", "error", err)
+		return
+	}
+	logger.Info("follow withdrawn for stale pending subscription; the next claim follows", "activity_id", undo.ID)
 }
 
 // markUnfollowOwed records the Undo{Follow} taking back the Follow followID as
@@ -259,7 +365,10 @@ func (r *FollowRetrier) sendOwedUnfollows(ctx context.Context) {
 			return
 		}
 		logger := r.logger.With("community", unfollow.APGroupID, "removal_id", unfollow.RemovalID)
-		if unfollow.APGroupID != "" && unfollow.FollowState == store.FollowStateNone {
+		// A none, rejected or gave_up community is not followed again: the
+		// owed Undo{Follow} is sent, and completing it leaves the state as it
+		// is (CompleteOwedUnfollow re-pends only a pending or accepted one).
+		if unfollow.APGroupID != "" && !followedForRemoval(unfollow.FollowState) {
 			if err := sendUndoFollowActivity(ctx, r.client, r.service, unfollow.APGroupID); err != nil {
 				logger.Warn("follow retrier: removed community's Undo{Follow} not delivered; will retry", "error", err)
 				continue

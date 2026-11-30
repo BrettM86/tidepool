@@ -28,11 +28,15 @@ const (
 const covesSignInTimeout = 60 * time.Second
 
 // Removal and ban records Tidepool writes for a Lemmy moderator's actions reach
-// Coves' served views through the relay and Jetstream. A bridged Lemmy comment is removed and restored, and
-// the native persona native-alice is banned from the community and unbanned;
-// native-alice and the instance admin act through sessions from the AppView's
+// Coves' served views through the relay and Jetstream. A bridged Lemmy comment
+// is removed and restored, and the native author's persona is banned from the
+// community and unbanned; the native author and the instance admin act through
+// sessions from the AppView's
 // real OAuth web sign-in.
 func TestCovesModeration_RemovalAndBanRecordsReachCovesViews(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	community, sub := setupSubscribedCommunity(t, h, "cvmod")
@@ -42,43 +46,40 @@ func TestCovesModeration_RemovalAndBanRecordsReachCovesViews(t *testing.T) {
 	l := h.newListener(t, cursor, colPostV2, colComment)
 
 	// ── A bridged Lemmy post and comment ──────────────────────────────────
-	user := h.registerUser(t, h.uniqueName(t, "cvcarla"))
+	user := h.peer.RegisterUser(t, h.uniqueName(t, "cvcarla"))
 	title := "Coves moderation view " + h.suffix
-	post := user.createPost(t, community.ID, title, "a thread whose comment a moderator removes")
+	post := user.CreatePost(t, community.ID, title, "a thread whose comment a moderator removes")
 	postEv := l.await("bridged postv2 create", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "title")
 		return e.Commit.Collection == colPostV2 && e.Commit.Operation == opCreate && got == title
 	})
 	postURI := postEv.atURI()
 	commentBody := "a bridged comment Coves shows removed " + h.suffix
-	comment := user.createComment(t, post.ID, 0, commentBody)
+	comment := user.CreateComment(t, post.ID, 0, commentBody)
 	commentEv := l.await("bridged comment create", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "content")
 		return e.Commit.Collection == colComment && e.Commit.Operation == opCreate && got == commentBody
 	})
 	commentURI := commentEv.atURI()
 
-	// ── native-alice's Lemmy persona, minted by a native post ─────────────
-	pds := &pdsClient{http: h.http}
-	if err := pds.createSession(nativeHandle, nativePassword); err != nil {
-		t.Fatalf("createSession as %q at %s: %v", nativeHandle, pdsURL(), err)
-	}
+	// ── a fresh native account's peer persona, minted by a native post ─────────────
+	pds, password := newNativeAccount(t, h, "cvmod")
 	nativeRKey := syntax.NewTIDNow(0).String()
-	nativeTitle := fmt.Sprintf("native-alice in a Coves-viewed community %s %s", h.suffix, nativeRKey)
+	nativeTitle := fmt.Sprintf("the native author in a Coves-viewed community %s %s", h.suffix, nativeRKey)
 	nativePostURI, _, err := pds.createRecord(colPostV2, nativeRKey, map[string]any{
 		"$type":     colPostV2,
 		"community": sub.DID,
 		"title":     nativeTitle,
-		"content":   "native-alice's persona is minted by this post",
+		"content":   "the native author's persona is minted by this post",
 		"createdAt": time.Now().UTC().Format(time.RFC3339),
 	})
 	if err != nil {
 		t.Fatalf("createRecord native post: %v", err)
 	}
 	h.awaitLemmyPostBody(t, community.ID, nativeTitle, sub.DID, nativePostURI)
-	alicePersonID := h.awaitLemmyPostCreatorID(t, community.ID, nativeTitle)
+	alicePersonID := h.lemmy(t).AwaitPostCreatorID(t, community.ID, nativeTitle)
 
-	// ── Real OAuth sessions for native-alice and the instance admin ───────
+	// ── Real OAuth sessions for the native author and the instance admin ───────
 	pdsAddress, err := url.Parse(pdsURL())
 	if err != nil {
 		t.Fatalf("parse pdsURL %q: %v", pdsURL(), err)
@@ -87,14 +88,14 @@ func TestCovesModeration_RemovalAndBanRecordsReachCovesViews(t *testing.T) {
 		AppViewURL:    covesAppViewURL(),
 		DialOverrides: map[string]string{"localhost:3001": "127.0.0.1:" + pdsAddress.Port()},
 	}
-	aliceToken := covesSignInAs(t, signIn, nativeHandle, nativePassword)
+	aliceToken := covesSignInAs(t, signIn, pds.handle, password)
 	adminToken := covesSignInAs(t, signIn, covesAdminHandle, covesAdminPassword)
 
 	// ── Removal: Coves shows a community-removed placeholder ──────────────
 	h.awaitCovesComment(t, postURI, commentURI, "the live bridged comment before the removal", func(view covesCommentView) bool {
 		return !view.IsDeleted
 	})
-	h.admin.removeComment(t, comment.ID, true, "rule 3: no personal attacks")
+	h.lemmy(t).RemoveComment(t, comment.ID, true, "rule 3: no personal attacks")
 	removed := h.awaitCovesComment(t, postURI, commentURI, "the community-removed placeholder", func(view covesCommentView) bool {
 		return view.IsDeleted
 	})
@@ -133,14 +134,14 @@ func TestCovesModeration_RemovalAndBanRecordsReachCovesViews(t *testing.T) {
 	}
 	status, body, err = h.covesXRPC(http.MethodGet, "social.coves.moderation.getSubjectState", subjectQuery, nil, aliceToken)
 	if err != nil {
-		t.Fatalf("getSubjectState as native-alice: %v", err)
+		t.Fatalf("getSubjectState as the native author: %v", err)
 	}
 	if status != http.StatusForbidden || covesErrorName(body) != "Forbidden" {
-		t.Errorf("getSubjectState as native-alice = HTTP %d (%s), want 403 Forbidden", status, truncate(body, 300))
+		t.Errorf("getSubjectState as the native author = HTTP %d (%s), want 403 Forbidden", status, truncate(body, 300))
 	}
 
 	// ── Restore: Coves shows the comment live again ───────────────────────
-	h.admin.removeComment(t, comment.ID, false, "")
+	h.lemmy(t).RemoveComment(t, comment.ID, false, "")
 	restored := h.awaitCovesComment(t, postURI, commentURI, "the comment live after the restore", func(view covesCommentView) bool {
 		return !view.IsDeleted
 	})
@@ -155,33 +156,33 @@ func TestCovesModeration_RemovalAndBanRecordsReachCovesViews(t *testing.T) {
 	}
 
 	// ── Ban: alice sees the ban and is refused a post ─────────────────────
-	h.admin.banFromCommunity(t, community.ID, alicePersonID, true, "rule 2: spam")
+	h.lemmy(t).BanFromCommunity(t, community.ID, alicePersonID, true, "rule 2: spam")
 	h.awaitCovesViewerBanned(t, sub.DID, aliceToken, true)
 	status, body, err = h.covesXRPC(http.MethodPost, "social.coves.community.post.create", nil, map[string]any{
 		"community": sub.DID,
-		"title":     "native-alice while banned " + h.suffix,
+		"title":     "the native author while banned " + h.suffix,
 		"content":   "Coves must refuse this post",
 	}, aliceToken)
 	if err != nil {
-		t.Fatalf("post.create as banned native-alice: %v", err)
+		t.Fatalf("post.create as the banned native author: %v", err)
 	}
 	if status != http.StatusForbidden || covesErrorName(body) != "Banned" {
-		t.Errorf("post.create as banned native-alice = HTTP %d (%s), want 403 Banned", status, truncate(body, 300))
+		t.Errorf("post.create as the banned native author = HTTP %d (%s), want 403 Banned", status, truncate(body, 300))
 	}
 
 	// ── Unban: alice can post again ───────────────────────────────────────
-	h.admin.banFromCommunity(t, community.ID, alicePersonID, false, "")
+	h.lemmy(t).BanFromCommunity(t, community.ID, alicePersonID, false, "")
 	h.awaitCovesViewerBanned(t, sub.DID, aliceToken, false)
 	status, body, err = h.covesXRPC(http.MethodPost, "social.coves.community.post.create", nil, map[string]any{
 		"community": sub.DID,
-		"title":     "native-alice after the unban " + h.suffix + " " + syntax.NewTIDNow(0).String(),
+		"title":     "the native author after the unban " + h.suffix + " " + syntax.NewTIDNow(0).String(),
 		"content":   "Coves takes this post",
 	}, aliceToken)
 	if err != nil {
-		t.Fatalf("post.create as unbanned native-alice: %v", err)
+		t.Fatalf("post.create as the unbanned native author: %v", err)
 	}
 	if status != http.StatusOK {
-		t.Errorf("post.create as unbanned native-alice = HTTP %d (%s), want 200", status, truncate(body, 300))
+		t.Errorf("post.create as the unbanned native author = HTTP %d (%s), want 200", status, truncate(body, 300))
 	}
 }
 

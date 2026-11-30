@@ -161,3 +161,57 @@ func TestSeedNetsOurDeliveredVotesPerDirection(t *testing.T) {
 		"and our persona's vote stays subtracted: the subtraction must live somewhere a "+
 			"recompute preserves, not in the served columns it overwrites")
 }
+
+// TestSeedDoesNotNetARefusedVote: a vote a peer refused (Lemmy 1.0
+// vote_not_allowed, delivered_state 'refused') is not one Lemmy holds, so the
+// reseed nets out only the delivered one. Two personas each cast an up-vote on
+// the subject; one is delivered, one refused. The origin reports 5 up, which
+// counts the delivered vote and not the refused one: the baseline is 4, the
+// served total is 4, and the refresher writes 4 onto the record.
+func TestSeedDoesNotNetARefusedVote(t *testing.T) {
+	database := reseedDB(t)
+	agg, objects := testAggregator(t, database)
+	ctx := context.Background()
+	subjectATURI := bridgeSubject(t, objects, subjectPost, rsSubjectRKey)
+
+	outboundVotes := store.NewOutboundVotes(database)
+	for _, vote := range []struct {
+		actorDID, voteATURI, activityID string
+		state                           store.DeliveredState
+	}{
+		{"did:plc:reseedpersonadeliv", "at://did:plc:reseedpersonadeliv/social.coves.feed.vote/3lzrsdeliv01",
+			"https://coves.social/ap/activity/reseed-like-delivered", store.DeliveredStateDelivered},
+		{"did:plc:reseedpersonarefus", "at://did:plc:reseedpersonarefus/social.coves.feed.vote/3lzrsrefus01",
+			"https://coves.social/ap/activity/reseed-like-refused", store.DeliveredState("refused")},
+	} {
+		_, err := outboundVotes.Upsert(ctx, store.OutboundVote{
+			VoteATURI:         vote.voteATURI,
+			ActorDID:          vote.actorDID,
+			SubjectATURI:      subjectATURI,
+			SubjectAPID:       subjectPost,
+			CommunityDID:      rsCommunityDID,
+			Direction:         directionUp,
+			CurrentActivityID: vote.activityID,
+			DeliveredState:    store.DeliveredStatePending,
+		})
+		require.NoError(t, err)
+		require.NoError(t, outboundVotes.SetDeliveredState(ctx, vote.voteATURI, vote.state))
+	}
+
+	require.NoError(t, agg.SeedAggregates(ctx, subjectPost, 5, 0))
+
+	seededUp, seededDown := seededCounts(t, database, subjectPost)
+	assert.Equal(t, 4, seededUp, "5 origin - 1 delivered outbound; the refused vote is not subtracted")
+	assert.Equal(t, 0, seededDown)
+	up, down, found := counts(t, database, subjectPost)
+	require.True(t, found)
+	assert.Equal(t, 4, up, "the served total")
+	assert.Equal(t, 0, down)
+
+	emitter := &fakeEmitter{}
+	testRefresher(t, database, emitter).Sweep(ctx)
+	calls := emitter.snapshot()
+	require.Len(t, calls, 1)
+	assert.Equal(t, 4, calls[0].up, "the bridged stats written onto the record")
+	assert.Equal(t, 0, calls[0].down)
+}

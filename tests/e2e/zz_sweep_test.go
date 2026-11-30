@@ -5,6 +5,8 @@ package e2e
 import (
 	"flag"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -63,6 +65,9 @@ const sweepReplayFloor = 30
 //     survives in Jetstream's store — it cannot vouch for a suite that
 //     never ran.
 func TestZZ_SuiteEndSweep(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	// Parallel scenarios are released once the serial run reaches the end of
 	// the list, which is this test's t.Parallel call; the sweep then waits for
 	// them to end. It holds a parallel slot while it waits, so it needs a
@@ -81,8 +86,8 @@ func TestZZ_SuiteEndSweep(t *testing.T) {
 	// Sentinel: a fresh community's profile create is the newest event the
 	// bridge will emit, so replay + live tail must deliver it last-ish.
 	name := h.uniqueName(t, "swp")
-	h.admin.createCommunity(t, name, "Sweep sentinel "+name)
-	sub := h.subscribeCommunity(t, "!"+name+"@lemmy")
+	h.peer.CreateCommunity(t, name, "Sweep sentinel "+name)
+	sub := h.subscribeCommunity(t, "!"+name+"@"+h.peer.Host(t))
 
 	counts := map[string]int{} // "collection op" → count
 	kinds := map[string]int{}  // non-commit kinds, informational
@@ -151,6 +156,22 @@ func TestZZ_SuiteEndSweep(t *testing.T) {
 		t.Errorf("sweep saw no delete op in any collection — a full suite run always emits deletes (edits/deletes, scrubs), so the replayed history is incomplete: %v",
 			counts)
 	}
+	// On the mbin lane every ActivityPub sender is Mbin, so a single inbox
+	// signature or signer refusal anywhere in the bridge's log is a Mbin
+	// delivery Tidepool turned away at the door (logged before any
+	// inbox_events row, without the keyId), which no per-scenario check can
+	// attribute. The log spans the current container and every container
+	// recreateTidepool replaced.
+	if lanePeerName() == "mbin" {
+		recreatedInboxRejections.Lock()
+		lines := slices.Clone(recreatedInboxRejections.lines)
+		recreatedInboxRejections.Unlock()
+		lines = append(lines, inboxRejectionLines(tidepoolLogsSince(t, time.Unix(0, 0)))...)
+		if len(lines) > 0 {
+			t.Errorf("Tidepool refused %d inbox deliveries on the mbin lane:\n%s", len(lines), strings.Join(lines, "\n"))
+		}
+	}
+
 	summary := fmt.Sprintf("suite-end sweep: %d commits across %d repos, per collection/op: %v", total, len(repos), counts)
 	if len(kinds) > 0 {
 		summary += fmt.Sprintf(", non-commit kinds: %v", kinds)

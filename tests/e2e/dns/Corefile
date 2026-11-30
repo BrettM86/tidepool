@@ -7,9 +7,11 @@
 # and `log` records every one of them (docker compose logs dns).
 
 # The .test zone, served authoritatively. It holds no _atproto TXT records,
-# so the handle-verification lookup for _atproto.native-alice.pds.test gets
-# an authoritative NXDOMAIN ("this handle publishes no DNS claim") and the
-# bridge falls back to the HTTPS well-known served by `handle-tls`.
+# so the handle-verification lookup for _atproto.<name>.pds.test gets an
+# authoritative answer with no TXT record (the *.pds.test wildcard holds only
+# an A record; any other .test name is NXDOMAIN): "this handle publishes no
+# DNS claim", and the bridge falls back to the HTTPS well-known served by
+# `handle-tls`.
 test:53 {
     log
     errors

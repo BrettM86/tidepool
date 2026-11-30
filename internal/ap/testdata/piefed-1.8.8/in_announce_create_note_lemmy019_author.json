@@ -1,0 +1,69 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "actor": "https://piefed.test/c/tidetest",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "actor": "https://lemmy019.test/u/bob",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://piefed.test/c/tidetest",
+      "https://piefed.test/u/alice"
+    ],
+    "tag": [
+      {
+        "href": "https://piefed.test/u/alice",
+        "name": "@alice@piefed.test",
+        "type": "Mention"
+      }
+    ],
+    "object": {
+      "type": "Note",
+      "id": "https://lemmy019.test/comment/9",
+      "attributedTo": "https://lemmy019.test/u/bob",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://piefed.test/c/tidetest",
+        "https://piefed.test/u/alice"
+      ],
+      "content": "<p>A Lemmy 0.19 reply, as announced.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "A Lemmy 0.19 reply, as announced.",
+        "mediaType": "text/markdown"
+      },
+      "inReplyTo": "https://piefed.test/post/42",
+      "published": "2026-11-03T09:00:00.000000Z",
+      "tag": [
+        {
+          "href": "https://piefed.test/u/alice",
+          "name": "@alice@piefed.test",
+          "type": "Mention"
+        }
+      ],
+      "distinguished": false,
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "audience": "https://piefed.test/c/tidetest",
+      "attachment": []
+    },
+    "type": "Create",
+    "id": "https://lemmy019.test/activities/create/5b0e1c2e-0000-4000-8000-000000000201",
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "type": "Announce",
+  "id": "https://piefed.test/activities/announce/Lx9aB8cD7eF6gH5"
+}

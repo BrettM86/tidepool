@@ -1,0 +1,19 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "actor": "https://pylova.test/c/gardening",
+  "to": [
+    "https://bridge.test/actor"
+  ],
+  "object": {
+    "actor": "https://bridge.test/actor",
+    "to": null,
+    "object": "https://pylova.test/c/gardening",
+    "type": "Follow",
+    "id": "https://bridge.test/activities/follow/REPLACED-BY-TEST"
+  },
+  "type": "Reject",
+  "id": "https://pylova.test/activities/reject/Rj0bD3eF6gH9iJ2kL5mN8pQ1rS4tU7vW"
+}

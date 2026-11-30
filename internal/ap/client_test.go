@@ -270,6 +270,62 @@ func TestFetchObject_FollowsRedirectsWithFreshSignatures(t *testing.T) {
 	assert.Equal(t, "https://x.example/new", obj.ID)
 }
 
+// An HTTP 410 surfaces as a GoneError that is still tombstoned for every
+// other caller; a 200 Tombstone body is tombstoned but not Gone; a 404 is
+// neither. The vote origin verifier tells the two tombstone shapes apart.
+func TestFetchObject_GoneIsDistinctFromATombstoneBody(t *testing.T) {
+	fetches := []struct {
+		name  string
+		fetch func(c *Client, ctx context.Context, iri string) (*Object, error)
+		opts  ClientOptions
+	}{
+		{name: "same authority", opts: ClientOptions{NoRedirects: true},
+			fetch: func(c *Client, ctx context.Context, iri string) (*Object, error) {
+				return c.FetchObjectSameAuthority(ctx, iri)
+			}},
+		{name: "fetch object",
+			fetch: func(c *Client, ctx context.Context, iri string) (*Object, error) { return c.FetchObject(ctx, iri) }},
+	}
+	responses := []struct {
+		name           string
+		status         int
+		body           string
+		wantGone       bool
+		wantTombstoned bool
+		wantNotFound   bool
+	}{
+		{name: "410", status: http.StatusGone, wantGone: true, wantTombstoned: true},
+		{name: "200 Tombstone body", status: http.StatusOK,
+			body:           `{"type":"Tombstone","id":"https://x.example/activities/like/1","formerType":"Like"}`,
+			wantTombstoned: true},
+		{name: "404", status: http.StatusNotFound, wantNotFound: true},
+	}
+	for _, f := range fetches {
+		for _, r := range responses {
+			t.Run(f.name+" "+r.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/activity+json")
+					w.WriteHeader(r.status)
+					_, _ = w.Write([]byte(r.body))
+				}))
+				defer server.Close()
+				iri := server.URL + "/activities/like/1"
+
+				_, err := f.fetch(newTestClient(t, f.opts), context.Background(), iri)
+
+				require.Error(t, err)
+				var gone GoneError
+				assert.Equal(t, r.wantGone, stderrors.As(err, &gone), "errors.As GoneError, got %v", err)
+				if r.wantGone {
+					assert.Equal(t, iri, gone.URL)
+				}
+				assert.Equal(t, r.wantTombstoned, errors.IsTombstoned(err), "IsTombstoned, got %v", err)
+				assert.Equal(t, r.wantNotFound, errors.IsNotFound(err), "IsNotFound, got %v", err)
+			})
+		}
+	}
+}
+
 // TestFetchObjectSameAuthority_NoRedirects: with NoRedirects set, even a
 // same-host redirect is refused before its target is requested; without it
 // the same-host hop is followed.
@@ -606,6 +662,51 @@ func TestFetchCollection_NonPageNextRejected(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, errors.IsValidation(err),
 		"a next pointer resolving to a non-collection must be a validation error, not a clean finish")
+}
+
+// TestFetchCollection_EmptyDocument: Mbin's magazine outbox answers a bare
+// `{}` (mbin src/Controller/ActivityPub/Magazine/MagazineOutboxController.php:15-18,
+// an argument-less JsonResponse). A document with no field set at all is an
+// empty collection: nothing is visited and the walk ends cleanly. Any other
+// typeless document, even one whose keys all decode to zero values
+// (`{"totalItems":0}`) or that Object does not model (`{"error":"x"}`, a
+// proxy's JSON error served with 200), is not that, and stays the
+// collection-type validation error.
+func TestFetchCollection_EmptyDocument(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{"mbin empty outbox", `{}`, false},
+		{"mbin empty outbox with whitespace", " {\n} \n", false},
+		{"typeless document with totalItems", `{"totalItems":1}`, true},
+		{"typeless document with zero totalItems", `{"totalItems":0}`, true},
+		{"JSON error body served with 200", `{"error":"x"}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", ContentTypeActivityJSON)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client := newTestClient(t, ClientOptions{})
+			visits := 0
+			err := client.FetchCollection(context.Background(), server.URL+"/m/tech/outbox", func(*Object) error {
+				visits++
+				return nil
+			})
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.True(t, errors.IsValidation(err), "want a validation error, got %v", err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, 0, visits, "the document carries no items to visit")
+		})
+	}
 }
 
 func TestFetchCollection_RejectsNonCollections(t *testing.T) {

@@ -1,0 +1,55 @@
+{
+  "actor": "https://lemmy019.test/c/tech",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "actor": "https://lemmy019.test/u/alice",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "object": {
+      "type": "Page",
+      "id": "https://lemmy019.test/post/1",
+      "attributedTo": "https://lemmy019.test/u/alice",
+      "to": [
+        "https://lemmy019.test/c/tech",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [],
+      "name": "A Lemmy 0.19 post",
+      "content": "<p>Posted on Lemmy 0.19.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Posted on Lemmy 0.19.",
+        "mediaType": "text/markdown"
+      },
+      "attachment": [],
+      "sensitive": false,
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "published": "2026-11-01T10:00:00.000000Z",
+      "audience": "https://lemmy019.test/c/tech",
+      "tag": [
+        {
+          "href": "https://lemmy019.test/post/1",
+          "name": "#tech",
+          "type": "Hashtag"
+        }
+      ]
+    },
+    "cc": [
+      "https://lemmy019.test/c/tech"
+    ],
+    "type": "Create",
+    "id": "https://lemmy019.test/activities/create/5b0e1c2e-0000-4000-8000-000000000001",
+    "audience": "https://lemmy019.test/c/tech"
+  },
+  "cc": [
+    "https://lemmy019.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy019.test/activities/announce/create/5b0e1c2e-0000-4000-8000-000000000101"
+}

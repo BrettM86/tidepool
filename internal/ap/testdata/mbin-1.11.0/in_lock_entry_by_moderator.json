@@ -1,0 +1,18 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000020",
+  "type": "Lock",
+  "actor": "https://mbin.test/u/owner",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://mbin.test/m/tech",
+    "https://mbin.test/u/owner/followers"
+  ],
+  "object": "https://mbin.test/m/tech/t/42"
+}

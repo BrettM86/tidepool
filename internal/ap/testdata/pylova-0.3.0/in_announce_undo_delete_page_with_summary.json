@@ -1,0 +1,41 @@
+{
+  "id": "https://pylova.test/activities/announce/Um7aN0nC3eR6sT9",
+  "type": "Announce",
+  "actor": "https://pylova.test/c/gardening",
+  "object": {
+    "id": "https://pylova.test/activities/undo/Uo8mO1dR4eS7tO0",
+    "type": "Undo",
+    "actor": "https://pylova.test/u/bob",
+    "object": {
+      "id": "https://pylova.test/activities/delete/Dy9mO2dR5eS8tR1",
+      "type": "Delete",
+      "actor": "https://pylova.test/u/bob",
+      "object": "https://pylova.test/c/gardening/p/42/slug",
+      "audience": "https://pylova.test/c/gardening",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://pylova.test/c/gardening"
+      ],
+      "summary": "Restored by mod"
+    },
+    "audience": "https://pylova.test/c/gardening",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://pylova.test/c/gardening"
+    ]
+  },
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://pylova.test/c/gardening/followers"
+  ]
+}

@@ -1,0 +1,74 @@
+{
+  "id": "https://piefed.test/activities/announce/Im4gE7pS0tW3aB6",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/create/Cd9eF2gH5iJ8kL1",
+    "type": "Create",
+    "actor": "https://piefed.test/u/alice",
+    "object": {
+      "id": "https://piefed.test/post/43",
+      "type": "Page",
+      "attributedTo": "https://piefed.test/u/alice",
+      "to": [
+        "https://piefed.test/c/tidetest",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [],
+      "tag": [],
+      "audience": "https://piefed.test/c/tidetest",
+      "content": "<p>Low tide at dawn.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Low tide at dawn.",
+        "mediaType": "text/markdown"
+      },
+      "published": "2026-11-02T11:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "name": "An image post from PieFed",
+      "attachment": [
+        {
+          "type": "Image",
+          "url": "https://fixtures.test/tidepool-dawn.png",
+          "name": "Rock pools at low tide under an orange sky"
+        }
+      ],
+      "commentsEnabled": true,
+      "sensitive": false,
+      "nsfl": false,
+      "genAI": false,
+      "stickied": false,
+      "interactionPolicy": {
+        "canQuote": {
+          "automaticApproval": [
+            "https://www.w3.org/ns/activitystreams#Public"
+          ]
+        }
+      },
+      "image": {
+        "type": "Image",
+        "url": "https://fixtures.test/tidepool-dawn.png"
+      }
+    },
+    "to": [
+      "https://piefed.test/c/tidetest",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [],
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "to": [
+    "https://piefed.test/c/tidetest",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

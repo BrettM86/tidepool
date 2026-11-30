@@ -1,0 +1,11 @@
+{
+  "id": "https://lemmy10.test/activities/warn/7e1a0c2e-0000-4000-8000-000000000040",
+  "actor": "https://lemmy10.test/u/mod",
+  "to": [
+    "https://lemmy10.test/u/alice"
+  ],
+  "object": "https://lemmy10.test/post/1",
+  "summary": "Please keep it civil",
+  "type": "Warn",
+  "audience": "https://lemmy10.test/c/tech"
+}

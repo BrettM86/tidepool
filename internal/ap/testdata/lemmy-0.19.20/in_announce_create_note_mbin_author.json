@@ -1,0 +1,54 @@
+{
+  "actor": "https://lemmy019.test/c/tech",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000040",
+    "type": "Create",
+    "actor": "https://mbin.test/u/alice",
+    "published": "2026-11-02T13:00:00+00:00",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public",
+      "https://lemmy019.test/u/alice"
+    ],
+    "cc": [
+      "https://lemmy019.test/c/tech",
+      "https://mbin.test/u/alice/followers"
+    ],
+    "object": {
+      "id": "https://mbin.test/m/tech@lemmy019.test/t/5/-/comment/8",
+      "type": "Note",
+      "attributedTo": "https://mbin.test/u/alice",
+      "inReplyTo": "https://lemmy019.test/post/1",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public",
+        "https://lemmy019.test/u/alice"
+      ],
+      "cc": [
+        "https://lemmy019.test/c/tech",
+        "https://mbin.test/u/alice/followers"
+      ],
+      "audience": "https://lemmy019.test/c/tech",
+      "sensitive": false,
+      "content": "<p>An Mbin reply, as announced.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "An Mbin reply, as announced.",
+        "mediaType": "text/markdown"
+      },
+      "url": "https://mbin.test/m/tech@lemmy019.test/t/5/-/comment/8",
+      "tag": [],
+      "published": "2026-11-02T13:00:00+00:00",
+      "contentMap": {
+        "en": "<p>An Mbin reply, as announced.</p>\n"
+      }
+    },
+    "audience": "https://lemmy019.test/c/tech"
+  },
+  "cc": [
+    "https://lemmy019.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy019.test/activities/announce/create/5b0e1c2e-0000-4000-8000-000000000103"
+}

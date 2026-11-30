@@ -1,0 +1,40 @@
+{
+  "id": "https://lemmy10.test/comment/2",
+  "type": "Note",
+  "attributedTo": "https://lemmy10.test/u/alice",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "audience": "https://lemmy10.test/c/tech",
+  "cc": [
+    "https://lemmy10.test/u/alice"
+  ],
+  "inReplyTo": "https://lemmy10.test/post/7",
+  "content": "<p>first comment!</p>\n",
+  "mediaType": "text/html",
+  "source": {
+    "content": "first comment!",
+    "mediaType": "text/markdown"
+  },
+  "tag": [
+    {
+      "href": "https://lemmy10.test/u/alice",
+      "type": "Mention",
+      "name": "@alice@lemmy10.test"
+    },
+    {
+      "href": "https://lemmy10.test/c/tech",
+      "type": "Mention",
+      "name": "@tech@lemmy10.test"
+    }
+  ],
+  "distinguished": false,
+  "language": {
+    "identifier": "fr",
+    "name": "Français"
+  },
+  "published": "2021-03-01T13:42:43.966208Z",
+  "updated": "2021-03-01T13:43:03.955787Z",
+  "context": "https://lemmy10.test/comment/2/context"
+}

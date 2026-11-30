@@ -1,0 +1,34 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "type": "Person",
+  "id": "https://piefed.test/u/alice",
+  "preferredUsername": "alice",
+  "name": "Alice",
+  "inbox": "https://piefed.test/u/alice/inbox",
+  "outbox": "https://piefed.test/u/alice/outbox",
+  "discoverable": false,
+  "indexable": false,
+  "acceptPrivateMessages": true,
+  "manuallyApprovesFollowers": false,
+  "reposter": false,
+  "publicKey": {
+    "id": "https://piefed.test/u/alice#main-key",
+    "owner": "https://piefed.test/u/alice",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+  },
+  "endpoints": {
+    "sharedInbox": "https://piefed.test/inbox"
+  },
+  "published": "2026-09-15T08:00:00.000001+00:00",
+  "attributionDomains": [
+    "piefed.test"
+  ],
+  "summary": "<p>I write about rock pools.</p>\n",
+  "source": {
+    "content": "I write about rock pools.",
+    "mediaType": "text/markdown"
+  }
+}

@@ -50,9 +50,9 @@ type InboxResolver interface {
 // persona. *ap.Client satisfies it via SendActivityAs (the per-actor signing
 // path, distinct from the service actor's configured-Signer SendActivity). A
 // non-2xx response is returned as an *ap.HTTPError carrying the status and a
-// bounded body excerpt, so the worker can classify Lemmy's duplicate-activity
-// response (400 + "already received") as DELIVERED; a transport failure is any
-// other error.
+// bounded body excerpt, so the worker can recognise Lemmy's activity-dedupe 400
+// (dedupeVerdictFor: exact body, judged against the delivery's POST history);
+// a transport failure is any other error.
 type ActivitySender interface {
 	SendActivityAs(ctx context.Context, signer *ap.Signer, inbox string, activity any) error
 }

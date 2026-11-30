@@ -99,3 +99,155 @@ func (spoilerBlockParser) Close(node ast.Node, reader text.Reader, pc parser.Con
 func (spoilerBlockParser) CanInterruptParagraph() bool { return true }
 
 func (spoilerBlockParser) CanAcceptIndentedLine() bool { return false }
+
+// PyLova (and Reddit) spell an inline spoiler `>!secret!<`. PyLova rewrites
+// it with `>!\s?(.+?)\s?!<` before markdown runs; that pass skips only HTML
+// `<code>`, so it also rewrites inside markdown code, which Tidepool keeps
+// literal on purpose. The pair must close on the same line, the first close
+// wins, one space or tab inside each delimiter is trimmed, and markup inside
+// still renders. Goldmark sees the delimiters as two inline markers;
+// redditSpoilerTransformer then wraps the nodes between a same-parent pair
+// into a redditSpoilerNode, which renders as a reason-less spoiler facet. A
+// marker left unpaired (unclosed, split across lines, or separated by
+// emphasis) renders as its literal source.
+const redditSpoilerParserPriority = 150 // before Link (200), which also triggers on '!'
+
+// redditSpoilerLineRe is a line PyLova turns into a spoiler rather than
+// leaving `>` to open a blockquote.
+var redditSpoilerLineRe = regexp.MustCompile(`^>![ \t]?.+?!<`)
+
+var (
+	kindRedditSpoiler       = ast.NewNodeKind("RedditSpoiler")
+	kindRedditSpoilerMarker = ast.NewNodeKind("RedditSpoilerMarker")
+	redditSpoilerOpenKey    = parser.NewContextKey()
+)
+
+// redditSpoilerNode holds a paired spoiler's inline children.
+type redditSpoilerNode struct{ ast.BaseInline }
+
+func (n *redditSpoilerNode) Kind() ast.NodeKind { return kindRedditSpoiler }
+
+func (n *redditSpoilerNode) Dump(source []byte, level int) {
+	ast.DumpHelper(n, source, level, nil, nil)
+}
+
+// redditSpoilerMarker is one delimiter. Segment covers the consumed source
+// (an opener includes its trimmed whitespace); an opener's lineEnd is where
+// its source line stops; a closer's open names the opener it matched at
+// parse time.
+type redditSpoilerMarker struct {
+	ast.BaseInline
+	Segment text.Segment
+	lineEnd int
+	open    *redditSpoilerMarker
+}
+
+func (n *redditSpoilerMarker) Kind() ast.NodeKind { return kindRedditSpoilerMarker }
+
+func (n *redditSpoilerMarker) Dump(source []byte, level int) {
+	ast.DumpHelper(n, source, level, nil, nil)
+}
+
+type redditSpoilerParser struct{}
+
+func (redditSpoilerParser) Trigger() []byte { return []byte{'>', '!'} }
+
+func (redditSpoilerParser) Parse(parent ast.Node, block text.Reader, pc parser.Context) ast.Node {
+	line, seg := block.PeekLine()
+	pending, _ := pc.Get(redditSpoilerOpenKey).(*redditSpoilerMarker)
+	sameLine := pending != nil && redditSpoilerOpenerOnLine(pending.Parent(), parent, pending.lineEnd, seg.Start)
+	switch {
+	case len(line) >= 2 && line[0] == '>' && line[1] == '!':
+		n := 2
+		if n < len(line) && (line[n] == ' ' || line[n] == '\t') {
+			n++
+		}
+		block.Advance(n)
+		open := &redditSpoilerMarker{Segment: text.NewSegment(seg.Start, seg.Start+n), lineEnd: seg.Stop}
+		if !sameLine { // the earlier same-line opener keeps first claim
+			pc.Set(redditSpoilerOpenKey, open)
+		}
+		return open
+	case len(line) >= 2 && line[0] == '!' && line[1] == '<' && sameLine && seg.Start > pending.Segment.Stop:
+		block.Advance(2)
+		pc.Set(redditSpoilerOpenKey, nil)
+		return &redditSpoilerMarker{Segment: text.NewSegment(seg.Start, seg.Start+2), open: pending}
+	}
+	return nil
+}
+
+// redditSpoilerOpenerOnLine reports whether a pending opener can still pair
+// with a trigger at triggerStart: both share a parent and the trigger sits
+// before the end of the opener's source line. It compares the opener's
+// recorded line end instead of rescanning source, so each trigger costs O(1).
+func redditSpoilerOpenerOnLine(openerParent, parent ast.Node, openerLineEnd, triggerStart int) bool {
+	return openerParent != nil && openerParent == parent && triggerStart < openerLineEnd
+}
+
+// redditSpoilerTransformer wraps each paired opener/closer that still share
+// a parent after emphasis processing.
+type redditSpoilerTransformer struct{}
+
+func (redditSpoilerTransformer) Transform(doc *ast.Document, reader text.Reader, pc parser.Context) {
+	var closers []*redditSpoilerMarker
+	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if m, ok := n.(*redditSpoilerMarker); ok && entering && m.open != nil {
+			closers = append(closers, m)
+		}
+		return ast.WalkContinue, nil
+	})
+	for _, closer := range closers {
+		parent := closer.Parent()
+		if closer.open.Parent() != parent {
+			continue
+		}
+		spoiler := &redditSpoilerNode{}
+		for n := closer.open.NextSibling(); n != closer; {
+			next := n.NextSibling()
+			spoiler.AppendChild(spoiler, n)
+			n = next
+		}
+		if t, ok := spoiler.LastChild().(*ast.Text); ok && t.Segment.Len() > 0 {
+			if b := reader.Source()[t.Segment.Stop-1]; b == ' ' || b == '\t' {
+				t.Segment = t.Segment.WithStop(t.Segment.Stop - 1)
+			}
+		}
+		parent.ReplaceChild(parent, closer.open, spoiler)
+		parent.RemoveChild(parent, closer)
+	}
+}
+
+// redditSpoilerBlockquoteParser is goldmark's blockquote parser, except that
+// a line PyLova reads as a closed spoiler neither opens nor continues a quote.
+type redditSpoilerBlockquoteParser struct{ parser.BlockParser }
+
+func (p redditSpoilerBlockquoteParser) Open(parent ast.Node, reader text.Reader, pc parser.Context) (ast.Node, parser.State) {
+	// goldmark sets BlockOffset for the current line just before Open.
+	line, _ := reader.PeekLine()
+	if pos := pc.BlockOffset(); pos >= 0 && redditSpoilerLineRe.Match(line[pos:]) {
+		return nil, parser.NoChildren
+	}
+	return p.BlockParser.Open(parent, reader, pc)
+}
+
+func (p redditSpoilerBlockquoteParser) Continue(node ast.Node, reader text.Reader, pc parser.Context) parser.State {
+	// BlockOffset is stale here (goldmark sets it only when opening blocks),
+	// so measure the indent of the current line, as blockquoteParser does.
+	line, _ := reader.PeekLine()
+	if w, pos := util.IndentWidth(line, reader.LineOffset()); w < 4 && pos < len(line) && redditSpoilerLineRe.Match(line[pos:]) {
+		return parser.Close
+	}
+	return p.BlockParser.Continue(node, reader, pc)
+}
+
+// richTextBlockParsers is goldmark's default block parser list with the
+// blockquote parser wrapped, plus the `::: spoiler` container.
+func richTextBlockParsers() []util.PrioritizedValue {
+	parsers := parser.DefaultBlockParsers()
+	for i, p := range parsers {
+		if p.Value == parser.NewBlockquoteParser() {
+			parsers[i].Value = redditSpoilerBlockquoteParser{parser.NewBlockquoteParser()}
+		}
+	}
+	return append(parsers, util.Prioritized(spoilerBlockParser{}, spoilerParserPriority))
+}

@@ -51,12 +51,23 @@ const (
 	FollowStateNone     FollowState = "none"
 	FollowStatePending  FollowState = "pending"
 	FollowStateAccepted FollowState = "accepted"
+	// FollowStateRejected: the peer sent a Reject of our Follow. Nothing
+	// re-follows it (the retrier and reconciler skip it); only an operator
+	// subscribe leaves it.
+	FollowStateRejected FollowState = "rejected"
+	// FollowStateGaveUp: the retrier spent its attempt budget with no
+	// Accept. A late Accept of the final Follow (or, for a pre-074 row
+	// marked UnrecordedFollowActivityID, any Accept) or an Announce while
+	// that Follow is recorded moves it to accepted; otherwise only an
+	// operator subscribe leaves it.
+	FollowStateGaveUp FollowState = "gave_up"
 )
 
 // Valid reports whether the value is a known follow state.
 func (s FollowState) Valid() bool {
 	switch s {
-	case FollowStateNone, FollowStatePending, FollowStateAccepted:
+	case FollowStateNone, FollowStatePending, FollowStateAccepted,
+		FollowStateRejected, FollowStateGaveUp:
 		return true
 	}
 	return false
@@ -116,13 +127,18 @@ type APObjectMapping struct {
 	// the record, and the answer to "which thread is this in?" that a lock on
 	// the post above a Lemmy comment is read against.
 	ThreadRootATURI string
-	Collection      string     // record NSID, e.g. social.coves.community.post
-	RKey            string     // deterministic TID rkey
-	ATURI           string     // at://did/collection/rkey (derived; set by PutMapping)
-	CID             string     // CID of the current record version
-	PublishedAt     *time.Time // AP `published` time (may be absent upstream)
-	IndexedAt       time.Time
-	DeletedAt       *time.Time
+	// ParentATURI is the at-uri a COMMENT replies to — its record's
+	// reply.parent (migration 076). Empty for posts and for comments mapped
+	// before 076, whose parent is read from the record instead. Like the
+	// thread root it is structure, kept through a soft delete.
+	ParentATURI string
+	Collection  string     // record NSID, e.g. social.coves.community.post
+	RKey        string     // deterministic TID rkey
+	ATURI       string     // at://did/collection/rkey (derived; set by PutMapping)
+	CID         string     // CID of the current record version
+	PublishedAt *time.Time // AP `published` time (may be absent upstream)
+	IndexedAt   time.Time
+	DeletedAt   *time.Time
 }
 
 // IsDeleted reports whether the mapping has been soft-deleted.
@@ -162,6 +178,16 @@ type BridgedActor struct {
 	HandleMigratedAt    *time.Time
 }
 
+// UnrecordedFollowActivityID is the follow_activity_id migration 074 gives a
+// community row from before it that had sent a Follow (accepted, or pending
+// with follow_requested_at set) but never recorded the Follow's id. It means
+// "a Follow was sent, its id is unknown": AcceptFollow takes any Accept of a
+// pending or gave_up row carrying it, and RejectFollow any Reject of an
+// accepted one. It is not an http(s) IRI, so it can never equal a real
+// ActivityPub id, and it is never sent to a peer. Migration 074 writes the
+// same literal.
+const UnrecordedFollowActivityID = "tidepool:unrecorded-follow"
+
 // Community is an AP group the bridge follows (or is in the process of
 // following), plus its backfill progress.
 type Community struct {
@@ -181,10 +207,25 @@ type Community struct {
 	// Lemmy first-contact Accept race).
 	FollowRequestedAt *time.Time
 	FollowAttempts    int
+	// FollowActivityID is the id of the Follow a pending subscription is
+	// waiting on; only an Accept of that Follow accepts it. Empty while no
+	// Follow is outstanding (after an Undo{Follow}, and on none).
+	// UnrecordedFollowActivityID on a row from before migration 074 that
+	// sent a Follow whose id was never recorded; it is never sent to a peer.
+	FollowActivityID string
 	// FollowProvenance is how the community was last followed; "" when
 	// unknown (rows followed before it was recorded), which counts as
 	// configured.
 	FollowProvenance FollowProvenance
+	// PostingRestrictedToMods is the Group document's postingRestrictedToMods
+	// flag; PostingModerators is the moderators collection's actor IRIs.
+	PostingRestrictedToMods bool
+	PostingModerators       []string
+	// ManuallyApprovesFollowers is the Group document's
+	// manuallyApprovesFollowers flag: a moderator approves each Follow, so
+	// only an explicit Accept accepts ours. nil is unknown: no Group
+	// document has recorded it yet.
+	ManuallyApprovesFollowers *bool
 	// Sensitive is the Group's AP sensitive (NSFW) flag as last seen in its
 	// document.
 	Sensitive bool
@@ -209,9 +250,21 @@ type CommunityBan struct {
 	// the stored flag is the audit answer to "was their content purged?", never
 	// an input to the Undo.
 	RemoveData bool
-	// BannedAt is when the ban was first recorded. It is set on reads; Ban
-	// ignores it and keeps the stored time.
+	// BannedAt is when the ban now in force was recorded: Ban sets it to the
+	// database's now() on every write it lets through, and ignores this field.
+	// It is set on reads.
 	BannedAt time.Time
+}
+
+// RetainedBan is the ban CommunityBans.Lift deliberately left standing, as the
+// statement that refused the Undo read it.
+type RetainedBan struct {
+	// ExpiresAt is nil for a permanent ban.
+	ExpiresAt *time.Time
+	// BannedAt is when the ban now in force was recorded.
+	BannedAt time.Time
+	// JudgedAt is the database's now() the refusal was judged at.
+	JudgedAt time.Time
 }
 
 // DeliveryTarget is one place an actor's content has already been delivered:
@@ -283,12 +336,18 @@ const (
 	// — deliberately, because the alternative is subtracting forever on behalf
 	// of an identity that no longer exists.
 	DeliveredStateUndone DeliveredState = "undone"
+	// DeliveredStateRefused means the peer answered that it holds NO vote of
+	// ours on this subject: Lemmy 1.0 refused the vote under the community's
+	// vote settings (vote_not_allowed), and its check_vote_settings also
+	// removes any earlier vote of that person on the item before refusing.
+	// Nothing counts a refused row: the reseed subtracts only `delivered`.
+	DeliveredStateRefused DeliveredState = "refused"
 )
 
 // Valid reports whether the value is a known delivered state.
 func (s DeliveredState) Valid() bool {
 	switch s {
-	case DeliveredStatePending, DeliveredStateDelivered, DeliveredStateUndone:
+	case DeliveredStatePending, DeliveredStateDelivered, DeliveredStateUndone, DeliveredStateRefused:
 		return true
 	}
 	return false
@@ -555,8 +614,14 @@ type OutboundDelivery struct {
 	LastErrorClass string
 	// ResponseExcerpt is a bounded sample of the peer's response body.
 	ResponseExcerpt string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	// UnansweredPosts counts POSTs of this delivery that got no definitive
+	// answer (transport, timeout, 5xx, or a lapsed claim).
+	UnansweredPosts int
+	// RejectedStatusCode is the first definitive 4xx a POST of this delivery
+	// was refused with (nil when none was).
+	RejectedStatusCode *int
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
 
 // InstanceLabel describes a bridged instance's DNS label and whether at least

@@ -1,0 +1,52 @@
+{
+  "actor": "https://lemmy10.test/c/tech",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "actor": "https://lemmy10.test/u/alice",
+    "to": [
+      "https://lemmy10.test/c/tech",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "object": {
+      "type": "Video",
+      "id": "https://lemmy10.test/post/6",
+      "attributedTo": "https://lemmy10.test/u/alice",
+      "to": [
+        "https://lemmy10.test/c/tech",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [],
+      "name": "A short clip",
+      "content": "<p>Watch this.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Watch this.",
+        "mediaType": "text/markdown"
+      },
+      "attachment": [
+        {
+          "type": "Link",
+          "href": "https://example.invalid/videos/clip"
+        }
+      ],
+      "sensitive": false,
+      "published": "2026-10-03T10:00:00.000001Z",
+      "audience": "https://lemmy10.test/c/tech",
+      "tag": []
+    },
+    "cc": [
+      "https://lemmy10.test/c/tech"
+    ],
+    "audience": "https://lemmy10.test/c/tech",
+    "type": "Create",
+    "id": "https://lemmy10.test/activities/create/7e1a0c2e-0000-4000-8000-000000000007"
+  },
+  "cc": [
+    "https://lemmy10.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy10.test/activities/announce/create/7e1a0c2e-0000-4000-8000-000000000105"
+}

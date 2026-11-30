@@ -1,0 +1,20 @@
+# tidepool-tls (docker-compose.e2e.yml, profile https). Runs in tidepool's
+# network namespace and terminates TLS for the bridge's names, proxying to the
+# bridge on 127.0.0.1:80.
+{
+	admin off
+	# The local CA is handle-tls's (shared pki volume); nothing to install.
+	skip_install_trust
+	# tidepool already binds :80 in this namespace, so the HTTP->HTTPS
+	# redirect listener would collide with it.
+	auto_https disable_redirects
+}
+
+# The bridge's AP and atproto host and its native user-origin host (both
+# aliases). Certificates come from handle-tls's local CA (CA id `local`).
+# The Host header passes through as the client sent it (Caddy's default):
+# Tidepool routes the bridge surface and the user-origin surface by Host.
+tidepool, coves-users, coves-users.test {
+	tls internal
+	reverse_proxy 127.0.0.1:80
+}

@@ -1,0 +1,66 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "actor": "https://piefed.test/c/tidetest",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "id": "https://pylova.test/activities/create/Pc1aB2cD3eF4gH5",
+    "type": "Create",
+    "actor": "https://pylova.test/u/alice",
+    "object": {
+      "id": "https://pylova.test/comment/7",
+      "url": "https://pylova.test/comment/7",
+      "type": "Note",
+      "attributedTo": "https://pylova.test/u/alice",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://piefed.test/c/tidetest",
+        "https://piefed.test/u/alice"
+      ],
+      "tag": [
+        {
+          "href": "https://piefed.test/u/alice",
+          "name": "@alice@piefed.test",
+          "type": "Mention"
+        }
+      ],
+      "audience": "https://piefed.test/c/tidetest",
+      "content": "<p>A PyLova reply, as announced.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "A PyLova reply, as announced.",
+        "mediaType": "text/markdown"
+      },
+      "inReplyTo": "https://piefed.test/post/42",
+      "published": "2026-11-02T14:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "contentMap": {
+        "en": "<p>A PyLova reply, as announced.</p>\n"
+      },
+      "distinguished": false,
+      "flair": ""
+    },
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://piefed.test/c/tidetest",
+      "https://piefed.test/u/alice"
+    ],
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "type": "Announce",
+  "id": "https://piefed.test/activities/announce/Py7aB8cD9eF0gH1"
+}

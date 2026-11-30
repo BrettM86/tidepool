@@ -30,8 +30,9 @@ type WebFingerResponse struct {
 //
 //	user@instance, @user@instance, !community@instance, acct:user@instance
 //
-// The leading ! (Lemmy community sigil) and @ carry no meaning at the
-// WebFinger layer — communities and users resolve identically.
+// The leading ! (Lemmy community sigil) and @ are stripped: the WebFinger
+// query is the same for communities and users. ResolveHandle uses the ! only
+// to choose between several self links (see there).
 func ParseHandle(handle string) (username, host string, err error) {
 	trimmed := strings.TrimSpace(handle)
 	trimmed = strings.TrimPrefix(trimmed, "acct:")
@@ -51,6 +52,16 @@ func ParseHandle(handle string) (username, host string, err error) {
 // ResolveHandle resolves a fediverse handle (user@instance or
 // !community@instance) to the actor's canonical AP id via WebFinger,
 // preferring the rel="self" link with an ActivityPub media type.
+//
+// A handle with the ! community sigil whose JRD lists several ActivityPub
+// self links (Mbin answers acct:tech@host with both the user /u/tech and the
+// magazine /m/tech) resolves to the first of them that fetches as a Group.
+// A candidate that answers 401, 403, 404 or 410, or is not an actor, is skipped;
+// context cancellation, a transport failure or a 5xx stops the lookup with
+// that error. If no candidate is a Group (including when every candidate was
+// skipped), or the handle has no !, the first one wins; a skipped
+// candidate's NotFound is never returned, so a 404 on the same-name user
+// cannot read as "community not found".
 func (c *Client) ResolveHandle(ctx context.Context, handle string) (actorURL string, err error) {
 	username, host, err := ParseHandle(handle)
 	if err != nil {
@@ -112,6 +123,7 @@ func (c *Client) ResolveHandle(ctx context.Context, handle string) (actorURL str
 
 	// Prefer rel=self with an AP media type; fall back to any rel=self.
 	var fallback string
+	var activityLinks []string
 	for _, link := range jrd.Links {
 		if link.Rel != "self" || link.Href == "" {
 			continue
@@ -120,11 +132,33 @@ func (c *Client) ResolveHandle(ctx context.Context, handle string) (actorURL str
 			continue
 		}
 		if isActivityJSONType(link.Type) {
-			return link.Href, nil
+			activityLinks = append(activityLinks, link.Href)
+			continue
 		}
 		if fallback == "" {
 			fallback = link.Href
 		}
+	}
+	if len(activityLinks) > 1 && strings.HasPrefix(strings.TrimSpace(handle), "!") {
+		for _, href := range activityLinks {
+			candidate, fetchErr := c.FetchActor(ctx, href)
+			if fetchErr != nil {
+				// A gone (410), missing (401/403/404) or non-actor candidate
+				// says nothing about the others: skip it. Cancellation,
+				// transport failures and 5xx stop the lookup, so a flaky
+				// Group fetch does not fall back to the same-name Person.
+				if errors.IsNotFound(fetchErr) || errors.IsTombstoned(fetchErr) || errors.IsValidation(fetchErr) {
+					continue
+				}
+				return "", fmt.Errorf("ap: webfinger %s: fetch self link %s: %w", handle, href, fetchErr)
+			}
+			if candidate.Type == TypeGroup {
+				return href, nil
+			}
+		}
+	}
+	if len(activityLinks) > 0 {
+		return activityLinks[0], nil
 	}
 	if fallback != "" {
 		return fallback, nil

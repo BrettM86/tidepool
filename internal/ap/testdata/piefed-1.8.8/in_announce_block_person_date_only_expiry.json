@@ -1,0 +1,33 @@
+{
+  "id": "https://piefed.test/activities/announce/Dt2bQ5eF8gH1jK4",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/block/Dt9cR3fG6hJ2kL5",
+    "type": "Block",
+    "actor": "https://piefed.test/u/bob",
+    "object": "https://piefed.test/u/mallory",
+    "target": "https://piefed.test/c/tidetest",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://piefed.test/c/tidetest"
+    ],
+    "endTime": "2036-12-01+00:00",
+    "expires": "2036-12-01+00:00",
+    "removeData": false,
+    "summary": "Repeated spam",
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ]
+}

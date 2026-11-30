@@ -1,0 +1,26 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "actor": "https://piefed.test/c/tidetest",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "id": "https://other.piefed.test/activities/flag/Fl5aG8rE1pO4rT7",
+    "type": "Flag",
+    "actor": "https://other.piefed.test/u/carol",
+    "object": "https://piefed.test/post/42",
+    "audience": "https://piefed.test/c/tidetest",
+    "to": [
+      "https://piefed.test/c/tidetest"
+    ],
+    "summary": "Spam - links to a scam site"
+  },
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "type": "Announce",
+  "id": "https://piefed.test/activities/announce/Fl6aN9nC2eF5lG8"
+}

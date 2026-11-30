@@ -1,0 +1,32 @@
+{
+  "actor": "https://lemmy10.test/c/tech",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "actor": "https://lemmy10.test/u/mod",
+    "to": [
+      "https://lemmy10.test/c/tech"
+    ],
+    "type": "Resolve",
+    "id": "https://lemmy10.test/activities/resolve/7e1a0c2e-0000-4000-8000-000000000042",
+    "audience": "https://lemmy10.test/c/tech",
+    "object": {
+      "actor": "https://lemmy10b.test/u/carol",
+      "to": [
+        "https://lemmy10.test/c/tech"
+      ],
+      "audience": "https://lemmy10.test/c/tech",
+      "object": "https://lemmy10.test/post/1",
+      "summary": "report this post",
+      "type": "Flag",
+      "id": "https://lemmy10b.test/activities/flag/7e1a0c2e-0000-4000-8000-000000000041"
+    }
+  },
+  "cc": [
+    "https://lemmy10.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy10.test/activities/announce/resolve/7e1a0c2e-0000-4000-8000-000000000142"
+}

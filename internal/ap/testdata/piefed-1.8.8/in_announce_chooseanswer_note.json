@@ -1,0 +1,28 @@
+{
+  "id": "https://piefed.test/activities/announce/Vc1aN2nO3uN4cE5",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/answer/Vc6hO7oS8eA9nS0",
+    "type": "ChooseAnswer",
+    "actor": "https://piefed.test/u/alice",
+    "object": "https://piefed.test/comment/7",
+    "audience": "https://piefed.test/c/tidetest",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://piefed.test/c/tidetest"
+    ]
+  },
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ]
+}

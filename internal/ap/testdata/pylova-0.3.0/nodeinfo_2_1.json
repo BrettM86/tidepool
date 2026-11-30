@@ -1,0 +1,35 @@
+{
+  "version": "2.1",
+  "software": {
+    "name": "piefed",
+    "version": "0.3.0",
+    "repository": "https://codeberg.test/quokkau/PyLova",
+    "homepage": "https://codeberg.test/quokkau/PyLova"
+  },
+  "protocols": [
+    "activitypub"
+  ],
+  "usage": {
+    "users": {
+      "total": 4,
+      "activeHalfyear": 3,
+      "activeMonth": 2
+    },
+    "localPosts": 7,
+    "localComments": 3
+  },
+  "openRegistrations": true,
+  "services": {
+    "inbound": [],
+    "outbound": []
+  },
+  "metadata": {
+    "capabilities": [
+      "fep-1b12",
+      "fep-1a11",
+      "fep-7888",
+      "fep-c0e0",
+      "fep-5feb"
+    ]
+  }
+}

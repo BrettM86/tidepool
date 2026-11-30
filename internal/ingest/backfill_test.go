@@ -28,6 +28,14 @@ func newBackfill(t *testing.T, h *harness, maxPosts int) *Backfill {
 	return newBackfillOver(t, h, h.mat, maxPosts)
 }
 
+// useBackfill makes b the dispatcher's follow-accept trigger in place of the
+// harness's recordingBackfill, so an Accept starts a real walk. Call it before
+// delivering the Accept, and b.Wait() after draining it.
+func (h *harness) useBackfill(b Backfiller) {
+	h.t.Helper()
+	h.handler.backfill = b
+}
+
 // newBackfillOver is newBackfill over another materializer.
 func newBackfillOver(t *testing.T, h *harness, materializer Materializer, maxPosts int) *Backfill {
 	t.Helper()
@@ -45,6 +53,8 @@ func (h *harness) backfillOptions(materializer Materializer, maxPosts int) Backf
 		Communities:  h.communities,
 		Tombstones:   h.tombstones,
 		Instances:    h.materializerOptions.Instances,
+		Objects:      h.objects,
+		Software:     h.materializerOptions.Instances,
 		Prober:       h.client,
 		Deferred:     store.NewDeferredBackfillItems(h.db),
 		// The same guard the dispatcher runs, and required for the same reason:
@@ -92,12 +102,22 @@ func TestBackfillProducesMappedHistory(t *testing.T) {
 	h := newHarness(t)
 	h.subscribeTechnology()
 	serveOutboxFixtures(t, h)
+	// Real Lemmy serves its featured collection with 200; served here so a
+	// fetch of it would be counted.
+	const featured = "https://lemmy.world/c/technology/featured"
+	h.serveObjectIRI(featured, map[string]any{
+		"@context":     "https://www.w3.org/ns/activitystreams",
+		"id":           featured,
+		"type":         "OrderedCollection",
+		"orderedItems": []any{},
+	})
 	b := newBackfill(t, h, 10)
 	ctx := context.Background()
 
 	community, err := h.communities.GetByAPGroupID(ctx, groupID)
 	require.NoError(t, err)
 	require.NoError(t, b.Run(ctx, community, true))
+	assert.Equal(t, 0, h.hitCountIRI(featured), "a non-empty outbox never fetches featured")
 
 	// Both outbox posts landed.
 	for _, id := range []string{pageID, secondPageID} {
@@ -369,6 +389,8 @@ func newSeededBackfill(t *testing.T, h *harness, seeder CountSeeder) *Backfill {
 		Communities:  h.communities,
 		Tombstones:   h.tombstones,
 		Instances:    h.materializerOptions.Instances,
+		Objects:      h.objects,
+		Software:     h.materializerOptions.Instances,
 		Prober:       h.client,
 		Deferred:     store.NewDeferredBackfillItems(h.db),
 		Seeder:       seeder,

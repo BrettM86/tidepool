@@ -66,6 +66,11 @@ func (s *stubMaterializer) HandleUpdate(context.Context, *ap.Object, string) (*m
 	return nil, nil
 }
 
+func (s *stubMaterializer) CommunityModerators(context.Context, string) ([]string, error) {
+	s.t.Fatal("votes must never reach CommunityModerators")
+	return nil, nil
+}
+
 func (s *stubMaterializer) HandleDelete(context.Context, string) error {
 	s.t.Fatal("votes must never reach HandleDelete")
 	return nil
@@ -190,6 +195,7 @@ func TestFakeLemmyVoteE2E(t *testing.T) {
 		Tombstones:     store.NewTombstones(database),
 		Records:        &fakeRecords{records: map[string]map[string]any{}},
 		Votes:          agg,
+		Instances:      store.NewInstances(database),
 		Echo:           e2eClassifier(t, database, objects),
 		ServiceActorID: e2eServiceID,
 	})

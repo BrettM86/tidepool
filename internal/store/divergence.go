@@ -571,6 +571,13 @@ func (r *postgresDivergences) UndeliveredAcceptanceCounts(ctx context.Context, s
 //	  delivered Like/Dislike for the same pair supersedes an earlier one
 //	  EXACTLY as a delivered Undo does, and that is the only reason this is
 //	  correct rather than merely convenient.
+//	  A later vote Lemmy REFUSED counts as superseding too: a delivery
+//	  poisoned with DeliveryClassVoteNotAllowed. Lemmy 1.0's
+//	  check_vote_settings removes the person's earlier vote on the item
+//	  before it answers vote_not_allowed, so the peer holds no vote of ours
+//	  afterwards (DeliveredStateRefused). Without this, a re-cast refused on
+//	  the same row, or a replacement under a new record whose predecessor's
+//	  Undo poisoned, reports the removed vote forever.
 //
 // Both time exclusions compare by TIME rather than by id on purpose: an Undo
 // names the activity it withdraws in its payload, but a re-cast mints new
@@ -591,9 +598,10 @@ func (r *postgresDivergences) UndeliveredAcceptanceCounts(ctx context.Context, s
 // construction, so the order is total and stable across sweeps.
 //
 // IT MUST NOT WEAKEN THE TRUE POSITIVE, and it does not: the later vote must
-// itself be DELIVERED. A re-cast whose new delivery poisoned has no later
-// delivered vote, so the old activity the peer is still counting is still
-// reported — which is the entire point of the class.
+// itself be DELIVERED, or refused with vote_not_allowed. A re-cast whose new
+// delivery poisoned with any other class has no later superseding vote, so the
+// old activity the peer is still counting is still reported — which is the
+// entire point of the class.
 //
 // DISTINCT because one activity may have several deliveries (the fan-out
 // schema); one delivered copy is one thing the peer holds.
@@ -624,18 +632,20 @@ const recastDivergenceRows = `
 		         SELECT 1
 		           FROM outbound_activities n
 		           JOIN outbound_deliveries nd
-		             ON nd.activity_id = n.activity_id AND nd.state = $1
+		             ON nd.activity_id = n.activity_id
+		            AND (nd.state = $1 OR (nd.state = $6 AND nd.last_error_class = $7))
 		          WHERE n.kind IN ($2, $3)
 		            AND n.actor_did = a.actor_did
 		            AND n.parent_at_uri = a.parent_at_uri
 		            AND (n.created_at, n.activity_id) > (a.created_at, a.activity_id))`
 
-// recastDivergenceArgs binds that comparison's $1..$5. One helper, so the list
+// recastDivergenceArgs binds that comparison's $1..$7. One helper, so the list
 // and the count cannot bind them in two different orders.
 func recastDivergenceArgs() []any {
 	return []any{
 		string(DeliveryStateDelivered), "Like", "Dislike",
 		string(DeliveredStateDelivered), "Undo",
+		string(DeliveryStatePoisoned), DeliveryClassVoteNotAllowed,
 	}
 }
 
@@ -644,7 +654,7 @@ func (r *postgresDivergences) RecastDivergences(ctx context.Context) ([]RecastDi
 	// stable order and the example budget.
 	query := recastDivergenceRows + `
 		 ORDER BY a.actor_did, a.parent_at_uri, a.activity_id
-		 LIMIT $6`
+		 LIMIT $8`
 
 	tx, done, err := r.readOnlyTx(ctx)
 	if err != nil {
@@ -753,12 +763,12 @@ const (
 //
 // A DENYLIST RATHER THAN AN ALLOWLIST, deliberately. Every other poison class
 // (transport, 4xx, 5xx, unauthorized, timeout, rate_limited, transient,
-// inbox_gone, inbox_resolve) is recorded after a POST was attempted, so
-// "unknown" is the honest default for a class this list has not heard of: an
-// allowlist would silently drop a genuinely unknown delivery out of the report
-// the day the worker grows a new wire class, and a divergence that vanishes is
-// worse than one that is over-reported with its class name attached. The cost
-// runs the other way — a new never-wire poison class must be added to the block
+// inbox_gone, inbox_resolve, vote_not_allowed) is recorded after a POST was
+// attempted, so "unknown" is the honest default for a class this list has not
+// heard of: an allowlist would silently drop a genuinely unknown delivery out of
+// the report the day the worker grows a new wire class, and a divergence that
+// vanishes is worse than one that is over-reported with its class name
+// attached. The cost runs the other way — a new never-wire poison class must be added to the block
 // above AND to this list, or it inflates these counts.
 var neverReachedTheWireClasses = []string{
 	PoisonClassParentUnaccepted, PoisonClassParentPoisoned, PoisonClassParentCancelled,

@@ -1,0 +1,62 @@
+{
+  "actor": "https://lemmy019.test/c/tech",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "id": "https://piefed.test/activities/create/Mx1aB2cD3eF4gH5",
+    "type": "Create",
+    "actor": "https://piefed.test/u/alice",
+    "object": {
+      "id": "https://piefed.test/comment/7",
+      "url": "https://piefed.test/comment/7",
+      "type": "Note",
+      "attributedTo": "https://piefed.test/u/alice",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://lemmy019.test/c/tech",
+        "https://lemmy019.test/u/alice"
+      ],
+      "tag": [
+        {
+          "href": "https://lemmy019.test/u/alice",
+          "name": "@alice@lemmy019.test",
+          "type": "Mention"
+        }
+      ],
+      "audience": "https://lemmy019.test/c/tech",
+      "content": "<p>A PieFed reply, as announced.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "A PieFed reply, as announced.",
+        "mediaType": "text/markdown"
+      },
+      "inReplyTo": "https://lemmy019.test/post/1",
+      "published": "2026-11-02T12:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "contentMap": {
+        "en": "<p>A PieFed reply, as announced.</p>\n"
+      },
+      "distinguished": false,
+      "flair": ""
+    },
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://lemmy019.test/c/tech",
+      "https://lemmy019.test/u/alice"
+    ],
+    "audience": "https://lemmy019.test/c/tech"
+  },
+  "cc": [
+    "https://lemmy019.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy019.test/activities/announce/create/5b0e1c2e-0000-4000-8000-000000000102"
+}

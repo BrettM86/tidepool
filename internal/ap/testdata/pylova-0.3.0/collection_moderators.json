@@ -1,0 +1,12 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "type": "OrderedCollection",
+  "id": "https://pylova.test/c/gardening/moderators",
+  "totalItems": 1,
+  "orderedItems": [
+    "https://pylova.test/u/bob"
+  ]
+}

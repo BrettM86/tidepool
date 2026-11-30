@@ -49,25 +49,62 @@ type RecentPostReader interface {
 	RecentPostCommunities(ctx context.Context, host string, since PostMark) PostWalk
 }
 
-// RecentPostCommunities implements RecentPostReader. The walk reads newest
-// first and ends after the first page holding a post that is not featured_local
-// and is at or before since, at a page shorter than the limit, or at the page
-// cap, which is not a failure. Featured posts lead every walk whatever their age,
-// so they neither end it nor move Newest, but their communities are kept. A
-// failed walk keeps what earlier pages gave.
+// RecentPostCommunities implements RecentPostReader over the API host serves.
+// The walk reads newest first and ends after the first page holding a post
+// that is not featured and is at or before since, at the API's last page
+// (on Lemmy a page shorter than the limit), or at the page cap, which is not a
+// failure. A page whose next cursor this walk already sent fails it, so a
+// cursor cycle cannot pass for a page-capped walk. Featured posts are Lemmy
+// featured_local and PieFed instance_sticky: /api/v3 (Lemmy 0.19) lists
+// featured_local first whatever its age, while /api/v4 (Lemmy 1.0) and
+// /api/alpha (with ignore_sticky=true) list them in date order. On every API
+// a featured post never ends the walk or moves Newest, but its community is
+// kept. A failed walk keeps what earlier pages gave.
 func (l *LemmyLister) RecentPostCommunities(ctx context.Context, host string, since PostMark) PostWalk {
+	var readPage postPageReader
+	switch l.hostAPI(ctx, host) {
+	case apiLemmyV4:
+		readPage = l.readPostPageV4
+	case apiPiefedAlpha:
+		readPage = l.readPostPageAlpha
+	case apiMbin:
+		readPage = l.readPostPageMbin
+	default:
+		readPage = l.readPostPage
+	}
+	return l.walkPosts(ctx, host, since, readPage)
+}
+
+// postPage is one checked page of a post walk, in the shape every API's page
+// is read into.
+type postPage struct {
+	posts []lemmyListedPost
+	// next is the cursor of the following page: a Lemmy page_cursor, or a
+	// page number on the page-numbered APIs.
+	next string
+	// last reports that no page follows this one.
+	last bool
+}
+
+// postPageReader fetches the post page at cursor, or the first page when
+// cursor is empty, as a checked postPage.
+type postPageReader func(ctx context.Context, host, cursor string) (postPage, error)
+
+// walkPosts is RecentPostCommunities' walk over pages readPage fetches.
+func (l *LemmyLister) walkPosts(ctx context.Context, host string, since PostMark, readPage postPageReader) PostWalk {
 	var walk PostWalk
 	seen := make(map[string]struct{})
 	cursor := ""
+	sentCursors := map[string]struct{}{cursor: {}}
 	for range l.maxPostPages {
-		page, err := l.readPostPage(ctx, host, cursor)
+		page, err := readPage(ctx, host, cursor)
 		if err != nil {
 			walk.Err = fmt.Errorf("ingest: walk posts of %s: %w", host, err)
 			l.logger.Warn("post walk failed", "host", host, "page_cursor", cursor, "error", err)
 			return walk
 		}
 		reachedSince := false
-		for _, view := range page.Posts {
+		for _, view := range page.posts {
 			actorID := view.Community.ActorID
 			if _, found := seen[actorID]; !found {
 				seen[actorID] = struct{}{}
@@ -92,10 +129,15 @@ func (l *LemmyLister) RecentPostCommunities(ctx context.Context, host string, si
 				reachedSince = true
 			}
 		}
-		if reachedSince || len(page.Posts) < l.postLimit {
+		if reachedSince || page.last {
 			return walk
 		}
-		cursor = page.NextPage
+		if err := recordNextCursor(sentCursors, page.next); err != nil {
+			walk.Err = fmt.Errorf("ingest: walk posts of %s: %w", host, err)
+			l.logger.Warn("post walk failed", "host", host, "page_cursor", cursor, "error", err)
+			return walk
+		}
+		cursor = page.next
 	}
 	l.logger.Info("post walk stopped at the page cap", "host", host, "max_pages", l.maxPostPages)
 	return walk
@@ -124,7 +166,7 @@ type lemmyPostListResponse struct {
 // empty. A body Lemmy would not send is a failed read: a post with no published
 // time would read as older than any mark and end the walk early, and a full page
 // with no next_page cannot be followed.
-func (l *LemmyLister) readPostPage(ctx context.Context, host, cursor string) (lemmyPostListResponse, error) {
+func (l *LemmyLister) readPostPage(ctx context.Context, host, cursor string) (postPage, error) {
 	query := url.Values{
 		"type_":     {"Local"},
 		"sort":      {listingSortNew},
@@ -136,26 +178,43 @@ func (l *LemmyLister) readPostPage(ctx context.Context, host, cursor string) (le
 	}
 	body, err := l.fetchBody(ctx, host, lemmyPostListEndpoint, query)
 	if err != nil {
-		return lemmyPostListResponse{}, err
+		return postPage{}, err
 	}
 	var page lemmyPostListResponse
 	if err := json.Unmarshal(body, &page); err != nil {
-		return lemmyPostListResponse{}, fmt.Errorf("decode body: %w", err)
+		return postPage{}, fmt.Errorf("decode body: %w", err)
 	}
-	if page.Posts == nil {
-		return lemmyPostListResponse{}, fmt.Errorf("body has no posts array")
+	return l.checkPostPage(page)
+}
+
+// checkPostPage fails a decoded Lemmy post page the walk cannot trust: one
+// checkPostItems fails, more posts than the limit, or a full page with no
+// next_page. A page shorter than the limit is the last.
+func (l *LemmyLister) checkPostPage(page lemmyPostListResponse) (postPage, error) {
+	if err := checkPostItems(page.Posts); err != nil {
+		return postPage{}, err
 	}
 	if len(page.Posts) > l.postLimit {
-		return lemmyPostListResponse{}, fmt.Errorf("page holds %d posts, more than the limit of %d", len(page.Posts), l.postLimit)
-	}
-	if slices.ContainsFunc(page.Posts, func(view lemmyListedPost) bool { return view.Post.ID <= 0 }) {
-		return lemmyPostListResponse{}, fmt.Errorf("post has no id")
-	}
-	if slices.ContainsFunc(page.Posts, func(view lemmyListedPost) bool { return view.Post.Published.IsZero() }) {
-		return lemmyPostListResponse{}, fmt.Errorf("post has no published time")
+		return postPage{}, fmt.Errorf("page holds %d posts, more than the limit of %d", len(page.Posts), l.postLimit)
 	}
 	if len(page.Posts) == l.postLimit && page.NextPage == "" {
-		return lemmyPostListResponse{}, fmt.Errorf("full page has no next_page")
+		return postPage{}, fmt.Errorf("full page has no next_page")
 	}
-	return page, nil
+	return postPage{posts: page.Posts, next: page.NextPage, last: len(page.Posts) < l.postLimit}, nil
+}
+
+// checkPostItems fails posts, as decoded from any API, that the walk cannot
+// trust: no posts array (posts is nil), or a post with no id or published
+// time, which would read as older than any mark and end the walk early.
+func checkPostItems(posts []lemmyListedPost) error {
+	if posts == nil {
+		return fmt.Errorf("body has no posts array")
+	}
+	if slices.ContainsFunc(posts, func(view lemmyListedPost) bool { return view.Post.ID <= 0 }) {
+		return fmt.Errorf("post has no id")
+	}
+	if slices.ContainsFunc(posts, func(view lemmyListedPost) bool { return view.Post.Published.IsZero() }) {
+		return fmt.Errorf("post has no published time")
+	}
+	return nil
 }

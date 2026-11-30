@@ -156,3 +156,82 @@ func TestAnnouncedCommentDoesNotMarkFetchedAncestors(t *testing.T) {
 	assert.Equal(t, "not_announced", h.arrival(pageID), "a fetched ancestor was not announced")
 	assert.Equal(t, []string{commentURI}, h.labelContributionURIs())
 }
+
+// TestAnnouncedCommentDoesNotMarkKnownLemmyAncestors: a Group on an instance
+// known to run Lemmy announces its own posts, so a fetched ancestor on its
+// host stays not_announced.
+func TestAnnouncedCommentDoesNotMarkKnownLemmyAncestors(t *testing.T) {
+	h := newHarness(t)
+	group := h.subscribeTechnology()
+	require.NoError(t, store.NewInstances(h.db).RecordSoftware(context.Background(), "lemmy.world", "lemmy", "lemmy", "", time.Now()))
+	h.serveLemmyWorldContent()
+	h.newRemoteActor(arrivalAuthorID, person(arrivalAuthorID, "arrivalauthor", nil))
+	const commentID = "https://lemmy.world/comment/7300003"
+	comment := note(commentID, arrivalAuthorID, pageID, "a reply", "2026-07-08T17:05:00.000000Z")
+
+	h.announceCreate(group, "https://lemmy.world/activities/announce/arrival-comment-lemmy", comment)
+
+	h.mappedATURI(commentID)
+	h.mappedATURI(pageID)
+	assert.Equal(t, "community_announced", h.arrival(commentID))
+	assert.Equal(t, "not_announced", h.arrival(pageID), "a Lemmy Group's fetched ancestor was not announced")
+}
+
+// TestMbinRelayDoesNotMarkAncestorOnAnotherHost: an Mbin magazine relays a
+// comment whose thread root lives on lemmy3.test. Only a root on the
+// magazine's own host is Mbin-native, so the fetched root stays
+// not_announced, even though lemmy3.test also claims mbin (so only the
+// same-host check, not the software lookup, keeps the root unmarked).
+func TestMbinRelayDoesNotMarkAncestorOnAnotherHost(t *testing.T) {
+	h := newHarness(t)
+	h.serveMbinNodeInfo(t)
+	require.NoError(t, store.NewInstances(h.db).RecordSoftware(context.Background(), "lemmy3.test", "mbin", "mbin", "", time.Now()))
+	group := subscribePeer(t, h, mbinPeer)
+	h.newRemoteActor(mbinCarolID, person(mbinCarolID, "carol", nil))
+	const rootID = "https://lemmy3.test/post/8"
+	const commentID = "https://lemmy3.test/comment/10"
+	root := mbinPeer.fixture(t, "page_entry.json")
+	root["id"] = rootID
+	root["attributedTo"] = mbinCarolID
+	h.serveObjectIRI(rootID, root)
+	activity := mbinPeer.fixture(t, "in_announce_create_entry_comment_third_host.json")
+	activity["id"] = mbinActivity + "40"
+	create := activity["object"].(map[string]any)
+	create["id"] = "https://lemmy3.test/activities/create/other-host-root"
+	comment := create["object"].(map[string]any)
+	comment["id"] = commentID
+	comment["url"] = commentID
+	comment["inReplyTo"] = rootID
+	h.serveObjectIRI(commentID, comment)
+
+	require.Equal(t, http.StatusAccepted, h.deliver(group, activity))
+	h.drain()
+
+	h.mappedATURI(rootID)
+	h.mappedATURI(commentID)
+	assert.Equal(t, "community_announced", h.arrival(commentID))
+	assert.Equal(t, "not_announced", h.arrival(rootID), "a root on another host than the magazine is not Mbin-native")
+}
+
+// TestMbinRelayMarksAlreadyMappedNativeEntry: the magazine's native entry is
+// already mapped (not_announced) when the magazine relays a comment on it;
+// the relay marks it community_announced.
+func TestMbinRelayMarksAlreadyMappedNativeEntry(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	h.serveMbinNodeInfo(t)
+	group := subscribePeer(t, h, mbinPeer)
+	h.newRemoteActor(mbinAliceID, mbinPeer.fixture(t, "actor_person.json"))
+	h.newRemoteActor(mbinCarolID, person(mbinCarolID, "carol", nil))
+	h.serveJSONIRI(mbinEntry, mbinPeer.fixtureBytes(t, "page_entry.json"))
+	page, err := ap.ParseObject(mbinPeer.fixtureBytes(t, "page_entry.json"))
+	require.NoError(t, err)
+	_, err = h.mat.MaterializePost(ctx, page, mbinGroupID)
+	require.NoError(t, err)
+	require.Equal(t, "not_announced", h.arrival(mbinEntry), "precondition: a directly materialized entry is not announced")
+
+	h.relayMbinThirdHostComment(t, group)
+
+	h.mappedATURI(mbinThirdHostComment)
+	assert.Equal(t, "community_announced", h.arrival(mbinEntry), "the magazine's relay marks its already-mapped native entry")
+}

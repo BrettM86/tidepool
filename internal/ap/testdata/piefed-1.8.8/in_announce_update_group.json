@@ -1,0 +1,75 @@
+{
+  "id": "https://piefed.test/activities/announce/An8nO1uN4cE7uP0",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/update/Up3dA6tE9gR2oU5",
+    "type": "Update",
+    "actor": "https://piefed.test/u/bob",
+    "object": {
+      "id": "https://piefed.test/c/tidetest",
+      "type": "Group",
+      "attributedTo": "https://piefed.test/c/tidetest/moderators",
+      "name": "Tide Test (renamed)",
+      "preferredUsername": "tidetest",
+      "sensitive": true,
+      "published": "2026-10-01T12:00:00.123456+00:00",
+      "updated": "2026-11-03T15:00:00.000001+00:00",
+      "postingRestrictedToMods": true,
+      "featured": "https://piefed.test/c/tidetest/featured",
+      "followers": "https://piefed.test/c/tidetest/followers",
+      "endpoints": {
+        "sharedInbox": "https://piefed.test/inbox"
+      },
+      "inbox": "https://piefed.test/c/tidetest/inbox",
+      "outbox": "https://piefed.test/c/tidetest/outbox",
+      "publicKey": {
+        "id": "https://piefed.test/c/tidetest#main-key",
+        "owner": "https://piefed.test/c/tidetest",
+        "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+      },
+      "summary": "<p>The <em>renamed</em> test community.</p>\n",
+      "source": {
+        "content": "The *renamed* test community.",
+        "mediaType": "text/markdown"
+      },
+      "icon": {
+        "type": "Image",
+        "url": "https://piefed.test/static/media/community/ti/de/tidetest_icon.webp"
+      },
+      "language": [
+        {
+          "identifier": "en",
+          "name": "English"
+        }
+      ],
+      "tag": [
+        {
+          "type": "CommunityPostTag",
+          "id": "https://piefed.test/c/tidetest/tag/1",
+          "preferredUsername": "Discussion",
+          "textColor": "#000000",
+          "backgroundColor": "#dedede",
+          "blurImages": false
+        }
+      ]
+    },
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://piefed.test/c/tidetest"
+    ],
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

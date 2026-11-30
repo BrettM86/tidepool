@@ -1,0 +1,8 @@
+{
+  "@context": [
+    "https://join-lemmy.org/context.json",
+    "https://www.w3.org/ns/activitystreams"
+  ],
+  "id": "https://lemmy10.test/u/alice",
+  "type": "Tombstone"
+}

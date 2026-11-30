@@ -1,0 +1,59 @@
+{
+  "id": "https://pylova.test/activities/announce/Nu6eA9bC2dE5fG8",
+  "type": "Announce",
+  "actor": "https://pylova.test/c/gardening",
+  "object": {
+    "id": "https://pylova.test/activities/update/Nu3lY6zA9bC2dE5",
+    "type": "Update",
+    "actor": "https://pylova.test/u/alice",
+    "object": {
+      "id": "https://pylova.test/comment/7",
+      "url": "https://pylova.test/comment/7",
+      "type": "Note",
+      "attributedTo": "https://pylova.test/u/alice",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://pylova.test/c/gardening"
+      ],
+      "tag": [],
+      "audience": "https://pylova.test/c/gardening",
+      "content": "<p>Mine <em>too</em>, every spring.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Mine *too*, every spring.",
+        "mediaType": "text/markdown"
+      },
+      "inReplyTo": "https://pylova.test/c/gardening/p/42/slug",
+      "published": "2026-11-02T12:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "contentMap": {
+        "en": "<p>Mine <em>too</em>, every spring.</p>\n"
+      },
+      "distinguished": false,
+      "flair": "",
+      "updated": "2026-11-03T09:00:00.000001+00:00"
+    },
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://pylova.test/c/gardening"
+    ],
+    "audience": "https://pylova.test/c/gardening"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://pylova.test/c/gardening/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

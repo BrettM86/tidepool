@@ -29,18 +29,21 @@ import (
 // observations of the same commits, and a bridge that emitted the right
 // events while converging to the wrong repo state would pass only one of them.
 func TestModeration_RemoveRestoreAndSelfDelete(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	community, sub := setupSubscribedCommunity(t, h, "mod")
 
 	username := h.uniqueName(t, "molly")
-	user := h.registerUser(t, username)
+	user := h.peer.RegisterUser(t, username)
 
 	cursor := cursorNow()
 	l := h.newListener(t, cursor, colPostV2, colAcceptance, colRemoval)
 
 	title := "Moderated post " + h.suffix
-	post := user.createPost(t, community.ID, title, "will be removed and restored")
+	post := user.CreatePost(t, community.ID, title, "will be removed and restored")
 
 	postEv := l.await("postv2 create", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "title")
@@ -59,7 +62,7 @@ func TestModeration_RemoveRestoreAndSelfDelete(t *testing.T) {
 
 	// ── 1. Moderator removes the post, with a reason ───────────────────────
 	const reason = "spam wave"
-	h.admin.removePost(t, post.ID, true, reason)
+	h.peer.ModRemovePost(t, post.ID, reason)
 
 	removalEv := l.await("removal record written", func(e *jsEvent) bool {
 		uri, _ := fieldOf(e.Commit.Record, "subject", "uri")
@@ -97,7 +100,7 @@ func TestModeration_RemoveRestoreAndSelfDelete(t *testing.T) {
 	}
 
 	// ── 2. Moderator restores it ───────────────────────────────────────────
-	h.admin.removePost(t, post.ID, false, "")
+	h.peer.ModRestorePost(t, post.ID)
 
 	l.await("removal deleted by the restore", func(e *jsEvent) bool {
 		return e.Commit.Collection == colRemoval && e.Commit.Operation == opDelete &&
@@ -127,7 +130,7 @@ func TestModeration_RemoveRestoreAndSelfDelete(t *testing.T) {
 	// No summary on the wire, so this is not moderation: the post goes, its
 	// acceptance goes with it, and NO removal record may be fabricated
 	// against an author nobody moderated.
-	user.deletePost(t, post.ID)
+	user.DeletePost(t, post.ID)
 
 	l.await("postv2 delete after the author's own delete", func(e *jsEvent) bool {
 		return e.Commit.Collection == colPostV2 && e.Commit.Operation == opDelete &&
@@ -169,18 +172,21 @@ func TestModeration_RemoveRestoreAndSelfDelete(t *testing.T) {
 // lifted in the commit that deletes it, so each getBlob read follows the
 // firehose event of that commit rather than a poll.
 func TestModeration_RemovalWithholdsTheImageUntilTheRestore(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	community, sub := setupSubscribedCommunity(t, h, "modimg")
-	user := h.registerUser(t, h.uniqueName(t, "rhea"))
+	user := h.peer.RegisterUser(t, h.uniqueName(t, "rhea"))
 
 	// Bytes unique to this run: a withhold left by a failed run must not reach
 	// another run's image.
-	imageURL := user.uploadImage(t, "removed.png", makeUniqueTestPNG(t, h.suffix+"/"+t.Name()))
+	imageURL := user.UploadImage(t, "removed.png", makeUniqueTestPNG(t, h.suffix+"/"+t.Name()))
 
 	l := h.newListener(t, cursorNow(), colPostV2, colRemoval)
 	title := "Removed image post " + h.suffix
-	post := user.createImagePost(t, community.ID, title, imageURL, "removed e2e image", false)
+	post := user.CreateImagePost(t, community.ID, title, imageURL, "removed e2e image", false)
 
 	createEv := l.await("image post create", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "title")
@@ -195,7 +201,7 @@ func TestModeration_RemovalWithholdsTheImageUntilTheRestore(t *testing.T) {
 	}
 	original, _ := h.bridgeGetBlob(t, authorDID, blobCID)
 
-	h.admin.removePost(t, post.ID, true, "removed image e2e")
+	h.peer.ModRemovePost(t, post.ID, "removed image e2e")
 	l.await("removal record written", func(e *jsEvent) bool {
 		uri, _ := fieldOf(e.Commit.Record, "subject", "uri")
 		return e.Commit.Collection == colRemoval && e.Commit.Operation != opDelete &&
@@ -208,7 +214,7 @@ func TestModeration_RemovalWithholdsTheImageUntilTheRestore(t *testing.T) {
 		t.Errorf("while removed the record's image ref = %q, want %q", got, blobCID)
 	}
 
-	h.admin.removePost(t, post.ID, false, "")
+	h.peer.ModRestorePost(t, post.ID)
 	l.await("removal deleted by the restore", func(e *jsEvent) bool {
 		return e.Commit.Collection == colRemoval && e.Commit.Operation == opDelete &&
 			e.Did == sub.DID && e.Commit.RKey == digest
@@ -218,38 +224,4 @@ func TestModeration_RemovalWithholdsTheImageUntilTheRestore(t *testing.T) {
 	if !bytes.Equal(served, original) {
 		t.Errorf("after the restore getBlob served %d bytes, want the original %d bytes", len(served), len(original))
 	}
-}
-
-// TestMixedEra_LegacyPostDispatch is DELIBERATELY SKIPPED at this tier, and
-// the skip is the honest answer rather than a gap nobody noticed.
-//
-// The mixed-era contract — a pre-flip post keeps v1 semantics (record in the
-// COMMUNITY's repo under the deprecated collection, no acceptance, no removal
-// on moderation) while new posts flow postv2 — needs a LEGACY post to exist.
-// Nothing in this stack can produce one: the flip is in the binary under
-// test, so every post it materializes is a postv2, and legacy records exist
-// only in repos written by a pre-flip build. The bridge exposes no
-// record-seeding seam either (the admin API is communities, backfill, reemit,
-// sweep-deleted, metrics) — by design.
-//
-// The two ways to manufacture one here would both be worse than skipping:
-// writing rows straight into the bridge's postgres, or adding a test-only
-// write endpoint. Each fabricates the state this scenario is supposed to
-// OBSERVE, so what it would prove is that the fabrication matches the
-// assertion — while adding a production seam that exists solely to be
-// bypassed by tests.
-//
-// Era dispatch is covered where the seam is legitimate — the unit tier, which
-// constructs a legacy record and mapping directly against the store:
-//
-//	internal/materialize/postv2_repin_test.go   TestLegacyPostStatsWritesNoAcceptance
-//	internal/ingest/moderation_test.go          TestLegacyPostModRemovalKeepsV1Semantics
-//	internal/votes/postv2_binding_test.go       (legacy binding by repo DID)
-//
-// If a future task ever needs true end-to-end mixed-era coverage, the honest
-// route is a stack that boots a PRE-FLIP image, materializes a post, then
-// upgrades the binary in place — real legacy records, real pipeline.
-func TestMixedEra_LegacyPostDispatch(t *testing.T) {
-	t.Skip("no sanctioned seam to seed a pre-flip legacy post in the e2e stack; " +
-		"era dispatch is covered at the unit tier (see this test's comment)")
 }

@@ -1,0 +1,29 @@
+{
+  "id": "https://piefed.test/activities/announce/Dm7aN0nC3eM6oD9",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/delete/Dx8mO1dR4eM7oV0",
+    "type": "Delete",
+    "actor": "https://piefed.test/u/bob",
+    "object": "https://piefed.test/post/42",
+    "audience": "https://piefed.test/c/tidetest",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://piefed.test/c/tidetest"
+    ],
+    "summary": "Off topic for this community"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

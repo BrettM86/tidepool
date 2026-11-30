@@ -1,0 +1,74 @@
+{
+  "id": "https://pylova.test/activities/announce/Pi4mA7gE0aN3nC6",
+  "type": "Announce",
+  "actor": "https://pylova.test/c/gardening",
+  "object": {
+    "id": "https://pylova.test/activities/create/Pi5cR8eA1tE4iM7",
+    "type": "Create",
+    "actor": "https://pylova.test/u/alice",
+    "object": {
+      "id": "https://pylova.test/c/gardening/p/43/frost-on-the-kale",
+      "type": "Page",
+      "attributedTo": "https://pylova.test/u/alice",
+      "to": [
+        "https://pylova.test/c/gardening",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [],
+      "tag": [],
+      "audience": "https://pylova.test/c/gardening",
+      "content": "<p>First frost this week.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "First frost this week.",
+        "mediaType": "text/markdown"
+      },
+      "published": "2026-11-02T11:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "name": "Frost on the kale",
+      "attachment": [
+        {
+          "type": "Image",
+          "url": "https://fixtures.test/kale-frost.png",
+          "name": "Kale leaves edged with frost at dawn"
+        }
+      ],
+      "commentsEnabled": true,
+      "sensitive": false,
+      "nsfl": false,
+      "genAI": false,
+      "stickied": false,
+      "interactionPolicy": {
+        "canQuote": {
+          "automaticApproval": [
+            "https://www.w3.org/ns/activitystreams#Public"
+          ]
+        }
+      },
+      "image": {
+        "type": "Image",
+        "url": "https://fixtures.test/kale-frost.png"
+      }
+    },
+    "to": [
+      "https://pylova.test/c/gardening",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [],
+    "audience": "https://pylova.test/c/gardening"
+  },
+  "to": [
+    "https://pylova.test/c/gardening",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://pylova.test/c/gardening/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

@@ -6,7 +6,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -19,17 +18,40 @@ import (
 // reaches Tidepool as a `!takedown` label on the community's bare DID:
 // Tidepool unfollows the community, a later sweep of the same instance entry
 // does not follow it again, and Tidepool's getBlob refuses the community's
-// bridged image. The restore at the end is cleanup only.
+// bridged image. The restore at the end is cleanup only. Every lane's direct
+// lister reads its own listing API (Lemmy 0.19 /api/v3, Lemmy 1.0 /api/v4,
+// PieFed and PyLova /api/alpha, Mbin /api/magazines). On piefed and pylova,
+// whose bridge runs on http in front of an https peer, the scenario checks the
+// direct listing and then pins gap http-bridge-instance-listing-https-peer
+// (pinHTTPBridgeInstanceListing) instead of following. On mbin the image step
+// is left out: an image entry by an Mbin user federates as a bare Create,
+// which Tidepool drops (gap mbin-bare-create-page-dropped, PRD §7 Q1, G5,
+// pinned by TestMbin_ServiceAuthorPostDropped), and Mbin has no standalone
+// upload (peer_mbin.go UploadImage); the follower counts are Mbin's stored
+// remote subscribers (awaitCommunityRemoteFollowers).
 func TestCommunityRemoval_RemovedCommunityIsUnfollowedThroughAWholeInstanceSweep(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	h := newHarness(t)
+	if !bridgeListsLaneScheme(t, h) {
+		// The instance entry's follow, which every later step needs, is the
+		// one an http bridge cannot make on an https peer: the scenario ends
+		// at that pin, after the direct listing check.
+		owner := h.peer.RegisterUser(t, h.uniqueName(t, "cr_own"))
+		listed := requireDirectListingFinds(t, h, owner, "cr")
+		pinHTTPBridgeInstanceListing(t, h, listed)
+		return
+	}
+	withImage := h.peer.Name() != mbinLane.name
 	db := openTidepoolDB(t)
-	lemmyHost := lemmyHostname(t)
-	owner := h.registerUser(t, h.uniqueName(t, "cr_own"))
+	lemmyHost := h.peer.Host(t)
+	owner := h.peer.RegisterUser(t, h.uniqueName(t, "cr_own"))
 	list := h.installFollowList(t, time.Hour)
 
 	// Registered after installFollowList, so it runs while this list is still
 	// the running one: later scenarios must not inherit a follow of every
-	// Lemmy community.
+	// community of the peer.
 	t.Cleanup(func() {
 		list.instances = nil
 		list.writeSwitches(nil, nil)
@@ -39,9 +61,10 @@ func TestCommunityRemoval_RemovedCommunityIsUnfollowedThroughAWholeInstanceSweep
 	})
 
 	name := h.uniqueName(t, "cr_comm")
-	community := owner.createCommunity(t, name, "community removal "+name)
+	community := owner.CreateCommunity(t, name, "community removal "+name)
 	list.instances = []followListInstance{{host: lemmyHost}}
 	list.writeSwitches(nil, nil)
+	sweepStart := time.Now()
 	sweeps := &instanceSweeps{t: t, h: h, failed: map[string]bool{}}
 	sweeps.until("the community followed through the instance entry", func(tracked map[string]bool) bool {
 		return tracksAll(tracked, community)
@@ -49,25 +72,29 @@ func TestCommunityRemoval_RemovedCommunityIsUnfollowedThroughAWholeInstanceSweep
 	// The suite's subscribe closes Lemmy's first-contact Accept race and waits
 	// for accepted; the follow stays the instance entry's.
 	sub := h.subscribeCommunity(t, "!"+name+"@"+lemmyHost)
-	owner.awaitRemoteFollowers(t, community.ID, 1, "after the instance entry's follow is accepted")
+	awaitCommunityRemoteFollowers(t, owner, community, 1, "after the instance entry's follow is accepted")
+	assertNoSweepFailureLogged(t, sweepStart, lemmyHost)
 	h.awaitAppViewCommunityIndexed(t, sub.DID)
 
-	// Bytes unique to this run: a withhold left by a failed run must not reach
-	// another run's image.
-	imageURL := owner.uploadImage(t, "community-removal.png", makeUniqueTestPNG(t, h.suffix+"/"+t.Name()))
-	l := h.newListener(t, cursorNow(), colPostV2)
-	title := "Community removal image post " + h.suffix
-	owner.createImagePost(t, community.ID, title, imageURL, "community removal e2e image", false)
-	createEv := l.await("bridged image post create", func(e *jsEvent) bool {
-		got, _ := fieldOf(e.Commit.Record, "title")
-		return e.Commit.Collection == colPostV2 && e.Commit.Operation == opCreate && got == title
-	})
-	authorDID := createEv.Did
-	blobCID := stringAt(t, decodeRecord(t, createEv.Commit.Record), "embed", "images", "0", "image", "ref", "$link")
-	if blobCID == "" {
-		t.Fatal("embed image blob ref.$link is empty")
+	var authorDID, blobCID string
+	if withImage {
+		// Bytes unique to this run: a withhold left by a failed run must not
+		// reach another run's image.
+		imageURL := owner.UploadImage(t, "community-removal.png", makeUniqueTestPNG(t, h.suffix+"/"+t.Name()))
+		l := h.newListener(t, cursorNow(), colPostV2)
+		title := "Community removal image post " + h.suffix
+		owner.CreateImagePost(t, community.ID, title, imageURL, "community removal e2e image", false)
+		createEv := l.await("bridged image post create", func(e *jsEvent) bool {
+			got, _ := fieldOf(e.Commit.Record, "title")
+			return e.Commit.Collection == colPostV2 && e.Commit.Operation == opCreate && got == title
+		})
+		authorDID = createEv.Did
+		blobCID = stringAt(t, decodeRecord(t, createEv.Commit.Record), "embed", "images", "0", "image", "ref", "$link")
+		if blobCID == "" {
+			t.Fatal("embed image blob ref.$link is empty")
+		}
+		h.awaitBlobServed(t, authorDID, blobCID, nil, "before the community removal")
 	}
-	h.awaitBlobServed(t, authorDID, blobCID, nil, "before the community removal")
 
 	pdsAddress, err := url.Parse(pdsURL())
 	if err != nil {
@@ -108,53 +135,36 @@ func TestCommunityRemoval_RemovedCommunityIsUnfollowedThroughAWholeInstanceSweep
 	if h.trackedCommunities(t)[community.APID] {
 		t.Errorf("the removed community %s is still tracked after the sweep", community.APID)
 	}
-	owner.awaitRemoteFollowers(t, community.ID, 0, "after the removal and the sweep")
-	h.awaitBlobWithheld(t, authorDID, blobCID, "after the community removal")
+	awaitCommunityRemoteFollowers(t, owner, community, 0, "after the removal and the sweep")
+	if withImage {
+		h.awaitBlobWithheld(t, authorDID, blobCID, "after the community removal")
+	}
 }
 
-// remoteFollowers is how many accounts of other instances follow the
-// community on the client's Lemmy. Tidepool's service actor is the only one
-// that follows a community the test created.
-func (c *lemmyClient) remoteFollowers(communityID int) (int, error) {
-	var out struct {
-		CommunityView struct {
-			Counts struct {
-				Subscribers      *int `json:"subscribers"`
-				SubscribersLocal *int `json:"subscribers_local"`
-			} `json:"counts"`
-		} `json:"community_view"`
-	}
-	if err := c.do(http.MethodGet, fmt.Sprintf("/api/v3/community?id=%d", communityID), nil, &out); err != nil {
-		return 0, err
-	}
-	counts := out.CommunityView.Counts
-	if counts.Subscribers == nil || counts.SubscribersLocal == nil {
-		return 0, fmt.Errorf("community %d view carries no subscribers/subscribers_local counts", communityID)
-	}
-	return *counts.Subscribers - *counts.SubscribersLocal, nil
-}
-
-// awaitRemoteFollowers polls Lemmy until the community has want remote
-// followers.
-func (c *lemmyClient) awaitRemoteFollowers(t *testing.T, communityID, want int, when string) {
+// awaitCommunityRemoteFollowers polls until owner's community has want
+// followers from other instances: a Lemmy-family peer's own count, or on Mbin
+// the magazine's stored remote subscribers (MagazineFollowerAPIDs), since
+// Mbin publishes no list of them.
+func awaitCommunityRemoteFollowers(t *testing.T, owner peer, community lemmyCommunity, want int, when string) {
 	t.Helper()
-	deadline := time.Now().Add(eventTimeout)
-	var last string
-	for {
-		got, err := c.remoteFollowers(communityID)
-		switch {
-		case err != nil:
-			last = "error: " + err.Error()
-		case got == want:
-			return
-		default:
-			last = fmt.Sprintf("%d remote followers", got)
+	switch owner := owner.(type) {
+	case lemmyPeer:
+		owner.AwaitRemoteFollowers(t, community.ID, want, when)
+	case *mbinClient:
+		deadline := time.Now().Add(eventTimeout)
+		for {
+			got := owner.MagazineFollowerAPIDs(t, community.ID)
+			if len(got) == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("Mbin magazine %s %s never had %d remote subscribers within %s (last: %q)",
+					community.APID, when, want, eventTimeout, got)
+			}
+			time.Sleep(time.Second)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("Lemmy community %d %s never had %d remote followers within %s (last: %s)",
-				communityID, when, want, eventTimeout, last)
-		}
-		time.Sleep(time.Second)
+	default:
+		t.Fatalf("peer %s has no remote follower count", owner.Name())
 	}
 }
 

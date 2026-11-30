@@ -1,0 +1,22 @@
+{
+  "id": "https://pylova.test/activities/announce/Va3nN4oU5cE6lK7",
+  "type": "Announce",
+  "actor": "https://pylova.test/c/gardening",
+  "object": {
+    "id": "https://pylova.test/activities/like/Lk8eA9bC0dE1fG2",
+    "type": "Like",
+    "actor": "https://pylova.test/u/alice",
+    "object": "https://pylova.test/c/gardening/p/42/slug",
+    "audience": "https://pylova.test/c/gardening"
+  },
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://pylova.test/c/gardening/followers"
+  ]
+}

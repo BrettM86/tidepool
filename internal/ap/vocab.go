@@ -88,6 +88,7 @@ const (
 
 	TypeTombstone = "Tombstone"
 	TypeImage     = "Image"
+	TypeDocument  = "Document"
 	TypeLink      = "Link"
 	TypeHashtag   = "Hashtag"
 	TypeMention   = "Mention"
@@ -135,6 +136,12 @@ type Object struct {
 	// removal, one without it is the author deleting their own content, and
 	// a moderator who typed no reason sends `"summary": ""`).
 	Summary string `json:"summary,omitempty"`
+	// Description is Lemmy 1.0's short community description, sent beside
+	// the sidebar that lives in summary/source.
+	Description string `json:"description,omitempty"`
+	// ContentMap is the content keyed by language tag. Mbin sends an
+	// entry's or comment's language only as this key.
+	ContentMap ContentMap `json:"contentMap,omitempty"`
 	// summaryPresent records whether the wire object carried the key. It is
 	// unexported so encoding/json cannot see it: presence is an observation
 	// about received bytes, never a field the bridge emits.
@@ -174,12 +181,19 @@ type Object struct {
 	// RemoveData is Block's purge flag: the moderator also removed that author's
 	// content in the community they were banned from. A *bool because absent and
 	// false are the same decision here but only one of them is a statement.
-	RemoveData              *bool `json:"removeData,omitempty"`
+	RemoveData *bool `json:"removeData,omitempty"`
+	// WithReplies is a Lemmy 1.0 comment removal's subtree flag: the moderator
+	// also removed (or, on the Undo, restored) every comment under it. Only an
+	// explicit true cascades; absent and false remove the target alone.
+	WithReplies             *bool `json:"withReplies,omitempty"`
 	Sensitive               *bool `json:"sensitive,omitempty"`
 	CommentsEnabled         *bool `json:"commentsEnabled,omitempty"`
 	PostingRestrictedToMods *bool `json:"postingRestrictedToMods,omitempty"`
-	Stickied                *bool `json:"stickied,omitempty"`
-	Distinguished           *bool `json:"distinguished,omitempty"`
+	// ManuallyApprovesFollowers is a Group's flag that a moderator approves
+	// each Follow (Lemmy 1.0 Private communities).
+	ManuallyApprovesFollowers *bool `json:"manuallyApprovesFollowers,omitempty"`
+	Stickied                  *bool `json:"stickied,omitempty"`
+	Distinguished             *bool `json:"distinguished,omitempty"`
 
 	// Actor plumbing.
 	PreferredUsername string     `json:"preferredUsername,omitempty"`
@@ -436,6 +450,7 @@ var apTimeLayouts = []string{
 	time.RFC3339,                 //
 	"2006-01-02T15:04:05.999999", // missing zone, seen from misbehaving servers
 	"2006-01-02T15:04:05",        //
+	"2006-01-02Z07:00",           // PieFed/PyLova date-only ban expiry: 2036-12-01+00:00
 	time.RFC1123,                 // legacy OStatus-era software
 	time.RFC1123Z,                //
 }
@@ -630,6 +645,29 @@ func unmarshalOneOrMany[S ~[]E, E any](data []byte, out *S) error {
 type Source struct {
 	Content   string `json:"content,omitempty"`
 	MediaType string `json:"mediaType,omitempty"`
+}
+
+// ContentMap holds an object's contentMap. Mbin sends {"en": null} for a
+// body-less entry, so a value that is not a JSON string is kept as "", and
+// a contentMap that is not a JSON object decodes to nil rather than failing
+// the whole object.
+type ContentMap map[string]string
+
+// UnmarshalJSON implements the tolerant decode described on ContentMap.
+func (c *ContentMap) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil || raw == nil {
+		*c = nil
+		return nil
+	}
+	out := make(ContentMap, len(raw))
+	for key, value := range raw {
+		var text string
+		_ = json.Unmarshal(value, &text) // non-string values stay ""
+		out[key] = text
+	}
+	*c = out
+	return nil
 }
 
 // Language is Lemmy's language tag ({identifier, name}).

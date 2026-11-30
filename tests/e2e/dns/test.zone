@@ -1,4 +1,19 @@
 $ORIGIN test.
 $TTL 60
-@   IN SOA ns.test. hostmaster.test. 1 3600 600 86400 60
+@   IN SOA ns.test. hostmaster.test. 3 3600 600 86400 60
 @   IN NS  ns.test.
+
+; Every account the e2e suite creates on the reference PDS (<name>.pds.test)
+; resolves to handle-tls's fixed address on tidepool-e2e
+; (docker-compose.e2e.yml), whose *.pds.test site serves the HTTPS well-known
+; the bridge verifies handles against. Names with a compose alias
+; (native-alice.pds.test) are answered by Docker's embedded DNS before a query
+; reaches this server. The address is on the bridge's network only; the peers
+; never look up native handles.
+*.pds IN A 10.231.53.44
+
+; The same for accounts in the native handle space (<label>.coves-users.test,
+; newNativeSpaceAccount): handle-tls's *.coves-users.test site serves their
+; well-known. The wildcard does not cover coves-users.test itself, which is
+; tidepool's compose alias and answered by Docker's embedded DNS.
+*.coves-users IN A 10.231.53.44

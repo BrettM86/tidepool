@@ -30,6 +30,9 @@ import (
 // unexpected collection, and the final drain fails on any vote record for
 // this post (no voter here has a repo, so none may get one — decision 21).
 func TestVoteHammer_ConcurrentVotersExactAggregates(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	h := newHarness(t)
 	community, sub := setupSubscribedCommunity(t, h, "vh")
 

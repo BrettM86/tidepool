@@ -54,6 +54,7 @@ func testSubjectRkey(subjectURI string) string {
 func TestOuterAcceptance_PostV2Flip(t *testing.T) {
 	h := newHarness(t)
 	h.serveLemmyWorldFixtures()
+	h.serveNodeInfo("lemmy.world", "lemmy")
 	ctx := context.Background()
 
 	page := loadFixtureObject(t, "page_lemmy_world.json")

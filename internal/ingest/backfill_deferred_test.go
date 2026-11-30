@@ -83,6 +83,8 @@ func TestNewBackfillRequiresDeferred(t *testing.T) {
 		Communities:  &stampingCommunities{},
 		Tombstones:   unusedTombstones{},
 		Instances:    unusedInstances{},
+		Objects:      unusedObjects{},
+		Software:     unusedInstances{},
 		Prober:       unusedProber{},
 		Echo:         unusedClassifier{},
 		Logger:       slog.New(slog.DiscardHandler),

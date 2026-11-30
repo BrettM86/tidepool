@@ -1,0 +1,14 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "type": "OrderedCollection",
+  "id": "https://mbin.test/m/tech/moderators",
+  "totalItems": 2,
+  "orderedItems": [
+    "https://mbin.test/u/owner",
+    "https://coves.test/ap/actor/did:plc:mq3vt5wbx6ysk2ne4rdhf7ja"
+  ]
+}

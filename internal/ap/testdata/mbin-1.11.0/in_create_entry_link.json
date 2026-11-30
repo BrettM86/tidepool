@@ -1,0 +1,75 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000010",
+  "type": "Create",
+  "actor": "https://mbin.test/u/alice",
+  "published": "2026-09-20T10:00:00+00:00",
+  "to": [
+    "https://mbin.test/m/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://mbin.test/u/alice/followers"
+  ],
+  "object": {
+    "id": "https://mbin.test/m/tech/t/45",
+    "type": "Page",
+    "attributedTo": "https://mbin.test/u/alice",
+    "inReplyTo": null,
+    "to": [
+      "https://mbin.test/m/tech",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://mbin.test/u/alice/followers"
+    ],
+    "name": "test",
+    "audience": "https://mbin.test/m/tech",
+    "content": null,
+    "summary": "test #tech",
+    "mediaType": "text/html",
+    "source": "https://example.invalid/article",
+    "tag": [
+      {
+        "type": "Hashtag",
+        "href": "https://mbin.test/tag/tech",
+        "name": "#tech"
+      }
+    ],
+    "commentsEnabled": true,
+    "sensitive": false,
+    "stickied": false,
+    "published": "2026-09-20T10:00:00+00:00",
+    "contentMap": {
+      "en": null
+    },
+    "attachment": [
+      {
+        "href": "https://example.invalid/article",
+        "type": "Link"
+      },
+      {
+        "type": "Image",
+        "mediaType": "image/png",
+        "url": "https://mbin.test/media/a8/1c/a81cc2fea35eeb232cd28fcb109b3eb5a4e52c71bce95af6650d71876c1bcbb7.png",
+        "name": "kibby",
+        "blurhash": "L$Pie*?^spxt%3W.oyn*r^W-tQjG",
+        "focalPoint": [
+          0,
+          0
+        ],
+        "width": 96,
+        "height": 96
+      }
+    ],
+    "image": {
+      "type": "Image",
+      "url": "https://mbin.test/media/a8/1c/a81cc2fea35eeb232cd28fcb109b3eb5a4e52c71bce95af6650d71876c1bcbb7.png"
+    }
+  },
+  "audience": "https://mbin.test/m/tech"
+}

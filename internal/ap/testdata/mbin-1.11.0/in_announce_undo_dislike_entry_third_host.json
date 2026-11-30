@@ -1,0 +1,31 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000018",
+  "type": "Announce",
+  "actor": "https://mbin.test/m/tech",
+  "object": {
+    "id": "https://lemmy3.test/activities/undo/8f4b1d62-3a7e-4c95-b0d1-6e2f9a8c7b35",
+    "type": "Undo",
+    "actor": "https://lemmy3.test/u/carol",
+    "object": {
+      "id": "https://lemmy3.test/activities/dislike/5e2a7c41-9b3d-4f80-a6c2-1d7e8f9a0b24",
+      "type": "Dislike",
+      "actor": "https://lemmy3.test/u/carol",
+      "object": "https://mbin.test/m/tech/t/42",
+      "audience": "https://mbin.test/m/tech"
+    },
+    "audience": "https://mbin.test/m/tech"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://mbin.test/m/tech/followers"
+  ],
+  "published": "2026-09-22T12:00:00+00:00",
+  "audience": "https://mbin.test/m/tech"
+}

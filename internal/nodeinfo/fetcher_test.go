@@ -336,7 +336,8 @@ func TestFetcherSoftwareName(t *testing.T) {
 			if scheme == "" {
 				scheme = "https"
 			}
-			got, err := fetcher.SoftwareName(context.Background(), scheme, testHost)
+			discovery, err := fetcher.Discover(context.Background(), scheme, testHost)
+			got := discovery.SoftwareName
 
 			if tt.wantRequests != nil {
 				assert.Equal(t, tt.wantRequests, instance.requests())
@@ -383,7 +384,8 @@ func TestFetcherSoftwareNameEgressGuard(t *testing.T) {
 			fetcher, err := nodeinfo.NewFetcher(client, testUserAgent)
 			require.NoError(t, err)
 
-			got, err := fetcher.SoftwareName(context.Background(), "https", testHost)
+			discovery, err := fetcher.Discover(context.Background(), "https", testHost)
+			got := discovery.SoftwareName
 
 			if tt.want == "" {
 				require.Error(t, err)
@@ -392,6 +394,198 @@ func TestFetcherSoftwareNameEgressGuard(t *testing.T) {
 			}
 			assert.Equal(t, tt.want, got)
 			assert.Len(t, instance.requests(), tt.wantRequests)
+		})
+	}
+}
+
+// nodeinfoDocWithRepository renders a nodeinfo document with the given
+// software.name and, when repository is not "", software.repository.
+func nodeinfoDocWithRepository(version, name, repository string) string {
+	software := `{"name":"` + name + `","version":"0.3.0"`
+	if repository != "" {
+		software += `,"repository":"` + repository + `"`
+	}
+	software += `}`
+	return `{"version":"` + version + `","software":` + software +
+		`,"protocols":["activitypub"],"usage":{"users":{}},"openRegistrations":true}`
+}
+
+func TestFetcherDiscover(t *testing.T) {
+	link20 := [2]string{rel20, "https://" + testHost + "/nodeinfo/2.0"}
+	link21 := [2]string{rel21, "https://" + testHost + "/nodeinfo/2.1"}
+	wellKnownPath := "/.well-known/nodeinfo"
+	request := func(path string) seenRequest {
+		return seenRequest{Scheme: "https", Host: testHost, Path: path, UserAgent: testUserAgent}
+	}
+
+	tests := []struct {
+		name string
+		docs map[string]fixtureDocument
+		want nodeinfo.Discovery
+		// wantRequests, when set, are exactly the requests the fixture must see.
+		wantRequests []seenRequest
+	}{
+		{
+			name: "PyLova lists 2.0 then 2.1: the 2.1 document's repository relabels piefed as pylova",
+			docs: map[string]fixtureDocument{
+				wellKnownPath:   {body: wellKnown(link20, link21)},
+				"/nodeinfo/2.0": {body: nodeinfoDocWithRepository("2.0", "piefed", "")},
+				"/nodeinfo/2.1": {body: nodeinfoDocWithRepository("2.1", "piefed", "https://codeberg.test/quokkau/PyLova")},
+			},
+			want:         nodeinfo.Discovery{SoftwareName: "piefed", Platform: "pylova", SoftwareVersion: "0.3.0"},
+			wantRequests: []seenRequest{request(wellKnownPath), request("/nodeinfo/2.1")},
+		},
+		{
+			name: "PyLova lists 2.1 then 2.0: 2.1 is still the document read",
+			docs: map[string]fixtureDocument{
+				wellKnownPath:   {body: wellKnown(link21, link20)},
+				"/nodeinfo/2.0": {body: nodeinfoDocWithRepository("2.0", "piefed", "")},
+				"/nodeinfo/2.1": {body: nodeinfoDocWithRepository("2.1", "piefed", "https://codeberg.test/quokkau/PyLova")},
+			},
+			want:         nodeinfo.Discovery{SoftwareName: "piefed", Platform: "pylova", SoftwareVersion: "0.3.0"},
+			wantRequests: []seenRequest{request(wellKnownPath), request("/nodeinfo/2.1")},
+		},
+		{
+			name: "PieFed's own repository keeps the piefed label",
+			docs: map[string]fixtureDocument{
+				wellKnownPath:   {body: wellKnown(link21)},
+				"/nodeinfo/2.1": {body: nodeinfoDocWithRepository("2.1", "piefed", "https://codeberg.test/rimu/pyfedi")},
+			},
+			want: nodeinfo.Discovery{SoftwareName: "piefed", Platform: "piefed", SoftwareVersion: "0.3.0"},
+		},
+		{
+			name: "PyLova repository with .git and a trailing slash is still pylova",
+			docs: map[string]fixtureDocument{
+				wellKnownPath:   {body: wellKnown(link21)},
+				"/nodeinfo/2.1": {body: nodeinfoDocWithRepository("2.1", "piefed", "https://codeberg.test/quokkau/PyLova.git/")},
+			},
+			want: nodeinfo.Discovery{SoftwareName: "piefed", Platform: "pylova", SoftwareVersion: "0.3.0"},
+		},
+		{
+			name: "a non-piefed name with a PyLova repository is not relabelled",
+			docs: map[string]fixtureDocument{
+				wellKnownPath:   {body: wellKnown(link21)},
+				"/nodeinfo/2.1": {body: nodeinfoDocWithRepository("2.1", "Lemmy", "https://codeberg.test/quokkau/PyLova")},
+			},
+			want: nodeinfo.Discovery{SoftwareName: "lemmy", Platform: "lemmy", SoftwareVersion: "0.3.0"},
+		},
+		{
+			name: "2.0-only Lemmy listing",
+			docs: map[string]fixtureDocument{
+				wellKnownPath:   {body: wellKnown(link20)},
+				"/nodeinfo/2.0": {body: nodeinfoDoc("2.0", `"Lemmy"`)},
+			},
+			want: nodeinfo.Discovery{SoftwareName: "lemmy", Platform: "lemmy", SoftwareVersion: "0.19.5"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			instance := newFixtureInstance(t, tt.docs)
+			fetcher, err := nodeinfo.NewFetcher(instance.testClient(), testUserAgent)
+			require.NoError(t, err)
+
+			got, err := fetcher.Discover(context.Background(), "https", testHost)
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+			if tt.wantRequests != nil {
+				assert.Equal(t, tt.wantRequests, instance.requests())
+			}
+		})
+	}
+}
+
+// nodeinfoDocWithVersion renders a 2.1 Lemmy nodeinfo document whose
+// software.version is the raw JSON value given (already quoted, or omitted
+// when empty).
+func nodeinfoDocWithVersion(rawVersion string) string {
+	software := `{"name":"lemmy"`
+	if rawVersion != "" {
+		software += `,"version":` + rawVersion
+	}
+	software += `}`
+	return `{"version":"2.1","software":` + software +
+		`,"protocols":["activitypub"],"usage":{"users":{}},"openRegistrations":true}`
+}
+
+// TestFetcherDiscoverSoftwareVersion: discovery reports software.version
+// trimmed, alongside the name. A version that is absent, null, not a JSON
+// string, over 64 bytes or contains a control character is unknown (""),
+// and discovery still succeeds with the name.
+func TestFetcherDiscoverSoftwareVersion(t *testing.T) {
+	link21 := [2]string{rel21, "https://" + testHost + "/nodeinfo/2.1"}
+
+	tests := []struct {
+		name       string
+		rawVersion string
+		want       nodeinfo.Discovery
+	}{
+		{
+			name:       "Lemmy 1.0 beta version is trimmed",
+			rawVersion: `"  1.0.0-beta.3 "`,
+			want:       nodeinfo.Discovery{SoftwareName: "lemmy", Platform: "lemmy", SoftwareVersion: "1.0.0-beta.3"},
+		},
+		{
+			name:       "Lemmy 0.19 version",
+			rawVersion: `"0.19.20"`,
+			want:       nodeinfo.Discovery{SoftwareName: "lemmy", Platform: "lemmy", SoftwareVersion: "0.19.20"},
+		},
+		{
+			name:       "a 64-byte version is kept",
+			rawVersion: `"` + strings.Repeat("9", 64) + `"`,
+			want:       nodeinfo.Discovery{SoftwareName: "lemmy", Platform: "lemmy", SoftwareVersion: strings.Repeat("9", 64)},
+		},
+		{
+			name:       "a 65-byte version is unknown",
+			rawVersion: `"` + strings.Repeat("9", 65) + `"`,
+			want:       nodeinfo.Discovery{SoftwareName: "lemmy", Platform: "lemmy", SoftwareVersion: ""},
+		},
+		{
+			name:       "a version with a control character is unknown",
+			rawVersion: `"1.0.0\u0007beta"`,
+			want:       nodeinfo.Discovery{SoftwareName: "lemmy", Platform: "lemmy", SoftwareVersion: ""},
+		},
+		{
+			name:       "an absent version is unknown",
+			rawVersion: "",
+			want:       nodeinfo.Discovery{SoftwareName: "lemmy", Platform: "lemmy", SoftwareVersion: ""},
+		},
+		{
+			name:       "a null version is unknown",
+			rawVersion: "null",
+			want:       nodeinfo.Discovery{SoftwareName: "lemmy", Platform: "lemmy", SoftwareVersion: ""},
+		},
+		{
+			name:       "a number version is unknown",
+			rawVersion: "19",
+			want:       nodeinfo.Discovery{SoftwareName: "lemmy", Platform: "lemmy", SoftwareVersion: ""},
+		},
+		{
+			name:       "a bool version is unknown",
+			rawVersion: "true",
+			want:       nodeinfo.Discovery{SoftwareName: "lemmy", Platform: "lemmy", SoftwareVersion: ""},
+		},
+		{
+			name:       "an object version is unknown",
+			rawVersion: `{"major":1}`,
+			want:       nodeinfo.Discovery{SoftwareName: "lemmy", Platform: "lemmy", SoftwareVersion: ""},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			instance := newFixtureInstance(t, map[string]fixtureDocument{
+				"/.well-known/nodeinfo": {body: wellKnown(link21)},
+				"/nodeinfo/2.1":         {body: nodeinfoDocWithVersion(tt.rawVersion)},
+			})
+			fetcher, err := nodeinfo.NewFetcher(instance.testClient(), testUserAgent)
+			require.NoError(t, err)
+
+			got, err := fetcher.Discover(context.Background(), "https", testHost)
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

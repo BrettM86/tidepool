@@ -1,0 +1,41 @@
+{
+  "actor": "https://lemmy10.test/c/tech",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "id": "https://lemmy10.test/activities/undo/7e1a0c2e-0000-4000-8000-000000000044",
+    "actor": "https://lemmy10.test/u/mod",
+    "to": [
+      "https://lemmy10.test/c/tech",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "object": {
+      "id": "https://lemmy10.test/activities/lock/7e1a0c2e-0000-4000-8000-000000000049",
+      "actor": "https://lemmy10.test/u/mod",
+      "to": [
+        "https://lemmy10.test/c/tech",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "object": "https://lemmy10.test/post/1",
+      "cc": [
+        "https://lemmy10.test/c/tech"
+      ],
+      "type": "Lock",
+      "summary": "A reason for the unlock",
+      "audience": "https://lemmy10.test/c/tech"
+    },
+    "cc": [
+      "https://lemmy10.test/c/tech"
+    ],
+    "type": "Undo",
+    "audience": "https://lemmy10.test/c/tech",
+    "summary": "A reason for the unlock"
+  },
+  "cc": [
+    "https://lemmy10.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy10.test/activities/announce/undo/7e1a0c2e-0000-4000-8000-000000000144"
+}

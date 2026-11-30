@@ -16,14 +16,18 @@ import (
 // Bridged community removal. A Coves `!takedown` label on the bare DID of a
 // bridged community (a communities row with that DID) removes the community:
 // in the label's transaction the applier records the removal, with the
-// community's follow state and provenance at that moment, and sets the follow
-// state to none; once the transaction commits it sends Undo{Follow}. The
+// community's follow state and provenance at that moment. A community whose
+// Follow may hold a membership (pending, accepted, or gave_up: the final
+// Follow may have reached the peer although its Accept did not reach us) is
+// set to none, and once the transaction commits it is sent Undo{Follow}; a
+// none or rejected one is left as it is. The
 // community's row and its records stay. While the removal stands no follow path follows it (subscribe, the
 // follow-list sweep, the follow retrier, backfill: see
 // store.CommunityRemovals).
 //
 // The negation (or the label's lapse) clears the removal, and follows the
-// community again when it was followed (accepted or pending) at the removal
+// community again when it was followed (accepted or pending) at the removal;
+// one gave_up at the removal is not followed again, as its retries ran out
 // and the way it was followed still wants it: a manual subscribe always does,
 // a follow-list or instance entry only while the current follow list desires
 // the community. The negation records the community pending with no send time
@@ -106,7 +110,13 @@ func (c communityLabelApplier) remove(ctx context.Context, tx *sql.Tx, l labels.
 	}); err != nil {
 		return err
 	}
-	if community.FollowState == store.FollowStateNone {
+	// A none or rejected community holds no membership to withdraw, so the
+	// removal writes no state and owes no Undo{Follow}, and a rejected state
+	// stays for the operator to see. A gave_up one may: its final Follow can
+	// have reached the peer with the Accept lost or queued, so it is set to
+	// none (clearing the Follow a late Accept would match) and owed the
+	// Undo{Follow}, as a pending one is.
+	if !mayHoldMembership(community.FollowState) {
 		return nil
 	}
 	if err := store.SetFollowStateTx(ctx, tx, community.APGroupID, store.FollowStateNone); err != nil {
@@ -146,7 +156,9 @@ func (c communityLabelApplier) remove(ctx context.Context, tx *sql.Tx, l labels.
 }
 
 // restore clears the removal of the community with did and follows it again
-// when it is still wanted.
+// when it is still wanted. A community the removal found gave_up and left none
+// is recorded gave_up again, with no Follow outstanding, and is not followed
+// again.
 //
 // An Undo{Follow} the removal still owes stays recorded. When the community is
 // followed again it is pending here, and the follow retrier, which sends both
@@ -173,7 +185,27 @@ func (c communityLabelApplier) restore(ctx context.Context, tx *sql.Tx, did stri
 	if err := store.MarkCommunityReconcilePendingTx(ctx, tx, community.DID); err != nil {
 		return err
 	}
-	if removal.FollowStateAtRemoval == store.FollowStateNone || community.FollowState != store.FollowStateNone {
+	// A community the removal found unfollowed or rejected had no follow for
+	// the removal to take away, and one it found gave_up had spent its retry
+	// budget, so the negation follows none of them again: the operator's
+	// subscribe follows a gave_up community again. A gave_up community still
+	// none is recorded gave_up again, so the follow list reconciler treats it
+	// as tracked and does not subscribe it with a fresh budget. The removal's
+	// none cleared its follow_activity_id and SetFollowStateTx keeps that
+	// clear: no Follow is outstanding, so a late Accept of the Follow the
+	// Undo{Follow} withdrew does not match it.
+	if community.FollowState != store.FollowStateNone {
+		return nil
+	}
+	if removal.FollowStateAtRemoval == store.FollowStateGaveUp {
+		if err := store.SetFollowStateTx(ctx, tx, community.APGroupID, store.FollowStateGaveUp); err != nil {
+			return err
+		}
+		c.admin.logger.Info("community removal negated: recorded gave_up again, not followed again",
+			"community", community.APGroupID, "did", community.DID)
+		return nil
+	}
+	if !followedForRemoval(removal.FollowStateAtRemoval) {
 		return nil
 	}
 	if !c.stillWanted(community, removal.ProvenanceAtRemoval) {
@@ -187,6 +219,21 @@ func (c communityLabelApplier) restore(ctx context.Context, tx *sql.Tx, did stri
 	c.admin.logger.Info("community removal negated: Follow owed, sent by the follow retrier",
 		"community", community.APGroupID, "did", community.DID)
 	return nil
+}
+
+// followedForRemoval reports whether a community in state is followed, so a
+// removal's negation follows it again: pending or accepted. none, rejected and
+// gave_up are not.
+func followedForRemoval(state store.FollowState) bool {
+	return state == store.FollowStatePending || state == store.FollowStateAccepted
+}
+
+// mayHoldMembership reports whether a community in state may hold a
+// membership at the peer that a removal withdraws with Undo{Follow}: pending,
+// accepted or gave_up (whose final Follow may have reached the peer). none
+// and rejected do not.
+func mayHoldMembership(state store.FollowState) bool {
+	return followedForRemoval(state) || state == store.FollowStateGaveUp
 }
 
 // stillWanted reports whether the path that followed the community still

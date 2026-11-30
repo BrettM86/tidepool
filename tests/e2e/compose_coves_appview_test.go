@@ -90,6 +90,10 @@ func TestComposeCovesAppView_HandleWellKnownHostsCoverStackHandles(t *testing.T)
 		// Native PDS handles: PDS_SERVICE_HANDLE_DOMAINS is .pds.test
 		// (native-alice.pds.test, created by pds-bootstrap).
 		".pds.test": "localhost:3001",
+		// Native-space PDS handles <label>.coves-users.test (the pylova
+		// lane's 8-character persona): PDS_SERVICE_HANDLE_DOMAINS gains
+		// .coves-users.test, and the reference PDS answers for them too.
+		".coves-users.test": "localhost:3001",
 	}
 
 	composePath := filepath.Join("..", "..", "docker-compose.e2e.yml")

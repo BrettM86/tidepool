@@ -50,10 +50,21 @@ func (r *postgresCommunityBans) Ban(ctx context.Context, ban CommunityBan) (canc
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// banned_at is preserved on conflict: a re-delivered Block is the same ban
-	// arriving twice, not a new one. Everything the moderator can CHANGE by
-	// re-issuing (the expiry, the reason, whether content goes) is taken from
-	// the new activity — with ONE exception, which is the WHERE clause below.
+	// banned_at is when the ban NOW IN FORCE was recorded, so every write that
+	// passes the WHERE clause below resets it to now(): an in-force Block (a
+	// re-ban, or the same Block redelivered under a new activity id; the row
+	// holds nothing that tells those apart) and a Block over a lapsed row (lapsed
+	// rows are never deleted, so a re-ban months later lands here). Lift's clause
+	// 4 compares an unban moment with banned_at; kept at the first insert, an
+	// unban of the EARLIER ban, delayed past the re-ban, would lift the re-ban. A
+	// redelivered Block therefore fails closed: a genuine unban generated before
+	// it arrived is refused loudly rather than a re-ban lifted silently. A lapsed
+	// Block over a lapsed row resets it too; neither is in force, Lift's clause 3
+	// lifts such a row whatever banned_at says, and ListInForce does not list it.
+	// The guarded refusal (a lapsed Block over a ban in force) writes nothing, so
+	// it keeps banned_at. Everything else the moderator can CHANGE by re-issuing
+	// (the expiry, the reason, whether content goes) is taken from the new
+	// activity — with ONE exception, which is the WHERE clause below.
 	//
 	// A BAN THAT IS OVER MAY NOT WEAKEN ONE THAT IS IN FORCE. Without that
 	// clause the row is last-writer-wins, and the last writer is not the last
@@ -90,6 +101,7 @@ func (r *postgresCommunityBans) Ban(ctx context.Context, ban CommunityBan) (canc
 			expires_at = EXCLUDED.expires_at,
 			reason = EXCLUDED.reason,
 			remove_data = EXCLUDED.remove_data,
+			banned_at = now(),
 			updated_at = now()
 		WHERE EXCLUDED.expires_at IS NULL
 		   OR EXCLUDED.expires_at > now()
@@ -133,10 +145,10 @@ func (r *postgresCommunityBans) Ban(ctx context.Context, ban CommunityBan) (canc
 }
 
 func (r *postgresCommunityBans) Lift(ctx context.Context, communityDID, subjectDID string,
-	undoneExpiry *time.Time) (lifted, retained bool, err error) {
+	undoneExpiry *time.Time) (lifted bool, retained *RetainedBan, err error) {
 
 	if communityDID == "" || subjectDID == "" {
-		return false, false, errors.NewValidationError("ban", "community_did and subject_did must not be empty")
+		return false, nil, errors.NewValidationError("ban", "community_did and subject_did must not be empty")
 	}
 	// The row is DELETED rather than marked lifted. A ban is current state, not
 	// a log — the admissions ledger already records what happened to each post —
@@ -171,25 +183,66 @@ func (r *postgresCommunityBans) Lift(ctx context.Context, communityDID, subjectD
 	// replay, so it still lifts whatever stands. Closing that needs state this
 	// table does not hold (the activity id of the ban in force, or the moment the
 	// Undo was first seen); it is not inferable from the row.
+	//
+	// CLAUSE 4: PieFed and PyLova do not name the reversed ban's expiry. Their
+	// unban sends Undo{Block} whose endTime and expires are the MOMENT OF THE
+	// UNBAN (piefed app/community/routes.py:1735-1736 expiry=utcnow(), written
+	// by app/shared/tasks/blocks.py:114-131; pylova community/routes.py:1684-1685),
+	// which every permanent or still-running ban outlives, so clauses 1-3 alone
+	// refused every such unban. An undoneExpiry in the past (<= now()) and not
+	// before the ban now in force was recorded (>= banned_at, which Ban() resets
+	// on every write it lets through) is an unban issued after this ban landed,
+	// so it lifts this ban. An unban of an EARLIER ban, replayed or delayed past
+	// a re-ban, names a moment before the re-ban's banned_at and is refused,
+	// whether the re-ban inserted a new row or upserted the old one. Residuals,
+	// each with no tolerance window:
+	//   (a) an unban generated before Tidepool recorded the ban now in force is
+	//       refused loudly, as before: the ban's delivery delayed past the unban,
+	//       the same Block redelivered under a new activity id after the unban
+	//       was generated (the row cannot tell that from a re-ban, so it fails
+	//       closed), or the peer's clock behind ours by more than the
+	//       ban-to-unban gap;
+	//   (b) a Lemmy Undo of a timed ban, replayed or delayed until after that
+	//       ban's own expiry, over a re-ban recorded before that expiry, lifts
+	//       the re-ban: the expiry reads as an unban moment after the re-ban;
+	//   (c) a peer clock ahead of ours by more than delivery latency puts the
+	//       unban moment after now(), refused loudly.
+	//
+	// The standing CTE reads the row from the statement's snapshot, before the
+	// DELETE, so a refusal reports the very ban and clock it was judged on.
+	var standing bool
+	var standingExpiresAt, standingBannedAt sql.NullTime
+	var judgedAt time.Time
 	if err := r.db.QueryRowContext(ctx, `
 		WITH standing AS (
-			SELECT 1 FROM community_bans
+			SELECT expires_at, banned_at FROM community_bans
 			 WHERE community_did = $1 AND subject_did = $2
 		), gone AS (
 			DELETE FROM community_bans
 			 WHERE community_did = $1 AND subject_did = $2
 			   AND ($3::timestamptz IS NULL
 			        OR (expires_at IS NOT NULL AND expires_at <= $3::timestamptz)
-			        OR NOT (expires_at IS NULL OR expires_at > now()))
+			        OR NOT (expires_at IS NULL OR expires_at > now())
+			        OR ($3::timestamptz <= now() AND $3::timestamptz >= banned_at))
 			RETURNING 1
 		)
-		SELECT EXISTS (SELECT 1 FROM gone), EXISTS (SELECT 1 FROM standing)`,
-		communityDID, subjectDID, undoneExpiry).Scan(&lifted, &retained); err != nil {
-		return false, false, fmt.Errorf("lift ban on %q in %q: %w", subjectDID, communityDID, err)
+		SELECT EXISTS (SELECT 1 FROM gone), EXISTS (SELECT 1 FROM standing),
+		       (SELECT expires_at FROM standing), (SELECT banned_at FROM standing), now()`,
+		communityDID, subjectDID, undoneExpiry).Scan(
+		&lifted, &standing, &standingExpiresAt, &standingBannedAt, &judgedAt); err != nil {
+		return false, nil, fmt.Errorf("lift ban on %q in %q: %w", subjectDID, communityDID, err)
 	}
 	// retained is "a ban was there and is STILL there" — a refusal, not a
 	// no-op — and the caller has to be able to say which of the two happened.
-	return lifted, retained && !lifted, nil
+	if !standing || lifted {
+		return lifted, nil, nil
+	}
+	retained = &RetainedBan{BannedAt: standingBannedAt.Time, JudgedAt: judgedAt}
+	if standingExpiresAt.Valid {
+		when := standingExpiresAt.Time
+		retained.ExpiresAt = &when
+	}
+	return false, retained, nil
 }
 
 func (r *postgresCommunityBans) Standing(ctx context.Context, communityDID, subjectDID string) (bool, error) {

@@ -192,22 +192,22 @@ func pauseAppView(t *testing.T) (unpause func()) {
 // gallery image is placed by an #image facet reaches Lemmy with the image's
 // proxy URL at the facet's position, and that URL serves the image.
 func TestNativeImage_InlinePlacementFederatesProxyURL(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 
-	owner := h.registerUser(t, h.uniqueName(t, "imgp_own"))
+	owner := h.peer.RegisterUser(t, h.uniqueName(t, "imgp_own"))
 	name := h.uniqueName(t, "imgp_comm")
-	community := owner.createCommunity(t, name, "image placement "+name)
-	sub := h.subscribeCommunity(t, "!"+name+"@lemmy")
+	community := owner.CreateCommunity(t, name, "image placement "+name)
+	sub := h.subscribeCommunity(t, "!"+name+"@"+h.peer.Host(t))
 	if sub.DID == "" {
 		t.Fatalf("subscribed %s but the bridge reported no community DID: %+v", name, sub)
 	}
 	h.awaitAppViewCommunityIndexed(t, sub.DID)
 
-	pds := &pdsClient{http: h.http}
-	if err := pds.createSession(nativeHandle, nativePassword); err != nil {
-		t.Fatalf("createSession as the native bootstrap account %q at %s: %v", nativeHandle, pdsURL(), err)
-	}
+	pds, _ := newNativeAccount(t, h, "imgin")
 	blob, cid := h.uploadUniqueImage(t, pds, "inline placement")
 
 	post := createImagePlacementPost(t, pds, h.suffix, sub.DID, blob)
@@ -246,6 +246,9 @@ func TestNativeImage_InlinePlacementFederatesProxyURL(t *testing.T) {
 // Lemmy has no such post; once the AppView runs again and serves the image,
 // the post arrives with the image placed.
 func TestNativeImage_GateHoldsDeliveryUntilProxyServes(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	// holdWindow is how long Lemmy must stay without the post once the park
 	// is observed; holdDeadline caps it from post creation, well under the
 	// gate's 2-minute budget, after which the bridge delivers anyway.
@@ -257,19 +260,16 @@ func TestNativeImage_GateHoldsDeliveryUntilProxyServes(t *testing.T) {
 
 	h := newHarness(t)
 
-	owner := h.registerUser(t, h.uniqueName(t, "imgg_own"))
+	owner := h.peer.RegisterUser(t, h.uniqueName(t, "imgg_own"))
 	name := h.uniqueName(t, "imgg_comm")
-	community := owner.createCommunity(t, name, "image gate "+name)
-	sub := h.subscribeCommunity(t, "!"+name+"@lemmy")
+	community := owner.CreateCommunity(t, name, "image gate "+name)
+	sub := h.subscribeCommunity(t, "!"+name+"@"+h.peer.Host(t))
 	if sub.DID == "" {
 		t.Fatalf("subscribed %s but the bridge reported no community DID: %+v", name, sub)
 	}
 	h.awaitAppViewCommunityIndexed(t, sub.DID)
 
-	pds := &pdsClient{http: h.http}
-	if err := pds.createSession(nativeHandle, nativePassword); err != nil {
-		t.Fatalf("createSession as the native bootstrap account %q at %s: %v", nativeHandle, pdsURL(), err)
-	}
+	pds, _ := newNativeAccount(t, h, "imggt")
 	blob, cid := h.uploadUniqueImage(t, pds, "gate hold")
 	db := openTidepoolDB(t)
 
@@ -290,7 +290,7 @@ func TestNativeImage_GateHoldsDeliveryUntilProxyServes(t *testing.T) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for time.Now().Before(holdEnd) {
-		_, found, err := h.lemmyPostBody(community.ID, post.title)
+		_, found, err := h.peer.ReadPost(community.ID, post.title)
 		if err != nil {
 			t.Fatalf("read Lemmy community %d while the AppView is paused: %v", community.ID, err)
 		}

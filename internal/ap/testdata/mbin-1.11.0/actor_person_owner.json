@@ -1,0 +1,28 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/u/owner",
+  "type": "Person",
+  "name": "owner",
+  "preferredUsername": "owner",
+  "inbox": "https://mbin.test/u/owner/inbox",
+  "outbox": "https://mbin.test/u/owner/outbox",
+  "url": "https://mbin.test/u/owner",
+  "manuallyApprovesFollowers": false,
+  "discoverable": true,
+  "indexable": true,
+  "published": "2026-09-20T10:00:00+00:00",
+  "following": "https://mbin.test/u/owner/following",
+  "followers": "https://mbin.test/u/owner/followers",
+  "publicKey": {
+    "id": "https://mbin.test/u/owner#main-key",
+    "owner": "https://mbin.test/u/owner",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+  },
+  "endpoints": {
+    "sharedInbox": "https://mbin.test/f/inbox"
+  }
+}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -335,8 +336,8 @@ func newHarnessWithClientMediaCap(t *testing.T, repoOptions []repo.Option, clien
 	h.m, h.manager = m, manager
 	h.objects, h.actors, h.communities, h.minter = objects, actors, communities, minter
 	h.scrubbed = scrubbed
-	// Nodeinfo fixtures are per Host, but mux patterns are path-only: one
-	// dispatcher serves both nodeinfo paths and 404s hosts with no fixture.
+	// Nodeinfo fixtures are per Host: one path-only dispatcher serves both
+	// nodeinfo paths and 404s hosts with no fixture.
 	nodeInfoDispatch := func(w http.ResponseWriter, r *http.Request) {
 		h.nodeInfoMu.Lock()
 		handler, ok := h.nodeInfo[r.Host]
@@ -349,6 +350,9 @@ func newHarnessWithClientMediaCap(t *testing.T, repoOptions []repo.Option, clien
 	}
 	mux.HandleFunc("/.well-known/nodeinfo", nodeInfoDispatch)
 	mux.HandleFunc(nodeInfoDocumentPath, nodeInfoDispatch)
+	// Schema 2.0 documents, for listings that link 2.0 (PyLova lists it
+	// first, pylova app/activitypub/routes.py:155-161).
+	mux.HandleFunc("/nodeinfo/2.0", nodeInfoDispatch)
 	// Every pictrs-style image path serves fixed bytes by extension.
 	mux.HandleFunc("/pictrs/image/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, ".jpeg") || strings.HasSuffix(r.URL.Path, ".jpg") {
@@ -378,10 +382,23 @@ func (h *harness) serveObject(path string, obj map[string]any) {
 	h.serveJSON(path, body)
 }
 
+// serveJSON serves body at path on any host; serving a path twice panics
+// in ServeMux.
 func (h *harness) serveJSON(path string, body []byte) {
-	h.mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
+	h.serveJSONKey(path, body)
+}
+
+// serveJSONKey serves body at the mux pattern "GET "+key, where key is a
+// path or host+path, counting hits under key.
+func (h *harness) serveJSONKey(key string, body []byte) {
+	h.hitsMu.Lock()
+	if _, ok := h.hits[key]; !ok {
+		h.hits[key] = 0 // marks key served for serveJSONIRI's duplicate check
+	}
+	h.hitsMu.Unlock()
+	h.mux.HandleFunc("GET "+key, func(w http.ResponseWriter, r *http.Request) {
 		h.hitsMu.Lock()
-		h.hits[path]++
+		h.hits[key]++
 		h.hitsMu.Unlock()
 		w.Header().Set("Content-Type", ap.ContentTypeActivityJSON)
 		_, _ = w.Write(body)
@@ -397,24 +414,24 @@ func (h *harness) hitCount(path string) int {
 }
 
 // nodeInfoDocumentPath is where nodeinfo fixtures serve the linked
-// schema-2.0 document.
-const nodeInfoDocumentPath = "/nodeinfo/2.0"
+// schema-2.1 document.
+const nodeInfoDocumentPath = "/nodeinfo/2.1"
 
-// nodeInfoFixture answers nodeinfo discovery the way a Lemmy instance
-// does: the well-known listing links a 2.0 document naming software.
-func nodeInfoFixture(software string) http.Handler {
+// nodeInfoFixture answers nodeinfo discovery: the well-known listing links
+// a schema-2.1 document naming software, version and repository.
+func nodeInfoFixture(software, version, repository string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/.well-known/nodeinfo":
 			_ = json.NewEncoder(w).Encode(map[string]any{"links": []any{map[string]any{
-				"rel":  "http://nodeinfo.diaspora.software/ns/schema/2.0",
+				"rel":  "http://nodeinfo.diaspora.software/ns/schema/2.1",
 				"href": "https://" + r.Host + nodeInfoDocumentPath,
 			}}})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"version":   "2.0",
-				"software":  map[string]any{"name": software, "version": "0.19.0"},
+				"version":   "2.1",
+				"software":  map[string]any{"name": software, "version": version, "repository": repository},
 				"protocols": []any{"activitypub"},
 			})
 		}
@@ -424,7 +441,7 @@ func nodeInfoFixture(software string) http.Handler {
 // serveNodeInfo makes host answer nodeinfo discovery with software,
 // replacing any earlier nodeinfo fixture for host.
 func (h *harness) serveNodeInfo(host, software string) {
-	h.serveNodeInfoHandler(host, nodeInfoFixture(software))
+	h.serveNodeInfoHandler(host, nodeInfoFixture(software, "0.19.0", ""))
 }
 
 // serveNodeInfoHandler routes both nodeinfo paths for host to handler.
@@ -511,6 +528,28 @@ func note(id, author, inReplyTo, markdown, published string) map[string]any {
 	}
 }
 
+// TestMaterializePostOriginNodeInfoUnreadable: a post whose origin host
+// answers its nodeinfo with 404 is still bridged, and its federatedFrom
+// carries no platform: the label is unknown, so it is omitted (Q5).
+func TestMaterializePostOriginNodeInfoUnreadable(t *testing.T) {
+	h := newHarness(t)
+	h.serveLemmyWorldFixtures()
+	ctx := context.Background()
+
+	res, err := h.m.MaterializePost(ctx, loadFixtureObject(t, "page_lemmy_world.json"), groupID)
+	require.NoError(t, err)
+	require.False(t, res.NoOp)
+
+	mapping, err := h.objects.GetByAPID(ctx, pageID)
+	require.NoError(t, err)
+	record, _, err := h.manager.GetRecord(ctx, mapping.DID, CollectionPostV2, mapping.RKey)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{
+		"apId":     "https://lemmy.world/post/49131386",
+		"instance": "lemmy.world",
+	}, record["federatedFrom"], "lemmy.world has no nodeinfo fixture, so the harness answers 404")
+}
+
 func (h *harness) firehoseEvents() []*repo.Event {
 	h.t.Helper()
 	events, err := h.manager.ListEvents(context.Background(), 0, 1000)
@@ -537,6 +576,7 @@ func countMappings(t *testing.T, h *harness, apID string) int {
 func TestMaterializePostEndToEnd(t *testing.T) {
 	h := newHarness(t)
 	h.serveLemmyWorldFixtures()
+	h.serveNodeInfo("lemmy.world", "lemmy")
 	ctx := context.Background()
 
 	res, err := h.m.MaterializePost(ctx, loadFixtureObject(t, "page_lemmy_world.json"), groupID)
@@ -787,4 +827,43 @@ func TestPublicOnlyAudienceFallsBackToAddressing(t *testing.T) {
 		assert.Equal(t, testDIDFor("technology", "lemmy.world"), record["community"],
 			"the post names the community found in `to`, not the public collection")
 	}
+}
+
+// iriKey is the host+path key of a full IRI (scheme ignored); the mux
+// matches it as a host pattern, which beats any path-only pattern. IRIs the
+// mux would misroute fail the test: ServeMux strips the port from r.Host,
+// ignores the query and fragment, treats a trailing slash as a subtree and
+// "{" as a wildcard.
+func (h *harness) iriKey(iri string) string {
+	h.t.Helper()
+	parsed, err := url.Parse(iri)
+	if err != nil || parsed.Host == "" || parsed.Path == "" {
+		h.t.Fatalf("harness IRI %q needs a host and a path (err: %v)", iri, err)
+	}
+	if parsed.Port() != "" || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		strings.HasSuffix(parsed.Path, "/") || strings.ContainsAny(parsed.Path, "{}") {
+		h.t.Fatalf("harness IRI %q must have no port, query, fragment, trailing slash or braces", iri)
+	}
+	return parsed.Host + parsed.Path
+}
+
+// serveJSONIRI serves body at the full IRI only; serving one IRI twice
+// fails the test.
+func (h *harness) serveJSONIRI(iri string, body []byte) {
+	h.t.Helper()
+	key := h.iriKey(iri)
+	h.hitsMu.Lock()
+	_, registered := h.hits[key]
+	h.hitsMu.Unlock()
+	if registered {
+		h.t.Fatalf("harness IRI %s is already served", iri)
+	}
+	h.serveJSONKey(key, body)
+}
+
+func (h *harness) serveObjectIRI(iri string, obj map[string]any) {
+	h.t.Helper()
+	body, err := json.Marshal(obj)
+	require.NoError(h.t, err)
+	h.serveJSONIRI(iri, body)
 }

@@ -53,12 +53,47 @@ func (m *Materializer) ensureActor(ctx context.Context, actorRef *ap.Object, for
 	stored, err := m.actors.GetByAPActorID(ctx, apID)
 	switch {
 	case err == nil:
-		return m.ensureKnownActor(ctx, stored, actorRef, force)
+		actor, document, err := m.ensureKnownActor(ctx, stored, actorRef, force)
+		if err != nil {
+			return nil, err
+		}
+		if err := m.recordActorPathPostingPolicy(ctx, actor, document); err != nil {
+			return nil, err
+		}
+		return actor, nil
 	case errors.IsNotFound(err):
-		return m.bridgeNewActor(ctx, actorRef, store.ActorTypePerson, force, force)
+		actor, document, err := m.bridgeNewActor(ctx, actorRef, store.ActorTypePerson, force, force)
+		if err != nil {
+			return nil, err
+		}
+		if err := m.recordActorPathPostingPolicy(ctx, actor, document); err != nil {
+			return nil, err
+		}
+		return actor, nil
 	default:
 		return nil, fmt.Errorf("materialize: look up actor %s: %w", apID, err)
 	}
+}
+
+// recordActorPathPostingPolicy records the posting policy of a Group that
+// ensureActor materialized from document (one reached as an attributedTo
+// reference, or refreshed through RefreshActor), when its communities row
+// exists. Without a row there is nothing to record: ensureCommunity fetches
+// the Group again when it inserts the row. document is nil when no document
+// was read.
+func (m *Materializer) recordActorPathPostingPolicy(ctx context.Context, actor *store.BridgedActor, document *ap.Object) error {
+	if document == nil || actor.ActorType != store.ActorTypeGroup {
+		return nil
+	}
+	community, err := m.communities.GetByAPGroupID(ctx, actor.APActorID)
+	if errors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		err = fmt.Errorf("materialize: look up community %s: %w", actor.APActorID, err)
+		return m.markProfileStaleAfter(ctx, actor.APActorID, err)
+	}
+	return m.recordPostingPolicy(ctx, community, document)
 }
 
 // ensureKnownActor applies consent and freshness policy to an actor we have
@@ -75,14 +110,17 @@ func (m *Materializer) ensureActor(ctx context.Context, actorRef *ap.Object, for
 // are rare, so the fresh OK path still costs no extra read. This relies on
 // every OK-path MarkProfileSynced following a profile commit: a call site that
 // stamps an OK row without one would reopen stranded rows.
-func (m *Materializer) ensureKnownActor(ctx context.Context, stored *store.BridgedActor, actorRef *ap.Object, force bool) (*store.BridgedActor, error) {
-	actor, _, err := m.ensureKnownActorDoc(ctx, stored, actorRef, force, force)
-	return actor, err
+//
+// The returned document is the one the profile was rematerialized from, nil
+// when none was read (a TTL-fresh hit) or on error, so ensureCommunity can
+// record a Group's posting policy and sensitive flag without fetching it a
+// second time.
+func (m *Materializer) ensureKnownActor(ctx context.Context, stored *store.BridgedActor, actorRef *ap.Object, force bool) (*store.BridgedActor, *ap.Object, error) {
+	return m.ensureKnownActorDoc(ctx, stored, actorRef, force, force)
 }
 
-// ensureKnownActorDoc is ensureKnownActor that also returns the document the
-// profile was rematerialized from, nil when none was read (a fresh profile).
-// allowEmbedded says actorRef may stand in for that document.
+// ensureKnownActorDoc is ensureKnownActor with allowEmbedded apart from force:
+// allowEmbedded says actorRef may stand in for the fetched document.
 func (m *Materializer) ensureKnownActorDoc(ctx context.Context, stored *store.BridgedActor, actorRef *ap.Object, force, allowEmbedded bool) (*store.BridgedActor, *ap.Object, error) {
 	if stored.ProfileSyncedAt == nil || stored.ConsentState != store.ConsentStateOK {
 		if existing, err := m.objects.GetByAPID(ctx, stored.APActorID); err == nil {
@@ -120,7 +158,7 @@ func (m *Materializer) ensureKnownActorDoc(ctx context.Context, stored *store.Br
 		}
 		m.logger.Info("actor removed nobridge marker; bridging restored", "ap_actor_id", stored.APActorID)
 		stored.ConsentState = store.ConsentStateOK
-		return m.rematerializeProfileDoc(ctx, stored, doc)
+		return m.rematerializeProfileWithDocument(ctx, stored, doc)
 	case store.ConsentStateOK:
 		if !force && m.profileFresh(stored) {
 			return stored, nil, nil
@@ -153,7 +191,7 @@ func (m *Materializer) ensureKnownActorDoc(ctx context.Context, stored *store.Br
 				"ap_actor_id", stored.APActorID)
 			return nil, nil, skip(stored.APActorID, "actor opted out (#nobridge/#nobot)")
 		}
-		return m.rematerializeProfileDoc(ctx, stored, doc)
+		return m.rematerializeProfileWithDocument(ctx, stored, doc)
 	default:
 		return nil, nil, fmt.Errorf("materialize: actor %s has invalid consent state %q",
 			stored.APActorID, stored.ConsentState)
@@ -167,10 +205,12 @@ func (m *Materializer) ensureKnownActorDoc(ctx context.Context, stored *store.Br
 // caller's own refresh flag, the one that goes to ensureKnownActor when the
 // actor turns out to have a row. They differ for a group, whose caller passes a
 // document it fetched itself: usable to mint from, but read before any wait.
-func (m *Materializer) bridgeNewActor(ctx context.Context, actorRef *ap.Object, actorType store.ActorType, allowEmbedded, force bool) (*store.BridgedActor, error) {
+// Like ensureKnownActor it returns the document the profile was materialized
+// from, nil when none was.
+func (m *Materializer) bridgeNewActor(ctx context.Context, actorRef *ap.Object, actorType store.ActorType, allowEmbedded, force bool) (*store.BridgedActor, *ap.Object, error) {
 	doc, err := m.actorDoc(ctx, actorRef, allowEmbedded)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if doc.Type == ap.TypeGroup {
 		// A Group can reach this path through attributedTo references too;
@@ -182,20 +222,20 @@ func (m *Materializer) bridgeNewActor(ctx context.Context, actorRef *ap.Object, 
 		// Never mint for an opted-out actor: no DID, no row, content dropped.
 		m.logger.Info("actor opted out (#nobridge/#nobot); not bridging",
 			"ap_actor_id", doc.ID, "actor_type", string(actorType))
-		return nil, skip(doc.ID, "actor opted out (#nobridge/#nobot)")
+		return nil, nil, skip(doc.ID, "actor opted out (#nobridge/#nobot)")
 	}
 	if doc.PreferredUsername == "" {
-		return nil, skip(doc.ID, "actor has no preferredUsername (cannot derive a handle)")
+		return nil, nil, skip(doc.ID, "actor has no preferredUsername (cannot derive a handle)")
 	}
 	if strings.ContainsRune(doc.PreferredUsername, 0) {
 		// Refused before minting: the name is stored exactly as received and
 		// Postgres TEXT cannot hold NUL, so the upsert would fail after the PLC
 		// operation and every retry would orphan another DID.
-		return nil, skip(doc.ID, "actor preferredUsername contains a NUL byte")
+		return nil, nil, skip(doc.ID, "actor preferredUsername contains a NUL byte")
 	}
 	instance := doc.Host()
 	if instance == "" {
-		return nil, skip(doc.ID, "actor id has no parseable host")
+		return nil, nil, skip(doc.ID, "actor id has no parseable host")
 	}
 	// The fetched document names its own id, bound only to the fetch
 	// authority, so an origin can answer with a Person whose id is one of its
@@ -212,16 +252,16 @@ func (m *Materializer) bridgeNewActor(ctx context.Context, actorRef *ap.Object, 
 			// ensureKnownActor, so a row stranded on that id is healed here.
 			if !isProfileCollection(existing.Collection) {
 				if row, err := m.actors.GetByAPActorID(ctx, doc.ID); err == nil {
-					return nil, m.healStrandedActorRow(ctx, row, existing.Collection)
+					return nil, nil, m.healStrandedActorRow(ctx, row, existing.Collection)
 				} else if !errors.IsNotFound(err) {
-					return nil, fmt.Errorf("materialize: look up actor %s: %w", doc.ID, err)
+					return nil, nil, fmt.Errorf("materialize: look up actor %s: %w", doc.ID, err)
 				}
 			}
-			return nil, skip(doc.ID, fmt.Sprintf(
+			return nil, nil, skip(doc.ID, fmt.Sprintf(
 				"id already maps a %s record; refusing to bridge it as an actor", existing.Collection))
 		}
 	} else if !errors.IsNotFound(err) {
-		return nil, fmt.Errorf("materialize: check mapping for actor %s: %w", doc.ID, err)
+		return nil, nil, fmt.Errorf("materialize: check mapping for actor %s: %w", doc.ID, err)
 	}
 	// The same binding lets an unseen alias IRI answer with an already-bridged
 	// actor's id. That id has its row, so minting would only orphan a DID, and
@@ -232,22 +272,22 @@ func (m *Materializer) bridgeNewActor(ctx context.Context, actorRef *ap.Object, 
 	// but the alias's own document binds the two.
 	if doc.ID != actorRef.ID {
 		if _, err := m.actors.GetByAPActorID(ctx, doc.ID); err == nil {
-			return nil, skip(actorRef.ID, fmt.Sprintf(
+			return nil, nil, skip(actorRef.ID, fmt.Sprintf(
 				"actor document names already-bridged actor %s; refusing to bridge an alias over it", doc.ID))
 		} else if !errors.IsNotFound(err) {
-			return nil, fmt.Errorf("materialize: look up actor %s: %w", doc.ID, err)
+			return nil, nil, fmt.Errorf("materialize: look up actor %s: %w", doc.ID, err)
 		}
 	}
 
 	stored, inserted, err := m.mintAndUpsert(ctx, doc, actorType, instance)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !inserted && doc.ID != actorRef.ID {
 		// The alias check above lost a race: doc.ID's row landed after it. The
 		// winner is that actor, not a concurrent bridge of this one, and
 		// reusing it would rewrite its profile from the alias's document.
-		return nil, skip(actorRef.ID, fmt.Sprintf(
+		return nil, nil, skip(actorRef.ID, fmt.Sprintf(
 			"actor document names already-bridged actor %s; refusing to bridge an alias over it", doc.ID))
 	}
 	if !inserted {
@@ -265,12 +305,15 @@ func (m *Materializer) bridgeNewActor(ctx context.Context, actorRef *ap.Object, 
 		// cancellation, so a cancelled delivery does not leave the row.
 		// A row already gone (healed concurrently) is the same outcome.
 		if delErr := m.removeActorRow(ctx, stored.APActorID, stored.DID); delErr != nil && !errors.IsNotFound(delErr) {
-			return nil, fmt.Errorf("materialize: remove bridged actor %s after refused profile commit: %w", stored.APActorID, delErr)
+			return nil, nil, fmt.Errorf("materialize: remove bridged actor %s after refused profile commit: %w", stored.APActorID, delErr)
 		}
 		m.logger.Error("profile commit refused because the id is mapped as content; removed the just-inserted bridged actor row (freshly minted DID is orphaned on the PLC directory)",
 			"ap_actor_id", stored.APActorID, "orphaned_did", stored.DID)
 	}
-	return profiled, err
+	if err != nil {
+		return nil, nil, err
+	}
+	return profiled, doc, nil
 }
 
 // errActorBridgedDuringMint aborts a mint whose actor gained a row after the
@@ -372,6 +415,16 @@ func (m *Materializer) mintAndUpsert(ctx context.Context, doc *ap.Object, actorT
 	}
 }
 
+// rematerializeProfileWithDocument is rematerializeProfile handing doc back
+// with the row, for ensureKnownActor's callers; doc is nil on error.
+func (m *Materializer) rematerializeProfileWithDocument(ctx context.Context, stored *store.BridgedActor, doc *ap.Object) (*store.BridgedActor, *ap.Object, error) {
+	profiled, err := m.rematerializeProfile(ctx, stored, doc)
+	if err != nil {
+		return nil, nil, err
+	}
+	return profiled, doc, nil
+}
+
 // rematerializeProfile writes the actor's profile record (rkey "self"),
 // refreshes the mapping, and stamps profile_synced_at. Idempotent: an
 // unchanged profile is a repo-layer no-op.
@@ -405,12 +458,12 @@ func (m *Materializer) rematerializeProfile(ctx context.Context, stored *store.B
 	default:
 		record = m.buildActorProfile(doc, stored.CreatedAt, avatar, banner)
 	}
-	// originSoftware is the origin host's self-reported nodeinfo software,
-	// display only; omitted when none is known. Discovery never fails the
-	// profile write.
+	// originSoftware is the origin host's nodeinfo platform label (the
+	// software name, "pylova" for PyLova), display only; omitted when none
+	// is known. Discovery never fails the profile write.
 	if scheme, host := originSchemeAndHost(doc); host != "" && (scheme == "http" || scheme == "https") {
-		if software := m.software.Software(ctx, scheme, host); software != "" {
-			record["originSoftware"] = software
+		if platform := m.software.Platform(ctx, scheme, host); platform != "" {
+			record["originSoftware"] = platform
 		}
 	}
 	if _, err := m.commitRecord(ctx, stored.DID, collection, ProfileRKey, record, doc, stored.DID, ""); err != nil {
@@ -453,15 +506,6 @@ func (m *Materializer) syncCommunitySensitive(ctx context.Context, apGroupID str
 		return fmt.Errorf("materialize: store sensitive flag for community %s: %w", apGroupID, err)
 	}
 	return nil
-}
-
-// rematerializeProfileDoc is rematerializeProfile that also returns doc.
-func (m *Materializer) rematerializeProfileDoc(ctx context.Context, stored *store.BridgedActor, doc *ap.Object) (*store.BridgedActor, *ap.Object, error) {
-	actor, err := m.rematerializeProfile(ctx, stored, doc)
-	if err != nil {
-		return nil, nil, err
-	}
-	return actor, doc, nil
 }
 
 // storablePreferredUsername is the name MarkProfileSynced records: the
@@ -608,7 +652,9 @@ func (m *Materializer) ensureCommunity(ctx context.Context, groupRef *ap.Object,
 		return nil, errors.NewValidationError("group", "must carry an AP group id")
 	}
 	apID := groupRef.ID
-	// doc is the Group document in hand, if any; its sensitive flag is stored.
+	// doc is the Group document in hand, if any: the one this call
+	// materialized the profile from, or supplied. Only a document in hand
+	// updates the stored posting policy and sensitive flag.
 	var doc *ap.Object
 
 	// The bridged_actors row is the source of truth for consent, keys, and
@@ -624,9 +670,12 @@ func (m *Materializer) ensureCommunity(ctx context.Context, groupRef *ap.Object,
 			return nil, skip(apID,
 				fmt.Sprintf("actor is bridged as %s, not a community Group", actor.ActorType))
 		}
-		// A Group bridged only as an author has no communities row yet. The
-		// row about to be inserted takes its sensitive flag from a document,
-		// so a fresh profile is refreshed rather than inserting false.
+		// A Group bridged only as an author (or an earlier call that failed
+		// before the upsert) has no communities row yet. The row about to be
+		// inserted takes its posting policy and sensitive flag from a
+		// document, so a fresh profile is refreshed rather than inserting
+		// none. The refresh fetches by id: an untrusted embedded object is
+		// not used.
 		refresh := force
 		if !refresh && supplied == nil {
 			if _, err := m.communities.GetByAPGroupID(ctx, apID); errors.IsNotFound(err) {
@@ -660,7 +709,7 @@ func (m *Materializer) ensureCommunity(ctx context.Context, groupRef *ap.Object,
 			return nil, skip(apID, fmt.Sprintf(
 				"group document names a different id %s; refusing to bridge an alias", doc.ID))
 		}
-		if actor, err = m.bridgeNewActor(ctx, doc, store.ActorTypeGroup, true, force); err != nil {
+		if actor, _, err = m.bridgeNewActor(ctx, doc, store.ActorTypeGroup, true, force); err != nil {
 			return nil, err
 		}
 	default:
@@ -676,7 +725,19 @@ func (m *Materializer) ensureCommunity(ctx context.Context, groupRef *ap.Object,
 		Sensitive:         sensitive,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("materialize: upsert community %s: %w", apID, err)
+		err = fmt.Errorf("materialize: upsert community %s: %w", apID, err)
+		if doc != nil {
+			// With a document in hand the profile may have been stamped
+			// fresh by this call; made stale, the retry refetches the
+			// Group and records its policy.
+			return nil, m.markProfileStaleAfter(ctx, apID, err)
+		}
+		return nil, err
+	}
+	if doc != nil {
+		if err := m.recordPostingPolicy(ctx, community, doc); err != nil {
+			return nil, err
+		}
 	}
 	// The upsert writes the flag on insert only, so a known row whose stored
 	// flag differs from the document in hand is updated here. With no
@@ -688,6 +749,151 @@ func (m *Materializer) ensureCommunity(ctx context.Context, groupRef *ap.Object,
 		community.Sensitive = sensitive
 	}
 	return community, nil
+}
+
+// recordPostingPolicy stores the posting policy group states, and its
+// manuallyApprovesFollowers flag, on community's row and on community. The
+// profile was stamped fresh before this runs, so on failure it is made stale
+// again: the next call then refetches the Group instead of taking a
+// TTL-fresh hit that records nothing.
+func (m *Materializer) recordPostingPolicy(ctx context.Context, community *store.Community, group *ap.Object) error {
+	restricted, moderators, err := m.postingPolicy(ctx, group, community)
+	if err == nil {
+		err = m.communities.SetPostingPolicy(ctx, community.APGroupID, restricted, moderators)
+	}
+	if err != nil {
+		err = fmt.Errorf("materialize: record posting policy for community %s: %w", community.APGroupID, err)
+		return m.markProfileStaleAfter(ctx, community.APGroupID, err)
+	}
+	community.PostingRestrictedToMods = restricted
+	community.PostingModerators = moderators
+	manuallyApproves := group.ManuallyApprovesFollowers != nil && *group.ManuallyApprovesFollowers
+	if err := m.communities.SetManuallyApprovesFollowers(ctx, community.APGroupID, manuallyApproves); err != nil {
+		err = fmt.Errorf("materialize: record manuallyApprovesFollowers for community %s: %w", community.APGroupID, err)
+		return m.markProfileStaleAfter(ctx, community.APGroupID, err)
+	}
+	community.ManuallyApprovesFollowers = &manuallyApproves
+	return nil
+}
+
+// profileStaleTimeout bounds the detached write that makes a profile stale
+// after a failed communities upsert or posting-policy write.
+const profileStaleTimeout = 10 * time.Second
+
+// markProfileStaleAfter sets apActorID's profile_synced_at to the zero time,
+// which profileFresh reads as stale, and returns cause joined with any error
+// from that write. It runs detached from processing cancellation, since a
+// cancelled delivery is one of the failures it covers. The empty
+// preferredUsername keeps the stored value.
+func (m *Materializer) markProfileStaleAfter(ctx context.Context, apActorID string, cause error) error {
+	staleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), profileStaleTimeout)
+	defer cancel()
+	if err := m.actors.MarkProfileSynced(staleCtx, apActorID, time.Time{}, ""); err != nil {
+		return stderrors.Join(cause, fmt.Errorf("materialize: mark profile of %s stale: %w", apActorID, err))
+	}
+	return cause
+}
+
+// postingPolicy reads a Group document's posting policy: whether new posts
+// are restricted to its moderators, and their actor IRIs. PieFed and PyLova
+// advertise the flag and name the moderators collection in `moderators` and
+// `attributedTo` (piefed app/activitypub/routes.py:508-511, pylova
+// routes.py:496-499); Mbin and Lemmy name it in `attributedTo` only (mbin
+// src/Factory/ActivityPub/GroupFactory.php:70-76). An unrestricted Group
+// needs no list, so nothing is fetched.
+//
+// A restricted Group whose list cannot be read keeps the moderators stored
+// for it (stored is its communities row) until the next Group fetch. With
+// none stored it is stored restricted with no moderators: accept then
+// refuses every new post into it, a real moderator's included. That is the
+// conservative side: a refused post is recorded as a rejected admission and
+// its author sees it as not accepted, while a post sent anyway would be
+// dropped by the peer. The Group itself still materializes. A read that
+// failed because ctx ended returns the error instead, so the caller fails.
+func (m *Materializer) postingPolicy(ctx context.Context, group *ap.Object, stored *store.Community) (bool, []string, error) {
+	if group.PostingRestrictedToMods == nil || !*group.PostingRestrictedToMods {
+		return false, nil, nil
+	}
+	moderators, err := m.fetchModerators(ctx, group)
+	if err == nil {
+		return true, moderators, nil
+	}
+	if ctx.Err() != nil {
+		return false, nil, err
+	}
+	if stored.PostingRestrictedToMods && len(stored.PostingModerators) > 0 {
+		m.logger.Warn("moderators collection of a posting-restricted community is unreadable; keeping the stored moderators until the next Group fetch",
+			"ap_group_id", group.ID, "error", err)
+		return true, stored.PostingModerators, nil
+	}
+	m.logger.Warn("moderators collection of a posting-restricted community is unreadable; refusing every new post into it until the next Group fetch",
+		"ap_group_id", group.ID, "error", err)
+	return true, nil, nil
+}
+
+// CommunityModerators fetches the Group at groupIRI fresh and returns the
+// actor IRIs of its moderators collection, whatever the Group's posting
+// policy. Nothing is cached and the stored communities row is not read: each
+// call fetches the Group and the collection it names again. A Group that names
+// no collection, a document there that is not a collection, or any failed
+// read returns an error and no list.
+//
+// The Group must be the community at groupIRI: a redirect off groupIRI's host
+// fails the fetch, and a document whose id is not groupIRI is refused. A
+// host-gone failure on groupIRI's host (or on the collection's) is returned
+// wrapped, so errors.IsHostGone reports it.
+func (m *Materializer) CommunityModerators(ctx context.Context, groupIRI string) ([]string, error) {
+	group, err := m.fetcher.FetchActorSameAuthorityReportingHostGone(ctx, groupIRI)
+	if err != nil {
+		return nil, fmt.Errorf("materialize: fetch Group %s for its moderators: %w", groupIRI, err)
+	}
+	if group.ID != groupIRI {
+		return nil, errors.NewValidationError("moderators",
+			fmt.Sprintf("Group document at %s names another id %s", groupIRI, group.ID))
+	}
+	if group.Type != ap.TypeGroup {
+		return nil, errors.NewValidationError("moderators",
+			fmt.Sprintf("%s is a %q, not a Group", groupIRI, group.Type))
+	}
+	return m.fetchModerators(ctx, group)
+}
+
+// fetchModerators reads the actor IRIs of a Group's moderators collection.
+// The collection IRI must be on the Group's host, and every read of it (the
+// collection, its first and next pages) is bound to that IRI's authority, with
+// the collection document naming it as its id. Its members are not bound,
+// since a moderator may be a user of another instance, a Coves persona
+// included (mbin src/Factory/ActivityPub/CollectionFactory.php:100-112 lists
+// each moderator's own profile id). Any failure, a later page's included,
+// returns an error and no partial list.
+func (m *Materializer) fetchModerators(ctx context.Context, group *ap.Object) ([]string, error) {
+	collectionID := group.Moderators
+	if collectionID == "" && len(group.AttributedTo) == 1 {
+		collectionID = group.AttributedTo[0].ID
+	}
+	if collectionID == "" {
+		return nil, errors.NewValidationError("moderators", "Group names no moderators collection")
+	}
+	if !ap.SameAuthority(collectionID, group.ID) {
+		return nil, errors.NewValidationError("moderators",
+			fmt.Sprintf("moderators collection %s is not on the Group's host", collectionID))
+	}
+	moderators := []string{}
+	err := m.fetcher.FetchCollectionSameAuthority(ctx, collectionID, func(item *ap.Object) error {
+		if item.ID == "" {
+			return errors.NewValidationError("moderators", "collection item has no actor id")
+		}
+		if strings.ContainsRune(item.ID, 0) {
+			// Postgres TEXT[] cannot hold NUL, so the list could not be stored.
+			return errors.NewValidationError("moderators", "collection item actor id contains a NUL byte")
+		}
+		moderators = append(moderators, item.ID)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("materialize: read moderators collection %s: %w", collectionID, err)
+	}
+	return moderators, nil
 }
 
 // preferredUsernameFor picks the community's preferredUsername from the
@@ -907,7 +1113,14 @@ func (m *Materializer) buildCommunityProfile(doc *ap.Object, fallbackCreatedAt t
 	if link := originURL(doc); link != "" {
 		record["originUrl"] = link
 	}
-	record["description"] = bioWithProvenance(markdownFromSummary(doc),
+	// Lemmy 1.0 sends a short `description` beside the sidebar in
+	// summary/source; the short one is the profile description, the sidebar
+	// its fallback. The consent check (hasNobridgeMarker) does not read it.
+	description := stripActiveHTML(strings.TrimSpace(doc.Description))
+	if description == "" {
+		description = markdownFromSummary(doc)
+	}
+	record["description"] = bioWithProvenance(description,
 		provenanceLine("!", doc.PreferredUsername, doc.Host()), 1000, 10000)
 	if doc.Sensitive != nil && *doc.Sensitive {
 		record["contentWarnings"] = []any{"nsfw"}

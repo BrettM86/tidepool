@@ -391,6 +391,67 @@ func TestRestoreDeletesRemovalAndReacceptsAtomically(t *testing.T) {
 	assert.False(t, mapping.IsDeleted(), "a restored post's mapping is live")
 }
 
+// TestALemmyCommunitysSummarylessUndoDeleteLeavesTheModeratorsRemoval: Lemmy
+// reads a summary-less Undo{Delete} as an author undelete, never an
+// un-remove. It checks only that the inner actor shares the post's domain
+// (lemmy 0.19.20 crates/apub/src/activities/deletion/undo_delete.rs:44-61,
+// deletion/mod.rs:166-305), clears `deleted`, leaves `removed`, and announces
+// it. So an alt account on the post's own instance can get that shape
+// announced for a post it did not write. On a Lemmy community, and on one
+// whose software is unknown, the moderator's removal must stand: only a
+// PieFed-family community's summary-less restore is a moderator lift.
+func TestALemmyCommunitysSummarylessUndoDeleteLeavesTheModeratorsRemoval(t *testing.T) {
+	for _, software := range []string{"lemmy", ""} {
+		t.Run("software_"+software, func(t *testing.T) {
+			h := newHarness(t)
+			post := setupModeratedPost(t, h)
+			ctx := context.Background()
+			if software != "" {
+				require.NoError(t, store.NewInstances(h.db).RecordSoftware(ctx, "lemmy.world", software, software, "", time.Now()))
+			}
+
+			reason := "spam wave"
+			h.announceDeleteWithSummary(post.group,
+				"https://lemmy.world/activities/announce/delete/alt-target", pageID, &reason)
+			_, _, err := h.manager.GetRecord(ctx, post.communityDID, materialize.CollectionRemoval, post.digestRKey)
+			require.NoError(t, err, "precondition: the moderator's removal landed")
+
+			const altID = "https://lemmy.world/u/alt"
+			const announceID = "https://lemmy.world/activities/announce/undo/alt"
+			require.Equal(t, http.StatusAccepted, h.deliver(post.group, map[string]any{
+				"id":       announceID,
+				"type":     "Announce",
+				"actor":    post.group.id,
+				"audience": post.group.id,
+				"cc":       []any{post.group.id + "/followers"},
+				"object": map[string]any{
+					"id":       announceID + "/undo",
+					"type":     "Undo",
+					"actor":    altID,
+					"audience": post.group.id,
+					"cc":       []any{post.group.id},
+					"object": map[string]any{
+						"id":       announceID + "/delete",
+						"type":     "Delete",
+						"actor":    altID,
+						"object":   pageID,
+						"audience": post.group.id,
+						"cc":       []any{post.group.id},
+					},
+				},
+			}))
+			h.drain()
+			h.requireProcessed(t, announceID)
+
+			removal, _, err := h.manager.GetRecord(ctx, post.communityDID, materialize.CollectionRemoval, post.digestRKey)
+			require.NoError(t, err, "a summary-less Undo{Delete} on a Lemmy community does not lift the removal")
+			assert.Equal(t, reason, removal["reason"])
+			_, _, err = h.manager.GetRecord(ctx, post.communityDID, materialize.CollectionAcceptance, post.digestRKey)
+			assert.True(t, errors.IsNotFound(err), "the acceptance stays withdrawn, got %v", err)
+		})
+	}
+}
+
 // TestRemovalSurvivesRedeliveredCreate (R5) is the terminality guard. A
 // removal is exited ONLY by an explicit restore. Redelivery of the original
 // Create is routine — the queue re-runs it, and so does a backfill — and

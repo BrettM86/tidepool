@@ -211,7 +211,7 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 // readers. There is deliberately no `author` — the record's repo is the
 // authorship claim, and a field restating it would invite a consumer to
 // trust the field over the repo.
-func (m *Materializer) buildPostV2Record(_ context.Context, page *ap.Object, communityDID string, author *store.BridgedActor, authorDoc *ap.Object, _ string) map[string]any {
+func (m *Materializer) buildPostV2Record(ctx context.Context, page *ap.Object, communityDID string, author *store.BridgedActor, authorDoc *ap.Object, _ string) map[string]any {
 	record := map[string]any{
 		"$type":     CollectionPostV2,
 		"community": communityDID,
@@ -219,7 +219,7 @@ func (m *Materializer) buildPostV2Record(_ context.Context, page *ap.Object, com
 	}
 	m.fillPostContent(page, record, apobject.MaximumPostContentGraphemes, apobject.MaximumPostContentBytes)
 	record["originalAuthor"] = originalAuthorOf(author, authorDoc)
-	record["federatedFrom"] = federatedFromOf(page)
+	record["federatedFrom"] = m.federatedFromOf(ctx, page)
 	return record
 }
 
@@ -271,14 +271,21 @@ func originAccountName(author *store.BridgedActor) string {
 	return author.Handle
 }
 
-// federatedFromOf names where the post came from. Lemmy is the only origin
-// platform the bridge speaks (PLAN.md decision 9 defers PieFed/Mbin to their
-// own verification), so the platform is a constant rather than a guess off
-// the instance's software.
-func federatedFromOf(page *ap.Object) map[string]any {
-	out := map[string]any{"platform": "lemmy", "apId": page.ID}
+// federatedFromOf names where the post came from. platform is the Page id
+// host's nodeinfo platform label (the software name, "pylova" for PyLova),
+// display only; it is omitted when unknown (no discovery of the host has ever
+// succeeded, since a failed refresh keeps the label, or an id that is not a
+// bare http or https host) rather than guessed. Discovery never fails the
+// post write.
+func (m *Materializer) federatedFromOf(ctx context.Context, page *ap.Object) map[string]any {
+	out := map[string]any{"apId": page.ID}
 	if instance := page.Host(); instance != "" {
 		out["instance"] = instance
+	}
+	if scheme, host := originSchemeAndHost(page); host != "" && (scheme == "http" || scheme == "https") {
+		if platform := m.software.Platform(ctx, scheme, host); platform != "" {
+			out["platform"] = platform
+		}
 	}
 	return out
 }
@@ -353,7 +360,7 @@ func (m *Materializer) fillPostContent(page *ap.Object, record map[string]any, m
 			}
 		}
 	}
-	if langs := recordLangs(page.Language); len(langs) > 0 {
+	if langs := recordLangs(page); len(langs) > 0 {
 		record["langs"] = langs
 	}
 	if page.Sensitive != nil && *page.Sensitive {
@@ -385,18 +392,26 @@ func (m *Materializer) fetchEmbedImage(ctx context.Context, target mediaTarget, 
 	return image, nil
 }
 
-// buildPostEmbed maps the Page's attachments onto the post embed union:
-// image attachments → social.coves.embed.images (blobs in target.did, the repo
-// that will hold the record); a link attachment (or `url`) →
-// social.coves.embed.external with the Lemmy-provided thumbnail as thumb,
-// falling back to the link's unfurled thumbnail (YouTube oEmbed or og:image)
-// when the Page has none or it fails to fetch. The media is stored for
-// target (see mediaTarget): its subjectURI is the at-uri of the record the
-// media is for when that record is not removed, or "" (see PutRecordBlob). A
-// byte-store failure for any of that media is returned as an error.
+// buildPostEmbed maps the Page's attachments onto the post embed union: a
+// non-image link attachment (or `url`) → social.coves.embed.external with
+// the Page's `image` as thumb, falling back to the link's unfurled thumbnail
+// (YouTube oEmbed or og:image) when the Page has none or it fails to fetch;
+// otherwise image attachments → social.coves.embed.images (blobs in
+// target.did, the repo that will hold the record). A link attachment wins
+// over images because Mbin sends a link entry's image as an Image attachment
+// too. A link to the Page itself (PieFed's gallery self-link) is never the
+// external link. When there is no link and no image fetches (nor the Page's
+// `image`), the first gallery file (a Document with no mediaType) becomes the
+// external link, titled with its name. The media is stored for target (see
+// mediaTarget): its subjectURI is the at-uri of the record the media is for
+// when that record is not removed, or "" (see PutRecordBlob). A byte-store
+// failure for any of that media is returned as an error.
 func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, target mediaTarget) (map[string]any, error) {
-	var images []any
+	var imageAttachments []ap.Link
 	var externalLink *ap.Link
+	// galleryLink is the first PieFed gallery file (a Document with no
+	// mediaType): the link kept when none of the images fetch.
+	var galleryLink *ap.Link
 	for i := range page.Attach {
 		link := &page.Attach[i]
 		href := link.Href
@@ -407,31 +422,41 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, targ
 			continue
 		}
 		if isImageAttachment(link) {
-			if len(images) >= 8 {
-				continue // lexicon maxLength
+			imageAttachments = append(imageAttachments, ap.Link{Href: href, Name: link.Name})
+			if galleryLink == nil && link.Type == ap.TypeDocument && link.MediaType == "" &&
+				href != page.ID && isSafeLinkScheme(href) {
+				galleryLink = &ap.Link{Href: href, Name: link.Name}
 			}
-			image, err := m.fetchEmbedImage(ctx, target, href)
+		} else if externalLink == nil && href != page.ID && isSafeLinkScheme(href) {
+			// Remember the resolved href (Href or the PieFed `url` fallback),
+			// not link.Href — which may be empty when only `url` was set.
+			externalLink = &ap.Link{Href: href, Name: link.Name}
+		}
+	}
+	if externalLink == nil {
+		var images []any
+		for _, attachment := range imageAttachments {
+			if len(images) >= 8 {
+				break // lexicon maxLength
+			}
+			image, err := m.fetchEmbedImage(ctx, target, attachment.Href)
 			if err != nil {
 				return nil, err
 			}
 			if image == nil {
 				continue
 			}
-			if link.Name != "" {
-				image["alt"] = truncateText(link.Name, 1000, 10000)
+			if attachment.Name != "" {
+				image["alt"] = truncateText(attachment.Name, 1000, 10000)
 			}
 			images = append(images, image)
-		} else if externalLink == nil && isSafeLinkScheme(href) {
-			// Remember the resolved href (Href or the PieFed `url` fallback),
-			// not link.Href — which may be empty when only `url` was set.
-			externalLink = &ap.Link{Href: href, Name: link.Name}
 		}
-	}
-	if len(images) > 0 {
-		return map[string]any{
-			"$type":  "social.coves.embed.images",
-			"images": images,
-		}, nil
+		if len(images) > 0 {
+			return map[string]any{
+				"$type":  "social.coves.embed.images",
+				"images": images,
+			}, nil
+		}
 	}
 
 	uri := ""
@@ -458,7 +483,14 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, targ
 				}, nil
 			}
 		}
-		return nil, nil
+		// Every gallery file failed to fetch (HEIC or SVG, which no embed
+		// slot accepts): link to the first one. A failed Image attachment
+		// is simply omitted.
+		if galleryLink == nil {
+			return nil, nil
+		}
+		uri = galleryLink.Href
+		title = galleryLink.Name
 	}
 
 	external := map[string]any{"uri": uri}
@@ -562,13 +594,14 @@ func isSafeLinkScheme(uri string) bool {
 }
 
 // isImageAttachment reports whether an attachment is an image: an explicit
-// image/* mediaType, an AS2 Image type, or a href with a well-known image
-// extension (Lemmy usually sets mediaType; pictrs URLs carry extensions).
+// image/* mediaType, an AS2 Image type, a Document with no mediaType (PieFed
+// gallery files), or a href with a well-known image extension (Lemmy
+// usually sets mediaType; pictrs URLs carry extensions).
 func isImageAttachment(link *ap.Link) bool {
 	if strings.HasPrefix(strings.ToLower(link.MediaType), "image/") {
 		return true
 	}
-	if link.Type == ap.TypeImage {
+	if link.Type == ap.TypeImage || (link.Type == ap.TypeDocument && link.MediaType == "") {
 		return true
 	}
 	href := strings.ToLower(link.Href)

@@ -538,12 +538,38 @@ func (m *Manager) GetRecord(ctx context.Context, did, collection, rkey string) (
 	// committed before it only removed blocks unreachable from a head at or
 	// after this snapshot's head (see GCBlocks). Either way the walk sees a
 	// complete tree.
-	tx, err := m.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	return readRecordSnapshot(ctx, m.db, did, path)
+}
+
+// readRecordSnapshot is GetRecord's read: one REPEATABLE READ, read-only
+// transaction for the whole root-to-leaf walk.
+func readRecordSnapshot(ctx context.Context, db *sql.DB, did, path string) (map[string]any, string, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return nil, "", fmt.Errorf("repo: begin read tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	return getRecordIn(ctx, tx, did, path)
+}
+
+// RecordReader reads committed records with GetRecord's snapshot and errors,
+// for a caller that never commits and so holds no signing keys.
+type RecordReader struct {
+	db *sql.DB
+}
+
+// NewRecordReader returns a RecordReader over db.
+func NewRecordReader(db *sql.DB) RecordReader {
+	return RecordReader{db: db}
+}
+
+// GetRecord is Manager.GetRecord.
+func (r RecordReader) GetRecord(ctx context.Context, did, collection, rkey string) (record map[string]any, recordCID string, err error) {
+	path, _, err := validatePath(did, collection, rkey)
+	if err != nil {
+		return nil, "", err
+	}
+	return readRecordSnapshot(ctx, r.db, did, path)
 }
 
 // GetRecordTx reads the current version of a record in the caller's

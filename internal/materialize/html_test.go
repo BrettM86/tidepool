@@ -90,3 +90,33 @@ func TestBioWithProvenance(t *testing.T) {
 			"the provenance line must never be truncated away")
 	})
 }
+
+// TestRecordLangsSkipsInvalidTags pins that recordLangs only writes valid
+// BCP-47 tags: an invalid contentMap key is dropped beside a valid one, and
+// a `language` that yields no valid tag falls back to the contentMap keys.
+func TestRecordLangsSkipsInvalidTags(t *testing.T) {
+	cases := []struct {
+		name string
+		obj  *ap.Object
+		want []any
+	}{
+		{
+			name: "invalid contentMap key beside a valid one",
+			obj:  &ap.Object{ContentMap: ap.ContentMap{"not a tag": "<p>x</p>", "de": "<p>y</p>"}},
+			want: []any{"de"},
+		},
+		{
+			name: "invalid language identifier falls back to contentMap",
+			obj: &ap.Object{
+				Language:   ap.Languages{{Identifier: "!!"}},
+				ContentMap: ap.ContentMap{"de": "<p>y</p>"},
+			},
+			want: []any{"de"},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			assert.Equal(t, testCase.want, recordLangs(testCase.obj))
+		})
+	}
+}

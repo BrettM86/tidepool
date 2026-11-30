@@ -1,0 +1,66 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000007",
+  "type": "Announce",
+  "actor": "https://mbin.test/m/tech",
+  "object": {
+    "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000008",
+    "type": "Create",
+    "actor": "https://mbin.test/u/newsbot",
+    "published": "2026-09-20T10:00:00+00:00",
+    "to": [
+      "https://mbin.test/m/tech",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://mbin.test/u/newsbot/followers"
+    ],
+    "object": {
+      "id": "https://mbin.test/m/tech/t/44",
+      "type": "Page",
+      "attributedTo": "https://mbin.test/u/newsbot",
+      "inReplyTo": null,
+      "to": [
+        "https://mbin.test/m/tech",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://mbin.test/u/newsbot/followers"
+      ],
+      "name": "Daily headlines",
+      "audience": "https://mbin.test/m/tech",
+      "content": null,
+      "summary": "Daily headlines #tech",
+      "mediaType": "text/html",
+      "source": null,
+      "tag": [
+        {
+          "type": "Hashtag",
+          "href": "https://mbin.test/tag/tech",
+          "name": "#tech"
+        }
+      ],
+      "commentsEnabled": true,
+      "sensitive": false,
+      "stickied": false,
+      "published": "2026-09-20T10:00:00+00:00",
+      "contentMap": {
+        "en": null
+      }
+    },
+    "audience": "https://mbin.test/m/tech"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://mbin.test/m/tech/followers",
+    "https://mbin.test/u/newsbot/followers"
+  ],
+  "published": "2026-09-20T10:00:00+00:00",
+  "audience": "https://mbin.test/m/tech"
+}

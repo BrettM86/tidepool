@@ -22,25 +22,28 @@ import (
 // shape Tidepool actually received, because that shape is the assumption the
 // bridge's ban handling rests on.
 func TestUpstreamSiteBan_RemovesBridgedContent(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	community, _ := setupSubscribedCommunity(t, h, "uban")
 
 	username := h.uniqueName(t, "spammy")
-	user := h.registerUser(t, username)
-	banned := h.admin.person(t, username)
-	siteActor := h.admin.siteActorID(t)
+	user := h.peer.RegisterUser(t, username)
+	banned := h.lemmy(t).Person(t, username)
+	siteActor := h.lemmy(t).SiteActorID(t)
 
 	cursor := cursorNow()
 	l := h.newListener(t, cursor, colPostV2, colComment)
 
 	title := "Banned author's post " + h.suffix
-	post := user.createPost(t, community.ID, title, "will go with the site ban")
+	post := user.CreatePost(t, community.ID, title, "will go with the site ban")
 	postEv := l.await("postv2 create", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "title")
 		return e.Commit.Collection == colPostV2 && e.Commit.Operation == opCreate && got == title
 	})
-	user.createComment(t, post.ID, 0, "banned author's comment")
+	user.CreateComment(t, post.ID, 0, "banned author's comment")
 	commentEv := l.await("comment create", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "reply", "parent", "uri")
 		return e.Commit.Collection == colComment && e.Commit.Operation == opCreate && got == postEv.atURI()
@@ -49,7 +52,7 @@ func TestUpstreamSiteBan_RemovesBridgedContent(t *testing.T) {
 	h.awaitRecordPresent(t, postEv.Did, colPostV2, postEv.Commit.RKey, "bridged post before the ban")
 	h.awaitRecordPresent(t, commentEv.Did, colComment, commentEv.Commit.RKey, "bridged comment before the ban")
 
-	h.admin.banFromSite(t, banned.ID, "spam")
+	h.lemmy(t).BanFromSite(t, banned.ID, "spam")
 
 	// The shape Tidepool received: a direct Block of the user, targeting the
 	// site actor, with removeData.
@@ -130,17 +133,20 @@ func awaitInboxBlockOf(t *testing.T, db *sql.DB, subjectActorID string) map[stri
 // AP id serves afterwards, because those are the assumptions purge handling
 // rests on.
 func TestLemmyPostPurge_RemovesBridgedPost(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	community, sub := setupSubscribedCommunity(t, h, "purge")
 
-	user := h.registerUser(t, h.uniqueName(t, "purged"))
+	user := h.peer.RegisterUser(t, h.uniqueName(t, "purged"))
 
 	cursor := cursorNow()
 	l := h.newListener(t, cursor, colPostV2)
 
 	title := "Purged post " + h.suffix
-	post := user.createPost(t, community.ID, title, "will be purged by the admin")
+	post := user.CreatePost(t, community.ID, title, "will be purged by the admin")
 	postEv := l.await("postv2 create", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "title")
 		return e.Commit.Collection == colPostV2 && e.Commit.Operation == opCreate && got == title
@@ -157,7 +163,7 @@ func TestLemmyPostPurge_RemovesBridgedPost(t *testing.T) {
 		t.Fatalf("read the last inbox event id before the purge: %v", err)
 	}
 
-	h.admin.purgePost(t, post.ID, "purge e2e")
+	h.lemmy(t).PurgePost(t, post.ID, "purge e2e")
 
 	event := awaitInboxEventNaming(t, db, post.APID, lastBeforePurge)
 	t.Logf("purge of %s delivered to Tidepool as %s (activity id %s, inner %s, summary present: outer %v, inner %v)",
@@ -254,7 +260,7 @@ func fetchLemmyObject(t *testing.T, h *harness, apID string) (status int, body [
 	if err != nil {
 		t.Fatalf("parse AP id %q: %v", apID, err)
 	}
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, lemmyURL()+parsed.EscapedPath(), nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, h.lemmy(t).URL()+parsed.EscapedPath(), nil)
 	if err != nil {
 		t.Fatalf("build request for %s: %v", apID, err)
 	}

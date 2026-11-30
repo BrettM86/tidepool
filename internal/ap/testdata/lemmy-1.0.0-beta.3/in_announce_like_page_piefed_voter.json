@@ -1,0 +1,20 @@
+{
+  "actor": "https://lemmy10.test/c/tech",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "id": "https://piefed.test/activities/like/Vt2mK3eE4nO5jI6",
+    "type": "Like",
+    "actor": "https://piefed.test/u/alice",
+    "object": "https://lemmy10.test/post/1",
+    "audience": "https://lemmy10.test/c/tech",
+    "content": "❤️"
+  },
+  "cc": [
+    "https://lemmy10.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy10.test/activities/announce/like/7e1a0c2e-0000-4000-8000-000000000170"
+}

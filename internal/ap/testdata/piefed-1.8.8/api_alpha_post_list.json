@@ -1,0 +1,26 @@
+{
+  "posts": [
+    {
+      "post": {"id": 50, "title": "Instance rules", "user_id": 1, "community_id": 3, "deleted": false, "sticky": false, "instance_sticky": true, "emoji_reactions": false, "published": "2026-10-02T09:00:00.000000Z", "ap_id": "https://piefed.test/post/50", "local": true, "language_id": 0, "removed": false, "locked": false, "nsfw": false, "ai_generated": false, "body": "Read these first.", "post_type": "Discussion", "tags": "", "flair": ""},
+      "counts": {"post_id": 50, "comments": 0, "score": 1, "upvotes": 1, "downvotes": 0, "published": "2026-10-02T09:00:00.000000Z", "newest_comment_time": "2026-10-02T09:00:00.000000Z", "cross_posts": 0},
+      "banned_from_community": false, "subscribed": "NotSubscribed", "saved": false, "read": false, "hidden": false, "unread_comments": 0, "my_vote": 0, "filtered": false, "blurred": false, "activity_alert": false, "creator_banned_from_community": false, "creator_is_moderator": false, "creator_is_admin": true, "can_auth_user_moderate": false, "flair_list": [],
+      "creator": {"id": 1, "user_name": "alice", "title": null, "banned": false, "deleted": false, "bot": false, "published": "2026-01-01T00:00:00.000000Z", "actor_id": "https://piefed.test/u/alice", "local": true, "instance_id": 1},
+      "community": {"id": 3, "name": "meta", "title": "Meta", "banned": false, "nsfw": false, "restricted_to_mods": false, "question_answer": false, "ai_generated": false, "published": "2026-03-15T00:00:00.000000Z", "updated": "2026-03-15T00:00:00.000000Z", "deleted": false, "removed": false, "actor_id": "https://piefed.test/c/meta", "local": true, "hidden": false, "instance_id": 1, "ap_domain": "piefed.test"}
+    },
+    {
+      "post": {"id": 42, "title": "Tide tables", "user_id": 1, "community_id": 1, "deleted": false, "sticky": false, "instance_sticky": false, "emoji_reactions": false, "published": "2026-10-01T10:00:00.123456Z", "ap_id": "https://piefed.test/post/42", "local": true, "language_id": 0, "removed": false, "locked": false, "nsfw": false, "ai_generated": false, "post_type": "Link", "url": "https://fixtures.test/article", "tags": "", "flair": ""},
+      "counts": {"post_id": 42, "comments": 1, "score": 2, "upvotes": 2, "downvotes": 0, "published": "2026-10-01T10:00:00.123456Z", "newest_comment_time": "2026-10-01T11:00:00.000000Z", "cross_posts": 0},
+      "banned_from_community": false, "subscribed": "NotSubscribed", "saved": false, "read": false, "hidden": false, "unread_comments": 0, "my_vote": 0, "filtered": false, "blurred": false, "activity_alert": false, "creator_banned_from_community": false, "creator_is_moderator": false, "creator_is_admin": true, "can_auth_user_moderate": false, "flair_list": [],
+      "creator": {"id": 1, "user_name": "alice", "title": null, "banned": false, "deleted": false, "bot": false, "published": "2026-01-01T00:00:00.000000Z", "actor_id": "https://piefed.test/u/alice", "local": true, "instance_id": 1},
+      "community": {"id": 1, "name": "tidetest", "title": "Tide test", "banned": false, "nsfw": true, "restricted_to_mods": true, "question_answer": false, "ai_generated": false, "published": "2026-01-10T08:00:00.000000Z", "updated": "2026-01-10T08:00:00.000000Z", "deleted": false, "removed": false, "actor_id": "https://piefed.test/c/tidetest", "local": true, "hidden": false, "instance_id": 1, "ap_domain": "piefed.test"}
+    },
+    {
+      "post": {"id": 41, "title": "Release notes", "user_id": 1, "community_id": 2, "deleted": false, "sticky": false, "instance_sticky": false, "emoji_reactions": false, "published": "2026-09-30T18:45:00.000000Z", "ap_id": "https://piefed.test/post/41", "local": true, "language_id": 0, "removed": false, "locked": false, "nsfw": false, "ai_generated": false, "body": "What changed.", "post_type": "Discussion", "tags": "", "flair": ""},
+      "counts": {"post_id": 41, "comments": 0, "score": 1, "upvotes": 1, "downvotes": 0, "published": "2026-09-30T18:45:00.000000Z", "newest_comment_time": "2026-09-30T18:45:00.000000Z", "cross_posts": 0},
+      "banned_from_community": false, "subscribed": "NotSubscribed", "saved": false, "read": false, "hidden": false, "unread_comments": 0, "my_vote": 0, "filtered": false, "blurred": false, "activity_alert": false, "creator_banned_from_community": false, "creator_is_moderator": false, "creator_is_admin": true, "can_auth_user_moderate": false, "flair_list": [],
+      "creator": {"id": 1, "user_name": "alice", "title": null, "banned": false, "deleted": false, "bot": false, "published": "2026-01-01T00:00:00.000000Z", "actor_id": "https://piefed.test/u/alice", "local": true, "instance_id": 1},
+      "community": {"id": 2, "name": "TechNews", "title": "Tech News", "banned": false, "nsfw": false, "restricted_to_mods": false, "question_answer": false, "ai_generated": false, "published": "2026-02-01T12:30:00.000000Z", "updated": "2026-02-01T12:30:00.000000Z", "deleted": false, "removed": false, "actor_id": "https://piefed.test/c/TechNews", "local": true, "hidden": false, "instance_id": 1, "ap_domain": "piefed.test"}
+    }
+  ],
+  "next_page": null
+}

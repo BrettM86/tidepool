@@ -57,6 +57,7 @@ func (h *harness) recordFor(t *testing.T, apID string) map[string]any {
 func TestGoldenPostAndProfiles(t *testing.T) {
 	h := newHarness(t)
 	h.serveLemmyWorldFixtures()
+	h.serveNodeInfo("lemmy.world", "lemmy")
 
 	_, err := h.m.MaterializePost(context.Background(), loadFixtureObject(t, "page_lemmy_world.json"), groupID)
 	require.NoError(t, err)
@@ -75,6 +76,7 @@ func TestGoldenPostAndProfiles(t *testing.T) {
 func TestGoldenPostRichText(t *testing.T) {
 	h := newHarness(t)
 	h.serveLemmyWorldFixtures()
+	h.serveNodeInfo("lemmy.world", "lemmy")
 
 	page := loadFixtureObject(t, "page_lemmy_world.json")
 	page.Source = &ap.Source{
@@ -99,6 +101,7 @@ func TestGoldenPostRichText(t *testing.T) {
 func TestGoldenComment(t *testing.T) {
 	h := newHarness(t)
 	h.serveLemmyWorldFixtures()
+	h.serveNodeInfo("lemmy.world", "lemmy")
 	h.serveObject("/u/tixooo", person("https://lemmy.zip/u/tixooo", "tixooo", nil))
 	h.serveObject("/u/DemandtheOxfordComma",
 		person("https://sh.itjust.works/u/DemandtheOxfordComma", "DemandtheOxfordComma", nil))

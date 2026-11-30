@@ -13,6 +13,7 @@ package e2e
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -22,11 +23,15 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"tidepool/internal/ingest"
 )
 
 // followListFileName is the file inside the mounted directory; the override
@@ -48,16 +53,64 @@ func followListComposeOverride(t *testing.T) string {
 	return filepath.Join(filepath.Dir(self), "docker-compose.follow-list.yml")
 }
 
+// recreatedInboxRejections holds the inbox rejection lines (see
+// inboxRejectionLines) of bridge containers recreateTidepool replaced on the
+// mbin lane, read after each was stopped so its log is complete. A recreated
+// container's log starts empty, so TestZZ_SuiteEndSweep reports these alongside
+// the current container's.
+var recreatedInboxRejections struct {
+	sync.Mutex
+	lines []string
+}
+
 // recreateTidepool replaces only the bridge container and waits for /healthz.
-// --no-build keeps the image the stack came up with.
+// --no-build keeps the image the stack came up with. On the mbin lane it first
+// stops the outgoing container, so nothing it logs is lost to the recreate, and
+// keeps its inbox rejection lines for the suite-end sweep. A failed stop or log
+// read does not skip the recreate: its error is joined with the recreate's, so
+// the bridge is never left stopped or on an override.
 func recreateTidepool(ctx context.Context, env []string, composeFiles ...string) error {
 	args := []string{"compose"}
 	for _, file := range composeFiles {
 		args = append(args, "-f", file)
 	}
-	args = append(args, "up", "-d", "--no-deps", "--no-build", "--force-recreate", "tidepool")
+	var readErr error
+	if lanePeerName() == "mbin" {
+		readErr = keepOutgoingInboxRejections(ctx, env, args)
+	}
+	return errors.Join(readErr, recreateTidepoolContainers(ctx, env, args))
+}
+
+// keepOutgoingInboxRejections stops the bridge container, then appends the inbox
+// rejection lines of its complete log to recreatedInboxRejections. args is the
+// docker compose prefix with its -f files.
+func keepOutgoingInboxRejections(ctx context.Context, env []string, args []string) error {
+	stopArgs := append(slices.Clone(args), "stop", "tidepool")
+	cmd := exec.CommandContext(ctx, "docker", stopArgs...)
+	cmd.Env = append(composeEnv(), env...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("stop the outgoing tidepool: %w\n%s", err, out)
+	}
+	logArgs := append(slices.Clone(args), "logs", "--no-color", "--no-log-prefix", "tidepool")
+	cmd = exec.CommandContext(ctx, "docker", logArgs...)
+	cmd.Env = append(composeEnv(), env...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("read the outgoing tidepool log: %w\n%s", err, out)
+	}
+	recreatedInboxRejections.Lock()
+	recreatedInboxRejections.lines = append(recreatedInboxRejections.lines, inboxRejectionLines(string(out))...)
+	recreatedInboxRejections.Unlock()
+	return nil
+}
+
+// recreateTidepoolContainers force-recreates tidepool and the containers that
+// join its network namespace, which also starts any of them that are stopped.
+// args is the docker compose prefix with its -f files.
+func recreateTidepoolContainers(ctx context.Context, env []string, args []string) error {
+	args = append(slices.Clone(args), "up", "-d", "--no-deps", "--no-build", "--force-recreate", "tidepool")
 	cmd := exec.CommandContext(ctx, "docker", args...)
-	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = append(composeEnv(), env...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("recreate tidepool: %w\n%s", err, out)
 	}
@@ -71,6 +124,19 @@ func recreateTidepool(ctx context.Context, env []string, composeFiles ...string)
 	cmd.Env = append(os.Environ(), env...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("recreate coves-appview-forwarder: %w\n%s", err, out)
+	}
+	// tidepool-tls (profile https) joins the same namespace: recreate it too
+	// and wait until https://tidepool answers through it again.
+	if composeProfileActive("https") {
+		args = append(args[:len(args)-1], "tidepool-tls")
+		cmd = exec.CommandContext(ctx, "docker", args...)
+		cmd.Env = append(composeEnv(), env...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("recreate tidepool-tls: %w\n%s", err, out)
+		}
+		if err := awaitTidepoolTLSServing(ctx); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -302,7 +368,9 @@ func tidepoolContainerIdentity(t *testing.T) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "compose", "-f", composeFile(t), "ps", "-q", "tidepool").Output()
+	psCmd := exec.CommandContext(ctx, "docker", "compose", "-f", composeFile(t), "ps", "-q", "tidepool")
+	psCmd.Env = composeEnv()
+	out, err := psCmd.Output()
 	if err != nil {
 		t.Fatalf("find the tidepool container: %v", err)
 	}
@@ -325,46 +393,68 @@ func tidepoolLogsSince(t *testing.T, since time.Time) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "compose", "-f", composeFile(t),
-		"logs", "--no-color", "--no-log-prefix", "--since", since.UTC().Format(time.RFC3339Nano), "tidepool").CombinedOutput()
+	cmd := exec.CommandContext(ctx, "docker", "compose", "-f", composeFile(t),
+		"logs", "--no-color", "--no-log-prefix", "--since", since.UTC().Format(time.RFC3339Nano), "tidepool")
+	cmd.Env = composeEnv()
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("read the tidepool log: %v\n%s", err, out)
 	}
 	return string(out)
 }
 
-// postWalkFailureLogged reports whether a line of a text-handler log is the
-// post walk's failure for host.
-func postWalkFailureLogged(log, host string) bool {
+// loggedLines gives the lines of a text-handler log that are msg (such as
+// "post walk failed") and carry every one of fields (such as "host=lemmy")
+// as a whole field.
+func loggedLines(log, msg string, fields ...string) []string {
+	var lines []string
 	for line := range strings.Lines(log) {
-		if strings.Contains(line, `msg="post walk failed"`) && slices.Contains(strings.Fields(line), "host="+host) {
-			return true
+		if !strings.Contains(line, `msg="`+msg+`"`) {
+			continue
+		}
+		lineFields := strings.Fields(line)
+		if !slices.ContainsFunc(fields, func(field string) bool { return !slices.Contains(lineFields, field) }) {
+			lines = append(lines, line)
 		}
 	}
-	return false
+	return lines
 }
 
-// awaitPostWalkFailureLogged polls the bridge's log from since on until it holds
-// the post walk's failure for host. The sweep has returned by then; the poll
-// covers the log driver's lag.
-func awaitPostWalkFailureLogged(t *testing.T, since time.Time, host string) {
+// sweepFailureLogged reports whether a line of a text-handler log is the
+// failure msg (such as "post walk failed") for host.
+func sweepFailureLogged(log, msg, host string) bool {
+	return len(loggedLines(log, msg, "host="+host)) > 0
+}
+
+// awaitSweepFailureLogged polls the bridge's log from since on until it holds
+// the failure msg for host, and returns those lines. The sweep has returned
+// by then; the poll covers the log driver's lag.
+func awaitSweepFailureLogged(t *testing.T, since time.Time, msg, host string) []string {
+	t.Helper()
+	return awaitLogged(t, since, msg, "host="+host)
+}
+
+// awaitLogged polls the bridge's log from since on until it holds a msg line
+// carrying every one of fields, and returns those lines; past 30 seconds it
+// reports an error and returns none.
+func awaitLogged(t *testing.T, since time.Time, msg string, fields ...string) []string {
 	t.Helper()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		log := tidepoolLogsSince(t, since)
-		if postWalkFailureLogged(log, host) {
-			return
+		if lines := loggedLines(log, msg, fields...); len(lines) > 0 {
+			return lines
 		}
 		if time.Now().After(deadline) {
-			t.Errorf("the tidepool log since %s holds no `post walk failed` line for host=%s:\n%s",
-				since.UTC().Format(time.RFC3339Nano), host, log)
-			return
+			t.Errorf("the tidepool log since %s holds no `%s` line with %v:\n%s",
+				since.UTC().Format(time.RFC3339Nano), msg, fields, log)
+			return nil
 		}
 		select {
 		case <-t.Context().Done():
-			t.Fatalf("waiting for the post walk failure log: %v", t.Context().Err())
+			t.Fatalf("waiting for the %q log line: %v", msg, t.Context().Err())
 		case <-ticker.C:
 		}
 	}
@@ -422,12 +512,15 @@ func (h *harness) awaitPostDeliveryParked(t *testing.T, db *sql.DB, communityDID
 // host releases it, all on the same container. The interval is an hour, so only
 // the reconcile calls can have applied either change.
 func TestFollowList_HostSwitchParksDeliveriesWithoutRestart(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	h := newHarness(t)
-	lemmyHost := lemmyHostname(t)
+	lemmyHost := h.peer.Host(t)
 
-	owner := h.registerUser(t, h.uniqueName(t, "fl_own"))
+	owner := h.peer.RegisterUser(t, h.uniqueName(t, "fl_own"))
 	name := h.uniqueName(t, "fl_comm")
-	community := owner.createCommunity(t, name, "follow list "+name)
+	community := owner.CreateCommunity(t, name, "follow list "+name)
 	sub := h.subscribeCommunity(t, "!"+name+"@"+lemmyHost)
 	if sub.DID == "" {
 		t.Fatalf("subscribed %s but the bridge reported no community DID: %+v", name, sub)
@@ -439,10 +532,7 @@ func TestFollowList_HostSwitchParksDeliveriesWithoutRestart(t *testing.T) {
 	list.writeSwitches([]string{lemmyHost}, nil)
 	h.reconcileFollowList(t)
 
-	pds := &pdsClient{http: h.http}
-	if err := pds.createSession(nativeHandle, nativePassword); err != nil {
-		t.Fatalf("createSession as the native bootstrap account %q at %s: %v", nativeHandle, pdsURL(), err)
-	}
+	pds, _ := newNativeAccount(t, h, "flsw")
 	rkey := syntax.NewTIDNow(0).String()
 	title := fmt.Sprintf("follow list %s %s", h.suffix, rkey)
 	const content = "held by the host switch until it clears"
@@ -464,7 +554,7 @@ func TestFollowList_HostSwitchParksDeliveriesWithoutRestart(t *testing.T) {
 	// and the switch refused it again.
 	h.awaitPostDeliveryParked(t, db, sub.DID, postURI, "switch_parked", parkedUntil)
 
-	if _, found, err := h.lemmyPostBody(community.ID, title); err != nil {
+	if _, found, err := h.peer.ReadPost(community.ID, title); err != nil {
 		t.Fatalf("read Lemmy community %d while the host is blocked: %v", community.ID, err)
 	} else if found {
 		t.Fatalf("post %q reached Lemmy while host %q was blocked", title, lemmyHost)
@@ -489,32 +579,67 @@ func tracksAll(tracked map[string]bool, communities ...lemmyCommunity) bool {
 }
 
 // TestFollowList_InstanceEntryFollowsEveryLocalCommunity: an `instances` entry
-// for the real Lemmy follows its communities, NSFW ones and later ones included,
-// leaves out the excluded one and the one that opted out, and unfollows nothing
-// while Lemmy is down. The interval is an hour, so only this test's sweeps run
-// after the startup sweep, which has no `instances` entry to act on.
+// for the lane's peer follows its communities, NSFW ones and later ones
+// included, leaves out the excluded one and the one that opted out, logs no
+// listing or post walk failure while the peer is up, and unfollows nothing
+// while the peer is down. The interval is an hour, so only this test's sweeps
+// run after the startup sweep, which has no `instances` entry to act on. Each
+// lane first checks the listing the bridge reads, through a direct lister
+// whose software is the peer's own nodeinfo answer:
+//   - lemmy019: the /api/v3 page and limit limits the strict listing fixture
+//     enforces are Lemmy 0.19.20's.
+//   - lemmy10: past a full first page, /api/v4/community/list pages by
+//     page_cursor and lists the community past page 1
+//     (requireLemmy10CommunityListPages). The outage's failure lines then
+//     show the running bridge reads /api/v4/community/list and
+//     /api/v4/post/list.
+//   - piefed, pylova: /api/alpha lists a new community and walks its post
+//     (requireDirectListingFinds). These lanes run the bridge on http and the
+//     peer on https, so the scenario then pins gap
+//     http-bridge-instance-listing-https-peer (pinHTTPBridgeInstanceListing)
+//     and ends.
+//   - mbin: followMbinInstanceEntry, the same scenario over Mbin's client,
+//     with an adult magazine for the NSFW one.
 func TestFollowList_InstanceEntryFollowsEveryLocalCommunity(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	h := newHarness(t)
-	lemmyHost := lemmyHostname(t)
+	if h.peer.Name() == mbinLane.name {
+		followMbinInstanceEntry(t, h)
+		return
+	}
+	lemmyHost := h.peer.Host(t)
+	owner := h.lemmy(t).RegisterLemmyUser(t, h.uniqueName(t, "ie_own"))
 
-	// The limits the strict listing fixture enforces have to be the pinned
-	// Lemmy's. The two 200s show the 400s come from the limits.
-	for _, request := range []struct {
-		query string
-		want  int
-	}{
-		{query: "page=100", want: http.StatusOK},
-		{query: "page=101", want: http.StatusBadRequest},
-		{query: "limit=50", want: http.StatusOK},
-		{query: "limit=51", want: http.StatusBadRequest},
-	} {
-		response, err := h.http.Get(lemmyURL() + "/api/v3/community/list?" + request.query)
-		require.NoError(t, err, request.query)
-		require.NoError(t, response.Body.Close(), request.query)
-		require.Equal(t, request.want, response.StatusCode, request.query)
+	switch h.peer.Name() {
+	case "lemmy019":
+		// The limits the strict listing fixture enforces have to be the pinned
+		// Lemmy's. The two 200s show the 400s come from the limits.
+		for _, request := range []struct {
+			query string
+			want  int
+		}{
+			{query: "page=100", want: http.StatusOK},
+			{query: "page=101", want: http.StatusBadRequest},
+			{query: "limit=50", want: http.StatusOK},
+			{query: "limit=51", want: http.StatusBadRequest},
+		} {
+			response, err := h.http.Get(h.lemmy(t).URL() + "/api/v3/community/list?" + request.query)
+			require.NoError(t, err, request.query)
+			require.NoError(t, response.Body.Close(), request.query)
+			require.Equal(t, request.want, response.StatusCode, request.query)
+		}
+	case "lemmy10":
+		requireLemmy10CommunityListPages(t, h, owner)
+	default:
+		listed := requireDirectListingFinds(t, h, owner, "ie")
+		if !bridgeListsLaneScheme(t, h) {
+			pinHTTPBridgeInstanceListing(t, h, listed)
+			return
+		}
 	}
 
-	owner := h.registerUser(t, h.uniqueName(t, "ie_own"))
 	list := h.installFollowList(t, time.Hour)
 
 	// Registered after installFollowList, so it runs before that cleanup and
@@ -537,14 +662,14 @@ func TestFollowList_InstanceEntryFollowsEveryLocalCommunity(t *testing.T) {
 	// listing has passed these two, and leaving them out is a decision. An
 	// explicit entry overrides exclude, so none of these go in list.communities.
 	excludedName := h.uniqueName(t, "ie_excl")
-	excluded := owner.createCommunity(t, excludedName, "instance entry "+excludedName)
+	excluded := owner.CreateCommunity(t, excludedName, "instance entry "+excludedName)
 	refusedName := h.uniqueName(t, "ie_refuse")
-	refused := owner.createCommunityWith(t, refusedName, "instance entry "+refusedName,
+	refused := owner.CreateCommunityWith(t, refusedName, "instance entry "+refusedName,
 		lemmyCommunityOptions{Description: "opted out of bridging #nobridge"})
 	plainName := h.uniqueName(t, "ie_plain")
-	plain := owner.createCommunity(t, plainName, "instance entry "+plainName)
+	plain := owner.CreateCommunity(t, plainName, "instance entry "+plainName)
 	nsfwName := h.uniqueName(t, "ie_nsfw")
-	nsfw := owner.createCommunityWith(t, nsfwName, "instance entry "+nsfwName, lemmyCommunityOptions{NSFW: true})
+	nsfw := owner.CreateCommunityWith(t, nsfwName, "instance entry "+nsfwName, lemmyCommunityOptions{NSFW: true})
 
 	list.instances = []followListInstance{{
 		host:    lemmyHost,
@@ -571,18 +696,20 @@ func TestFollowList_InstanceEntryFollowsEveryLocalCommunity(t *testing.T) {
 		}
 	}
 
+	sweepStart := time.Now()
 	sweeps := &instanceSweeps{t: t, h: h, failed: map[string]bool{}}
 	sweeps.until("the plain and NSFW communities followed and the #nobridge one refused", func(tracked map[string]bool) bool {
 		return tracksAll(tracked, plain, nsfw) && sweeps.failed[refused.APID]
 	})
 	awaitAccepted(plainName, nsfwName)
 	assertLeftOut()
+	assertNoSweepFailureLogged(t, sweepStart, lemmyHost)
 	if sweeps.failed[excluded.APID] {
 		t.Errorf("excluded community %s was tried", excluded.APID)
 	}
 
 	lateName := h.uniqueName(t, "ie_late")
-	late := owner.createCommunity(t, lateName, "instance entry "+lateName)
+	late := owner.CreateCommunity(t, lateName, "instance entry "+lateName)
 	sweeps.until("a community created after the first sweeps followed", func(tracked map[string]bool) bool {
 		return tracksAll(tracked, late)
 	})
@@ -590,26 +717,332 @@ func TestFollowList_InstanceEntryFollowsEveryLocalCommunity(t *testing.T) {
 
 	// Registered after the cleanup above, so Lemmy is back before that one's
 	// sweep sends its Undos.
-	t.Cleanup(func() { startLemmy(t) })
+	t.Cleanup(func() { h.lemmy(t).StartContainer(t) })
 	returnedName := h.uniqueName(t, "ie_outage")
-	returned := owner.createCommunity(t, returnedName, "instance entry "+returnedName)
+	returned := owner.CreateCommunity(t, returnedName, "instance entry "+returnedName)
 	before := h.trackedCommunities(t)
-	stopLemmy(t)
-	if err := probeHTTP(h.http, lemmyURL()+"/api/v3/site"); err == nil {
+	h.lemmy(t).StopContainer(t)
+	if err := probeHTTP(h.http, h.lemmy(t).URL()+"/api/v3/site"); err == nil {
 		t.Fatal("lemmy still answers after it was stopped")
 	}
 	outageSweepStart := time.Now()
 	sweeps.sweep()
 	require.Equal(t, before, h.trackedCommunities(t), "a sweep during a Lemmy outage changed the tracked set")
 	// The failure log shows real sweeps walk the host's posts too.
-	awaitPostWalkFailureLogged(t, outageSweepStart, lemmyHost)
+	postWalkFailures := awaitSweepFailureLogged(t, outageSweepStart, "post walk failed", lemmyHost)
+	if h.peer.Name() == "lemmy10" {
+		// The stopped container fails each request with a dial error, whose
+		// text names the request URL, so the failure lines show the API the
+		// running bridge reads: a bridge that took Lemmy 1.0 for 0.19 would
+		// name /api/v3 here.
+		communityListPath, postListPath := laneListingPaths(t, h)
+		for _, failures := range []struct {
+			lines []string
+			path  string
+		}{
+			{lines: awaitSweepFailureLogged(t, outageSweepStart, "community listing failed", lemmyHost), path: communityListPath},
+			{lines: postWalkFailures, path: postListPath},
+		} {
+			for _, line := range failures.lines {
+				if !strings.Contains(line, failures.path) {
+					t.Errorf("the running bridge read lemmy10 over another API than %s: %s", failures.path, line)
+				}
+			}
+		}
+	}
 
-	startLemmy(t)
+	h.lemmy(t).StartContainer(t)
 	sweeps.until("following resumed after the outage", func(tracked map[string]bool) bool {
 		return tracksAll(tracked, returned)
 	})
 	awaitAccepted(returnedName)
 	assertLeftOut()
+}
+
+// assertNoSweepFailureLogged reports an error for every "community listing
+// failed" or "post walk failed" line for host in the bridge's log since since:
+// with the peer up, its listing API has to be the one the bridge reads.
+func assertNoSweepFailureLogged(t *testing.T, since time.Time, host string) {
+	t.Helper()
+	assertNotLogged(t, since, host, "community listing failed", "post walk failed")
+}
+
+// assertNotLogged reports an error for every one of messages the bridge's log
+// since since holds a line of for host.
+func assertNotLogged(t *testing.T, since time.Time, host string, messages ...string) {
+	t.Helper()
+	log := tidepoolLogsSince(t, since)
+	for _, msg := range messages {
+		if sweepFailureLogged(log, msg, host) {
+			t.Errorf("the tidepool log since %s holds a `%s` line for host=%s:\n%s",
+				since.UTC().Format(time.RFC3339Nano), msg, host, log)
+		}
+	}
+}
+
+// requireDirectListingFinds creates a community of owner's with one post and
+// requires that a direct lister, with the software the peer's nodeinfo
+// reports, lists the community over the lane's community list API and finds
+// it through a post walk over the lane's post list API, every request answered
+// 200. It returns the community.
+func requireDirectListingFinds(t *testing.T, h *harness, owner peer, prefix string) lemmyCommunity {
+	t.Helper()
+	host := h.peer.Host(t)
+	communityListPath, postListPath := laneListingPaths(t, h)
+	name := h.uniqueName(t, prefix+"_comm")
+	community := owner.CreateCommunity(t, name, "instance entry "+name)
+	owner.CreatePost(t, community.ID, "instance entry post "+h.suffix, "a local post for the post walk to find")
+
+	transport := newRecordingLemmyTransport(t, laneOrigin(t, h))
+	lister, err := ingest.NewLemmyLister(laneListerOptions(t, h, transport, "tidepool-e2e instance listing"))
+	require.NoError(t, err, "build the lister")
+	listing := lister.ListCommunities(t.Context(), host, ingest.ListingPosition{Sort: "Old", Page: 1})
+	require.NoError(t, listing.Err, "list the communities of %s", host)
+	requireExchangesOn(t, "community listing", transport.recorded(), communityListPath)
+	assert.Contains(t, listing.ActorIDs, community.APID, "the community listing of %s", host)
+
+	walk := lister.RecentPostCommunities(t.Context(), host, ingest.PostMark{})
+	require.NoError(t, walk.Err, "walk the posts of %s", host)
+	requireExchangesOn(t, "post walk", transport.recorded(), postListPath)
+	assert.Contains(t, walk.ActorIDs, community.APID, "the post walk of %s", host)
+	return community
+}
+
+// pinHTTPBridgeInstanceListing is a P pin of gap
+// http-bridge-instance-listing-https-peer: an `instances` entry for an https
+// peer on a lane whose bridge runs on http follows none of its communities,
+// listed included. The bridge gives its lister its own scheme
+// (cmd/tidepool/main.go, Scheme: cfg.BridgeScheme), so it reads
+// http://<peer>/..., which handle-tls answers with a redirect to https
+// (e2e/handle-tls/Caddyfile, site piefed.test), and every listed actor id is
+// https and fails the lister's exact scheme match (internal/ingest
+// instance_listing.go actorIDOnHost), so it is dropped as off-host. Production
+// refuses BRIDGE_SCHEME=http, so the gap is dev and e2e only; the direct
+// lister, which uses the peer's scheme, lists the same community
+// (requireDirectListingFinds). The pin also requires the scheme-rejection
+// Warn of the listing and of the post walk for the listed actor, and no
+// nodeinfo discovery, listing or post walk failure for the host, so the
+// scheme match is what leaves the community out.
+func pinHTTPBridgeInstanceListing(t *testing.T, h *harness, listed lemmyCommunity) {
+	t.Helper()
+	host := h.peer.Host(t)
+	list := h.installFollowList(t, time.Hour)
+	t.Cleanup(func() {
+		list.instances = nil
+		list.writeSwitches(nil, nil)
+		if result := h.reconcileSweep(t); len(result.Failed) > 0 {
+			t.Errorf("removing the instances entry failed on %v", result.Failed)
+		}
+	})
+	list.instances = []followListInstance{{host: host}}
+	list.writeSwitches(nil, nil)
+	sweepStart := time.Now()
+	sweeps := &instanceSweeps{t: t, h: h, failed: map[string]bool{}}
+	sweeps.sweep()
+	sweeps.sweep()
+	if h.trackedCommunities(t)[listed.APID] {
+		t.Errorf("P pin (http-bridge-instance-listing-https-peer): %s is tracked through the instances entry of an "+
+			"http bridge; the pin flips when the bridge lists an https peer over https", listed.APID)
+	}
+	// Both reads reached the peer and dropped the listed community on its
+	// scheme; nothing failed, so the scheme match is why it is not followed.
+	for _, msg := range []string{
+		"community listing dropped a result from another host",
+		"post walk dropped a community from another host",
+	} {
+		awaitLogged(t, sweepStart, msg, "host="+host, "actor_id="+listed.APID)
+	}
+	assertNotLogged(t, sweepStart, host, "nodeinfo: discovery failed", "community listing failed", "post walk failed")
+}
+
+// followMbinInstanceEntry is TestFollowList_InstanceEntryFollowsEveryLocalCommunity
+// on mbin: the direct listing over /api/magazines and /api/entries
+// (requireDirectListingFinds), then an `instances` entry follows that
+// magazine, an adult one and one created after the first sweeps, leaves out
+// the excluded one and refuses the one whose description holds #nobridge,
+// logs no listing or post walk failure while Mbin is up, and unfollows
+// nothing while Mbin's php app is stopped.
+func followMbinInstanceEntry(t *testing.T, h *harness) {
+	t.Helper()
+	mbin := h.mbin(t)
+	host := mbin.Host(t)
+	owner := mbin.RegisterMbinUser(t, h.uniqueName(t, "ie_own"))
+	listed := requireDirectListingFinds(t, h, owner, "ie")
+	// /api/magazines hides adult magazines unless asked to show them (mbin
+	// src/Controller/Api/Magazine/MagazineRetrieveApi.php:234, ADULT_HIDE),
+	// and this one has no post for the post walk to find it by.
+	adultName := h.uniqueName(t, "ie_nsfw")
+	adult := owner.CreateMagazine(t, adultName, "instance entry "+adultName, mbinMagazineOptions{Adult: true})
+	// Mbin lists magazines newest first, so these two, created after the
+	// adult one, are read before it: once the adult one is tracked the
+	// listing has passed them, and leaving them out is a decision. An
+	// explicit entry overrides exclude, so neither goes in list.communities.
+	excludedName := h.uniqueName(t, "ie_excl")
+	excluded := owner.CreateCommunity(t, excludedName, "instance entry "+excludedName)
+	refusedName := h.uniqueName(t, "ie_refuse")
+	refused := owner.CreateMagazine(t, refusedName, "instance entry "+refusedName,
+		mbinMagazineOptions{Description: "opted out of bridging #nobridge"})
+
+	list := h.installFollowList(t, time.Hour)
+	// Registered after installFollowList, so it runs while this list is
+	// still the running one: later scenarios must not inherit a follow of
+	// every Mbin magazine.
+	t.Cleanup(func() {
+		list.instances = nil
+		list.writeSwitches(nil, nil)
+		if result := h.reconcileSweep(t); len(result.Failed) > 0 {
+			t.Errorf("removing the instances entry failed on %v", result.Failed)
+		}
+		for community := range h.trackedCommunities(t) {
+			if !slices.Contains(list.communities, community) {
+				t.Errorf("%s is still tracked after the instances entry was removed", community)
+			}
+		}
+	})
+	list.instances = []followListInstance{{
+		host:    host,
+		exclude: []string{"!" + excludedName + "@" + host},
+	}}
+	list.writeSwitches(nil, nil)
+
+	awaitAccepted := func(names ...string) {
+		t.Helper()
+		for _, name := range names {
+			h.subscribeCommunity(t, "!"+name+"@"+host)
+		}
+	}
+	assertLeftOut := func() {
+		t.Helper()
+		tracked := h.trackedCommunities(t)
+		if tracked[excluded.APID] {
+			t.Errorf("excluded magazine %s is tracked", excluded.APID)
+		}
+		if tracked[refused.APID] {
+			t.Errorf("#nobridge magazine %s is tracked", refused.APID)
+		}
+	}
+
+	sweepStart := time.Now()
+	sweeps := &instanceSweeps{t: t, h: h, failed: map[string]bool{}}
+	sweeps.until("the listed and adult magazines followed and the #nobridge one refused", func(tracked map[string]bool) bool {
+		return tracksAll(tracked, listed, adult) && sweeps.failed[refused.APID]
+	})
+	awaitAccepted(listed.Name, adultName)
+	assertLeftOut()
+	assertNoSweepFailureLogged(t, sweepStart, host)
+	if sweeps.failed[excluded.APID] {
+		t.Errorf("excluded magazine %s was tried", excluded.APID)
+	}
+
+	lateName := h.uniqueName(t, "ie_late")
+	late := owner.CreateCommunity(t, lateName, "instance entry "+lateName)
+	sweeps.until("a magazine created after the first sweeps followed", func(tracked map[string]bool) bool {
+		return tracksAll(tracked, late)
+	})
+	awaitAccepted(lateName)
+
+	// Registered after the cleanup above, so Mbin is back before that one's
+	// sweep sends its Undos.
+	t.Cleanup(func() { mbin.StartContainer(t) })
+	returnedName := h.uniqueName(t, "ie_outage")
+	returned := owner.CreateCommunity(t, returnedName, "instance entry "+returnedName)
+	before := h.trackedCommunities(t)
+	mbin.StopContainer(t)
+	if err := mbin.send(http.MethodGet, "/nodeinfo/2.1", nil, nil, false); err == nil {
+		t.Fatal("mbin still answers after its php app was stopped")
+	}
+	outageSweepStart := time.Now()
+	sweeps.sweep()
+	require.Equal(t, before, h.trackedCommunities(t), "a sweep during an Mbin outage changed the tracked set")
+	// The failure log shows real sweeps walk the host's entries too.
+	awaitSweepFailureLogged(t, outageSweepStart, "post walk failed", host)
+
+	mbin.StartContainer(t)
+	sweeps.until("following resumed after the outage", func(tracked map[string]bool) bool {
+		return tracksAll(tracked, returned)
+	})
+	awaitAccepted(returnedName)
+	assertLeftOut()
+}
+
+// requireLemmy10CommunityListPages is the lemmy10 listing check of
+// TestFollowList_InstanceEntryFollowsEveryLocalCommunity. Lemmy 1.0's v3
+// community list drops page (lemmy-1.0 crates/api/routes_v3/src/handlers.rs
+// :693, :701), so the lister reads /api/v4/community/list, which pages by
+// page_cursor. With the first sort=old page full and one community past it, a
+// lister capped at two pages a read reads page 1 and then page 2 by the cursor
+// page 1 gave, each later read resumes at the cursor the previous one left,
+// and the reads together list every community once, the one past page 1
+// included.
+func requireLemmy10CommunityListPages(t *testing.T, h *harness, owner lemmyPeer) {
+	t.Helper()
+	lemmy := h.lemmy(t)
+	lemmyHost := lemmy.Host(t)
+	communityListPath, _ := laneListingPaths(t, h)
+
+	// Fill the first sort=old page, then create the community past it.
+	response, err := h.http.Get(lemmy.URL() + "/api/v4/community/list?type_=local&sort=old&show_nsfw=true&limit=50")
+	require.NoError(t, err, "read the first community page")
+	var firstPage struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	decodeErr := json.NewDecoder(response.Body).Decode(&firstPage)
+	require.NoError(t, response.Body.Close(), "close the first community page")
+	require.Equal(t, http.StatusOK, response.StatusCode, "read the first community page")
+	require.NoError(t, decodeErr, "decode the first community page")
+	for range 50 - len(firstPage.Items) {
+		name := h.uniqueName(t, "ie_fill")
+		owner.CreateCommunity(t, name, "instance entry "+name)
+	}
+	pastName := h.uniqueName(t, "ie_past")
+	past := owner.CreateCommunity(t, pastName, "instance entry "+pastName)
+
+	transport := newRecordingLemmyTransport(t, lemmy)
+	options := laneListerOptions(t, h, transport, "tidepool-e2e instance listing")
+	options.MaxPages = 2
+	lister, err := ingest.NewLemmyLister(options)
+	require.NoError(t, err, "build the lister")
+
+	firstPosition := ingest.ListingPosition{Sort: "Old", Page: 1}
+	start := firstPosition
+	var listed []string
+	for read := 1; ; read++ {
+		// 50 reads of two pages is 5000 communities, far past what the lane
+		// holds: a read that never ends is a cursor that never advances.
+		require.LessOrEqual(t, read, 50, "the listing did not end within 50 reads")
+		listing := lister.ListCommunities(t.Context(), lemmyHost, start)
+		require.NoError(t, listing.Err, "read %d from %+v", read, start)
+		requests := requireExchangesOn(t, fmt.Sprintf("read %d", read), transport.recorded(), communityListPath)
+		for index, request := range requests {
+			query := request.Query()
+			for key, want := range map[string]string{"type_": "local", "sort": "old", "show_nsfw": "true", "limit": "50"} {
+				assert.Equal(t, want, query.Get(key), "read %d request %d: %s", read, index+1, key)
+			}
+			assert.False(t, query.Has("page"), "read %d request %d sends page: %s", read, index+1, request)
+			if index > 0 {
+				assert.NotEmpty(t, query.Get("page_cursor"), "read %d request %d has no page_cursor", read, index+1)
+			}
+		}
+		assert.Equal(t, start.Cursor, requests[0].Query().Get("page_cursor"), "read %d starts at the cursor it was given", read)
+		if read == 1 {
+			require.Len(t, requests, 2, "the first read pages past the full first page to the page cap")
+		}
+		listed = append(listed, listing.ActorIDs...)
+		if listing.Next == firstPosition {
+			break
+		}
+		require.NotEmpty(t, listing.Next.Cursor, "read %d stopped at the page cap without the next page's cursor", read)
+		start = listing.Next
+	}
+	seen := make(map[string]bool, len(listed))
+	for _, actorID := range listed {
+		if seen[actorID] {
+			t.Errorf("%s is listed twice", actorID)
+		}
+		seen[actorID] = true
+	}
+	assert.GreaterOrEqual(t, len(listed), 51, "a full first page and the community past it")
+	assert.Contains(t, listed, past.APID, "the community past the first page")
 }
 
 // requireCommunityNotBridged fails the test if apID has a communities row or a
@@ -633,6 +1066,9 @@ func requireCommunityNotBridged(t *testing.T, db *sql.DB, apID string) {
 // tracked the listing has passed it. The interval is an hour, so only this
 // test's sweeps run after the startup sweep.
 func TestFollowList_SkipNSFWLeavesNSFWCommunitiesOut(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	h := newHarness(t)
 	lemmyHost := lemmyHostname(t)
 	db := openTidepoolDB(t)
@@ -762,6 +1198,9 @@ func (h *harness) awaitFollowAccepted(t *testing.T, apID, when string) {
 // listing alone, and a sweep after that keeps it. The interval is an hour, so
 // only this test's sweeps run after the startup sweep.
 func TestFollowList_SkipNSFWUnfollowsACommunitySwitchedToNSFW(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	h := newHarness(t)
 	lemmyHost := lemmyHostname(t)
 	db := openTidepoolDB(t)
@@ -792,7 +1231,7 @@ func TestFollowList_SkipNSFWUnfollowsACommunitySwitchedToNSFW(t *testing.T) {
 	// The suite's subscribe closes Lemmy's first-contact Accept race and waits
 	// for accepted; the follow stays the instance entry's.
 	h.subscribeCommunity(t, "!"+name+"@"+lemmyHost)
-	owner.awaitRemoteFollowers(t, community.ID, 1, "after the instance entry's follow is accepted")
+	owner.AwaitRemoteFollowers(t, community.ID, 1, "after the instance entry's follow is accepted")
 
 	// ── Edited to NSFW: the next sweep unfollows it ──────────────────────
 	nsfw := true
@@ -807,7 +1246,7 @@ func TestFollowList_SkipNSFWUnfollowsACommunitySwitchedToNSFW(t *testing.T) {
 	if state, ok := h.findCommunity(t, community.APID, community.APID); ok {
 		t.Errorf("%s is still tracked as %q after the sweep unfollowed it", community.APID, state.FollowState)
 	}
-	owner.awaitRemoteFollowers(t, community.ID, 0, "after the sweep unfollowed it")
+	owner.AwaitRemoteFollowers(t, community.ID, 0, "after the sweep unfollowed it")
 
 	// ── Edited back: later sweeps follow it again through the listing ────
 	notNSFW := false
@@ -816,7 +1255,7 @@ func TestFollowList_SkipNSFWUnfollowsACommunitySwitchedToNSFW(t *testing.T) {
 		return tracksAll(tracked, community)
 	})
 	h.awaitFollowAccepted(t, community.APID, "after the listing followed it again")
-	owner.awaitRemoteFollowers(t, community.ID, 1, "after the listing followed it again")
+	owner.AwaitRemoteFollowers(t, community.ID, 1, "after the listing followed it again")
 
 	// ── One more sweep keeps it ──────────────────────────────────────────
 	result = h.reconcileSweep(t)

@@ -1,0 +1,22 @@
+{
+  "id": "https://piefed.test/activities/announce/Vd1aN2nO3uN4cE5",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/dislike/Vd6iS7lI8kE9oR0",
+    "type": "Dislike",
+    "actor": "https://piefed.test/u/bob",
+    "object": "https://piefed.test/post/42",
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ]
+}

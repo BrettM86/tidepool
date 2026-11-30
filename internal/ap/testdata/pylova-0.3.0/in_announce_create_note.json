@@ -1,0 +1,58 @@
+{
+  "id": "https://pylova.test/activities/announce/Nt5eA8bC1dE4fG7",
+  "type": "Announce",
+  "actor": "https://pylova.test/c/gardening",
+  "object": {
+    "id": "https://pylova.test/activities/create/Nc2lY5zA8bC1dE4",
+    "type": "Create",
+    "actor": "https://pylova.test/u/alice",
+    "object": {
+      "id": "https://pylova.test/comment/7",
+      "url": "https://pylova.test/comment/7",
+      "type": "Note",
+      "attributedTo": "https://pylova.test/u/alice",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://pylova.test/c/gardening"
+      ],
+      "tag": [],
+      "audience": "https://pylova.test/c/gardening",
+      "content": "<p>Mine <em>too</em>.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Mine *too*.",
+        "mediaType": "text/markdown"
+      },
+      "inReplyTo": "https://pylova.test/c/gardening/p/42/slug",
+      "published": "2026-11-02T12:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "contentMap": {
+        "en": "<p>Mine <em>too</em>.</p>\n"
+      },
+      "distinguished": false,
+      "flair": ""
+    },
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://pylova.test/c/gardening"
+    ],
+    "audience": "https://pylova.test/c/gardening"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://pylova.test/c/gardening/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

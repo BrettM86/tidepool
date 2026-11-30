@@ -1,0 +1,29 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/u/newsbot",
+  "type": "Service",
+  "name": "newsbot",
+  "preferredUsername": "newsbot",
+  "inbox": "https://mbin.test/u/newsbot/inbox",
+  "outbox": "https://mbin.test/u/newsbot/outbox",
+  "url": "https://mbin.test/u/newsbot",
+  "manuallyApprovesFollowers": false,
+  "discoverable": true,
+  "indexable": true,
+  "published": "2026-09-20T10:00:00+00:00",
+  "following": "https://mbin.test/u/newsbot/following",
+  "followers": "https://mbin.test/u/newsbot/followers",
+  "publicKey": {
+    "id": "https://mbin.test/u/newsbot#main-key",
+    "owner": "https://mbin.test/u/newsbot",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+  },
+  "endpoints": {
+    "sharedInbox": "https://mbin.test/f/inbox"
+  },
+  "summary": "<p>Automated tech headlines.</p>\n"
+}

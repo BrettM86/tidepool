@@ -233,22 +233,62 @@ func newWorker(t *testing.T, conn *sql.DB, sender ActivitySender, opts func(*Wor
 // F: retry taxonomy
 // ---------------------------------------------------------------------------
 
+// B1: Lemmy 0.19's dedupe body after a POST that got no answer settles the
+// delivery through the success path. The parent is a stored, unaccepted
+// bridge object whose Create carries its object id, and its child comment is
+// queued behind it on the same line, so the causal gate is exercised: the
+// dedupe stamps the parent accepted and the child goes out.
+//
+// Two histories: the first POST failed in transport (Lemmy may have recorded
+// and processed it, crates/apub/src/lib.rs:206-214), or the first POST was
+// answered and its worker crashed before settling, and the claim lapsed.
 func TestWorker_DuplicateActivityResponseIsDelivered(t *testing.T) {
-	conn := workerTestDB(t)
-	seedWorkerActor(t, conn, true, false)
-	id := seedDelivery(t, conn, "Create", "", createPayload("x"))
+	const parentPayloadID = "https://coves.social/ap/activity/parent"
+	for _, tc := range []struct {
+		name  string
+		crash bool
+	}{
+		{"after a transport error", false},
+		{"after a crash and a lapsed claim", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := workerTestDB(t)
+			seedWorkerActor(t, conn, true, false)
+			seedBridgeParent(t, conn, false) // stored, accepted_at NULL
+			parentID := seedParentDelivery(t, conn, pageParentPayload(gParentATURI))
+			childID := seedDelivery(t, conn, "Create", gParentATURI, createPayload("child"))
 
-	// The fake Lemmy in the OUTER test returns 400 + {"error":"activity was
-	// already received"} on a duplicate. THIS is the shape the worker keys on.
-	sender := senderReturning(httpErr(http.StatusBadRequest, `{"error":"activity was already received"}`))
-	w := newWorker(t, conn, sender, nil)
+			first := fmt.Errorf("read tcp 10.0.0.1:41234->192.0.2.1:443: i/o timeout")
+			if tc.crash {
+				first = nil // Lemmy answered; the worker died before settling
+			}
+			peer := newScriptedPeer(map[string][]error{parentPayloadID: {
+				first,
+				httpErr(http.StatusBadRequest, lemmyDedupeBody019),
+			}})
+			opts := func(o *WorkerOptions) { o.MaxAttempts = 8 }
+			w := newWorker(t, conn, peer, opts)
 
-	worked, err := w.DeliverNext(context.Background())
-	require.NoError(t, err)
-	assert.True(t, worked)
-	assert.Equal(t, store.DeliveryStateDelivered, getDelivery(t, conn, id).State,
-		"a 400 whose body reports an already-received activity is DELIVERED, never poisoned — "+
-			"redelivery after a crash is expected and safe")
+			if tc.crash {
+				crashDuringDelivery(t, conn, peer, parentID, opts)
+			} else {
+				deliverDue(t, conn, w)
+			}
+			require.False(t, rawAccepted(t, conn, gParentATURI), "the first POST did not settle the parent")
+			require.Equal(t, store.DeliveryStatePending, getDelivery(t, conn, childID).State)
+
+			deliverDue(t, conn, w) // the parent's redelivery meets the dedupe
+			deliverDue(t, conn, w) // the child, released by the parent's acceptance
+
+			assertDeliveredByDedupe(t, getDelivery(t, conn, parentID), lemmyDedupeBody019)
+			assert.True(t, rawAccepted(t, conn, gParentATURI),
+				"the dedupe opens the causal gate: the parent's acceptance is stamped")
+			assert.Equal(t, store.DeliveryStateDelivered, getDelivery(t, conn, childID).State,
+				"the child comment queued behind the parent is released and delivered")
+			assert.Equal(t, []string{parentPayloadID, parentPayloadID, "child"}, peer.posts(),
+				"the parent twice (the lost answer, the dedupe), then the child once")
+		})
+	}
 }
 
 func TestWorker_TransientFailuresRelease(t *testing.T) {
@@ -507,8 +547,10 @@ func TestWorker_VoteUndoRejectionPoisonsAtOnceAndFreesTheLine(t *testing.T) {
 			httpErr(http.StatusRequestTimeout, ""), nil, store.DeliveryStatePending, false, false},
 		{"Undo{Dislike} answered 429 is retried", "Undo", "Dislike",
 			httpErr(http.StatusTooManyRequests, ""), nil, store.DeliveryStatePending, false, false},
-		{"Undo{Like} answered the duplicate 400 is delivered", "Undo", "Like",
-			httpErr(http.StatusBadRequest, `{"error":"activity was already received"}`), nil, store.DeliveryStateDelivered, true, true},
+		// A dedupe answer to the first POST follows no unanswered one, so it is
+		// a refusal like any other 400 (dedupeVerdictFor).
+		{"Undo{Like} answered the dedupe 400 on its first POST is refused", "Undo", "Like",
+			httpErr(http.StatusBadRequest, `{"error":"unknown","message":""}`), nil, store.DeliveryStatePoisoned, true, true},
 		{"Undo{Follow} answered 400 is retried", "Undo", "Follow",
 			httpErr(http.StatusBadRequest, `{"error":"couldnt_find_object"}`), nil, store.DeliveryStatePending, false, false},
 		{"Delete answered 400 is retried", "Delete", "",
@@ -640,10 +682,76 @@ func TestWorker_VoteUndoRejectionPoisonsAtOnceAndFreesTheLine(t *testing.T) {
 	}
 }
 
-// failingDeleteVotes fails the Undo-side ledger write (the row delete) on demand.
+// TestWorker_VoteUndoDedupeAfterRejectionClearsTheVote: a vote Undo whose
+// earlier POST was refused (rejected_status_code recorded) meets Lemmy's
+// dedupe on its retry. That is terminal, and like any vote Undo refusal it is
+// retired by rejectVoteUndo: the delivery is poisoned AND the withdrawn vote
+// row is cleared, never left counted.
+func TestWorker_VoteUndoDedupeAfterRejectionClearsTheVote(t *testing.T) {
+	const subjectAPID = "https://lemmy.world/post/1"
+	conn := workerTestDB(t)
+	ctx := context.Background()
+	seedWorkerActor(t, conn, true, false)
+
+	innerID := "https://coves.social/ap/activity/" + repeatHex64("inner-Like")
+	undoID := "https://coves.social/ap/activity/" + repeatHex64("Undo")
+	voteATURI := "at://" + wActorDID + "/social.coves.feed.vote/3lzvoteundo"
+	_, err := store.NewOutboundVotes(conn).Upsert(ctx, store.OutboundVote{
+		VoteATURI:            voteATURI,
+		ActorDID:             wActorDID,
+		SubjectATURI:         "at://" + wCommunityDID + "/social.coves.community.postv2/3lzpost",
+		SubjectAPID:          subjectAPID,
+		CommunityDID:         wCommunityDID,
+		Direction:            "up",
+		CurrentActivityID:    innerID,
+		DeliveredState:       store.DeliveredStateDelivered,
+		RetractionActivityID: undoID,
+	})
+	require.NoError(t, err)
+
+	payload := []byte(fmt.Sprintf(
+		`{"id":%q,"type":"Undo","actor":%q,"object":{"type":"Like","id":%q,"actor":%q,"object":%q}}`,
+		undoID, wActorID, innerID, wActorID, subjectAPID))
+	subjectID := seedDelivery(t, conn, "Undo", "", payload)
+	require.Equal(t, undoID, subjectID)
+	// An earlier POST of this id was refused with a 400 after the peer
+	// recorded it.
+	result, err := conn.ExecContext(ctx,
+		`UPDATE outbound_deliveries SET rejected_status_code = 400 WHERE activity_id = $1`, undoID)
+	require.NoError(t, err)
+	affected, err := result.RowsAffected()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), affected)
+
+	peer := newScriptedPeer(map[string][]error{undoID: {httpErr(http.StatusBadRequest, lemmyDedupeBody019)}})
+	w := newWorker(t, conn, peer, func(o *WorkerOptions) { o.MaxAttempts = 8 })
+	deliverDue(t, conn, w)
+
+	d := getDelivery(t, conn, undoID)
+	assert.Equal(t, store.DeliveryStatePoisoned, d.State,
+		"the dedupe after a recorded refusal is terminal")
+	assert.Equal(t, "4xx", d.LastErrorClass)
+	assert.Equal(t, lemmyDedupeBody019, d.ResponseExcerpt)
+	assert.Equal(t, 1, d.Attempts, "poisoned on this attempt, not by the cap")
+
+	_, voteErr := store.NewOutboundVotes(conn).GetByATURI(ctx, voteATURI)
+	assert.Truef(t, errors.IsNotFound(voteErr),
+		"the withdrawn vote row is cleared when its Undo is retired, got %v", voteErr)
+}
+
+// failingDeleteVotes fails the Undo-side ledger write (the row delete), or a
+// Like/Dislike's delivered-state write, on demand.
 type failingDeleteVotes struct {
 	store.OutboundVotes
-	failDelete bool
+	failDelete            bool
+	failSetDeliveredState bool
+}
+
+func (f *failingDeleteVotes) SetDeliveredState(ctx context.Context, voteATURI string, state store.DeliveredState) error {
+	if f.failSetDeliveredState {
+		return stderrors.New("ledger state write failed")
+	}
+	return f.OutboundVotes.SetDeliveredState(ctx, voteATURI, state)
 }
 
 func (f *failingDeleteVotes) Delete(ctx context.Context, voteATURI string) error {

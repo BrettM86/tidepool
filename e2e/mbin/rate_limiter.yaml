@@ -1,0 +1,126 @@
+# The mbin lane's rate limits (docker-compose.e2e.yml bind-mounts this over
+# /app/config/packages/rate_limiter.yaml in the mbin and mbin-messenger
+# services). Why: Mbin's own limits, read from the pinned image, apply to
+# every account with no admin or bot bypass, and a test suite creates far
+# more than they allow from one address (handle-tls): two OAuth clients every
+# six hours (each lane user is one client), two API entries every six
+# minutes, three magazines every six hours. Every key of the image's file is
+# kept with its policy and interval; only the abuse limits are raised (the prod
+# value is noted on each line). api_magazine is added because upstream
+# references it without defining it. This is configuration, not a change to
+# Mbin's HTTP client or federation code.
+framework:
+  rate_limiter:
+    anonymous_api_read:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 60
+      interval: '60 seconds'
+    api_oauth_client:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 2
+      interval: '360 minutes'
+    api_oauth_token_revoke:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 60
+      interval: '30 seconds'
+    api_oauth_client_delete:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 5
+      interval: '5 minutes'
+    api_delete:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 240
+      interval: '2 minutes'
+    api_message:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 120
+      interval: '60 seconds'
+    api_report:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 10
+      interval: '300 seconds'
+    api_read:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 240
+      interval: '2 minutes'
+    api_update:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 120
+      interval: '2 minutes'
+    api_vote:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 220
+      interval: '60 minutes'
+    api_entry:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 2
+      interval: '6 minutes'
+    api_post:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 10
+      interval: '20 minutes'
+    api_image:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 5
+      interval: '30 minutes'
+    api_comment:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 20
+      interval: '10 minutes'
+    api_notification:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 240
+      interval: '2 minutes'
+    api_moderate:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 360
+      interval: '2 minutes'
+    vote:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 220
+      interval: '60 minutes'
+    entry:
+      policy: 'fixed_window'
+      limit: 100000  # prod: 20
+      interval: '60 minutes'
+    entry_comment:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 30
+      interval: '60 minutes'
+    post:
+      policy: 'fixed_window'
+      limit: 100000  # prod: 30
+      interval: '60 minutes'
+    post_comment:
+      policy: 'sliding_window'
+      limit: 100000  # prod: 40
+      interval: '60 minutes'
+    user_register:
+      policy: 'fixed_window'
+      limit: 100000  # prod: 2
+      interval: '360 minutes'
+    magazine:
+      policy: 'fixed_window'
+      limit: 100000  # prod: 3
+      interval: '360 minutes'
+    contact:
+      policy: 'fixed_window'
+      limit: 100000  # prod: 3
+      interval: '2 minutes'
+    user_delete:
+      policy: 'fixed_window'
+      limit: 100000  # prod: 4
+      interval: '1 day'
+    # Kept at prod: not an abuse limit but Mbin's per-actor dedupe of remote
+    # actor refetches (mbin src/Service/ActivityPubManager.php:271-276), part
+    # of the federation behaviour under test.
+    ap_update_actor:
+      policy: 'sliding_window'
+      limit: 1
+      interval: '5 minutes'
+    # Not defined upstream, although POST /api/magazine needs it (mbin
+    # src/Controller/Api/Magazine/Admin/MagazineCreateApi.php:57).
+    api_magazine:
+      policy: 'sliding_window'
+      limit: 100000
+      interval: '360 minutes'

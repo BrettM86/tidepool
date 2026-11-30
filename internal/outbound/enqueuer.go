@@ -147,7 +147,7 @@ func (e *Enqueuer) EnqueueActivity(ctx context.Context, tx *sql.Tx, actorDID, or
 
 	// The object mapping (bridge-origin) makes GET /ap/object serve the record.
 	// Votes have no servable object and a self-delete maps nothing new.
-	if mapping, ok, err := e.objectMapping(intent); err != nil {
+	if mapping, ok, err := e.objectMapping(intent, parentATURI); err != nil {
 		return err
 	} else if ok {
 		if _, err := e.apObjects.PutMappingTx(ctx, tx, mapping); err != nil {
@@ -418,9 +418,10 @@ func (e *Enqueuer) Inbox(ctx context.Context, communityAPID string) (string, err
 // objectMapping derives the bridge-origin ap_objects mapping for an intent that
 // produces a servable object (a comment or post create/update). Votes have no
 // object; a self-delete's object was mapped on its create. ok=false means no
-// mapping is written.
-func (e *Enqueuer) objectMapping(intent consume.Intent) (store.APObjectMapping, bool, error) {
-	var atURI, apType, communityDID string
+// mapping is written. parentATURI is the activity's causal parent, which for a
+// comment is what it replies to: recorded as the mapping's parent edge.
+func (e *Enqueuer) objectMapping(intent consume.Intent, parentATURI string) (store.APObjectMapping, bool, error) {
+	var atURI, apType, communityDID, commentParentATURI string
 	var snapshot []byte
 	switch typed := intent.(type) {
 	case consume.CommentIntent:
@@ -429,6 +430,7 @@ func (e *Enqueuer) objectMapping(intent consume.Intent) (store.APObjectMapping, 
 		}
 		atURI, apType, snapshot = typed.ATURI, "Note", typed.Snapshot
 		communityDID = typed.CommunityDID
+		commentParentATURI = parentATURI
 	case consume.PostIntent:
 		if typed.Op == "delete" {
 			return store.APObjectMapping{}, false, nil
@@ -468,6 +470,7 @@ func (e *Enqueuer) objectMapping(intent consume.Intent) (store.APObjectMapping, 
 		// cannot be read off DID — and every announced moderation action
 		// against native content is refused before it is even evaluated.
 		CommunityDID: communityDID,
+		ParentATURI:  commentParentATURI,
 		Collection:   parts[1],
 		RKey:         parts[2],
 		CID:          cid,

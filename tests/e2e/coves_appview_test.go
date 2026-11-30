@@ -147,13 +147,16 @@ func (h *harness) fetchImage(method, imageURL string) (imageResponse, error) {
 // post's image blob through its proxy, and refuses a blob that exists on the
 // PDS but no indexed record references.
 func TestCovesAppView_ServesIndexedImageBlob(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 
-	owner := h.registerUser(t, h.uniqueName(t, "img_own"))
+	owner := h.peer.RegisterUser(t, h.uniqueName(t, "img_own"))
 	name := h.uniqueName(t, "img_comm")
-	community := owner.createCommunity(t, name, "appview images "+name)
-	sub := h.subscribeCommunity(t, "!"+name+"@lemmy")
+	community := owner.CreateCommunity(t, name, "appview images "+name)
+	sub := h.subscribeCommunity(t, "!"+name+"@"+h.peer.Host(t))
 	if sub.DID == "" {
 		t.Fatalf("subscribed %s but the bridge reported no community DID: %+v", name, sub)
 	}
@@ -161,15 +164,13 @@ func TestCovesAppView_ServesIndexedImageBlob(t *testing.T) {
 
 	h.awaitAppViewCommunityIndexed(t, sub.DID)
 
-	pds := &pdsClient{http: h.http}
-	if err := pds.createSession(nativeHandle, nativePassword); err != nil {
-		t.Fatalf("createSession as the native bootstrap account %q at %s: %v", nativeHandle, pdsURL(), err)
-	}
+	pds, _ := newNativeAccount(t, h, "avimg")
 
-	// The PDS account and the fixture bytes are the same on every run, so the
-	// committed fixtures alone would give the same (DID, CID) pairs as an
-	// earlier run against the same stack. Each upload carries a tEXt chunk
-	// with this run's suffix, which gives it a CID no earlier run produced.
+	// The account is new on every run, so its DID already makes each
+	// (DID, CID) pair new. The fixture bytes are not: each upload carries a
+	// tEXt chunk with this run's suffix, so the CID is also one no earlier
+	// run produced, which keeps the before-any-post 404 check meaningful on
+	// its own.
 	upload := func(fixture string) map[string]any {
 		base, err := os.ReadFile(filepath.Join("testdata", fixture))
 		if err != nil {

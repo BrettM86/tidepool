@@ -301,7 +301,9 @@ func (h *Handler) recordedCommunityBlockAnnouncer(ctx context.Context, event *st
 	if err != nil {
 		return nil, fmt.Errorf("ingest: look up announcing community %s: %w", event.ActorID, err)
 	}
-	if announcer.FollowState == store.FollowStateNone {
+	// handleAnnounce's followed-community gate: a rejected community is
+	// unfollowed like none, a gave_up one gated like pending.
+	if announcer.FollowState == store.FollowStateNone || announcer.FollowState == store.FollowStateRejected {
 		return nil, nil
 	}
 	if envelope != nil {
@@ -560,7 +562,8 @@ func (a *Admin) handleBackfillRemovalWithholds(w http.ResponseWriter, r *http.Re
 	ctx := r.Context()
 	var communityDIDs []string
 	seen := map[string]bool{}
-	for _, state := range []store.FollowState{store.FollowStateAccepted, store.FollowStatePending, store.FollowStateNone} {
+	for _, state := range []store.FollowState{store.FollowStateAccepted, store.FollowStatePending,
+		store.FollowStateRejected, store.FollowStateGaveUp, store.FollowStateNone} {
 		communities, err := a.communities.ListByFollowState(ctx, state)
 		if err != nil {
 			a.logger.Error("removal withhold back-fill: list communities", "state", state, "error", err)

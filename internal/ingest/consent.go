@@ -23,6 +23,9 @@ import (
 	"context"
 	"expvar"
 	"fmt"
+	"net/url"
+	"slices"
+	"strings"
 	"time"
 
 	"tidepool/internal/ap"
@@ -115,6 +118,11 @@ func (h *Handler) applyProfileUpdate(ctx context.Context, actorDoc *ap.Object, s
 // nothing is removed because nothing was ever materialized, and the marker is
 // scoped to the announcing community so it cannot suppress anyone else's
 // content. Everything else drops.
+//
+// On a PieFed-family community the community's Announce does not vouch for
+// the decision, so an announced Delete by someone neither the content's author
+// nor a moderator of the community changes nothing, and the author's own
+// Delete is an author delete whatever it carries (refusePiefedFamilyDelete).
 func (h *Handler) handleDelete(ctx context.Context, del *ap.Object, signer string, announcer *store.Community) error {
 	targetID := refID(del.Object)
 	if targetID == "" {
@@ -139,11 +147,19 @@ func (h *Handler) handleDelete(ctx context.Context, del *ap.Object, signer strin
 	// hand one community the power to destroy content in all the others.
 	byAuthor := false
 	if announcer != nil {
-		handled, authored, err := h.moderateAnnouncedDelete(ctx, del, targetID, announcer)
-		if err != nil || handled {
+		refused, authorDelete, err := h.refusePiefedFamilyDelete(ctx, del, targetID, announcer)
+		if err != nil || refused {
 			return err
 		}
-		byAuthor = authored
+		if authorDelete {
+			byAuthor = true
+		} else {
+			handled, authored, err := h.moderateAnnouncedDelete(ctx, del, targetID, announcer)
+			if err != nil || handled {
+				return err
+			}
+			byAuthor = authored
+		}
 	}
 
 	// Record the tombstone marker BEFORE deleting: if this is a Delete for
@@ -281,7 +297,7 @@ func (h *Handler) moderateAnnouncedDelete(ctx context.Context, del *ap.Object, t
 			return true, false, h.moderateNativeComment(ctx, del, mapping, announcer)
 		}
 		if mapping.Collection == materialize.CollectionComment {
-			return h.removeBridgedComment(ctx, del, mapping)
+			return h.removeBridgedComment(ctx, del, mapping, announcer)
 		}
 		return false, false, nil
 	}
@@ -306,7 +322,14 @@ func (h *Handler) moderateAnnouncedDelete(ctx context.Context, del *ap.Object, t
 // removal. The comment's record and mapping stay, and a removal record is
 // written into the community that owns the comment's thread. Only the author's
 // own summary-less Delete is declined, so it takes the v1 record delete.
-func (h *Handler) removeBridgedComment(ctx context.Context, del *ap.Object, mapping *store.APObjectMapping) (handled, byAuthor bool, err error) {
+//
+// A removal carrying withReplies:true (Lemmy 1.0, deletion/delete.rs:176-200)
+// removes every live bridged comment under it the announcer owns, with the
+// same code and reason; a descendant already removed for another reason (an
+// author-banned removal) is left as it is. On a PieFed-family community
+// (communityRestoresWithoutSummary) the cascade never runs: the announced
+// Delete vouches only for its own actor, not for the subtree.
+func (h *Handler) removeBridgedComment(ctx context.Context, del *ap.Object, mapping *store.APObjectMapping, announcer *store.Community) (handled, byAuthor bool, err error) {
 	removal, err := h.deleteIsCommunityRemoval(ctx, del, mapping)
 	if err != nil {
 		return false, false, err
@@ -325,13 +348,53 @@ func (h *Handler) removeBridgedComment(ctx context.Context, del *ap.Object, mapp
 	h.logger.Info("community removed a bridged comment; removal record published",
 		"ap_id", mapping.APID, "at_uri", mapping.ATURI, "activity", del.ID,
 		"summary_present", del.HasSummary())
+	if !cascadesToReplies(del) {
+		return true, false, nil
+	}
+	piefedFamily, err := h.communityRestoresWithoutSummary(ctx, announcer)
+	if err != nil {
+		return true, false, err
+	}
+	if piefedFamily {
+		h.logger.Info("withReplies removal not cascaded: a PieFed-family community's announced delete does not vouch for the replies",
+			"ap_id", mapping.APID, "activity", del.ID)
+		return true, false, nil
+	}
+	descendants, err := h.bridgedCommentDescendants(ctx, mapping, announcer)
+	if err != nil {
+		return true, false, err
+	}
+	removed := 0
+	for _, descendant := range descendants {
+		code, err := h.standingCommentRemovalCode(ctx, announcer.DID, descendant)
+		if err != nil {
+			return true, false, err
+		}
+		if code != "" && code != materialize.RemovalCodeModeratorDiscretion {
+			h.logger.Info("withReplies removal left a reply removed for another reason",
+				"ap_id", descendant.APID, "target", mapping.APID, "code", code, "activity", del.ID)
+			continue
+		}
+		if err := publisher.RemoveBridgedComment(ctx, descendant,
+			materialize.RemovalCodeModeratorDiscretion, del.Summary); err != nil {
+			return true, false, fmt.Errorf("ingest: remove reply %s under %s: %w", descendant.APID, mapping.APID, err)
+		}
+		removed++
+	}
+	h.logger.Info("community removed the replies under a bridged comment",
+		"ap_id", mapping.APID, "activity", del.ID, "replies", removed)
 	return true, false, nil
 }
 
 // deleteIsCommunityRemoval is the removal predicate for bridged content: the
 // Delete carries a `summary` (presence, never emptiness), or carries none and is
 // not provably by the author (see moderateAnnouncedDelete for why anything not
-// provably the author's is read as the community-scoped action).
+// provably the author's is read as the community-scoped action). It gates the
+// announced Delete and, on the restore side, the lift of a bridged comment's
+// removal on a community that is not PieFed-family (liftBridgedCommentRemoval).
+// On a PieFed-family community an announced Delete reaches it only after
+// refusePiefedFamilyDelete passed its actor as a moderator who is not the
+// author; the author's own Delete never reaches it there.
 func (h *Handler) deleteIsCommunityRemoval(ctx context.Context, del *ap.Object, mapping *store.APObjectMapping) (bool, error) {
 	if del.HasSummary() {
 		return true, nil
@@ -344,12 +407,21 @@ func (h *Handler) deleteIsCommunityRemoval(ctx context.Context, del *ap.Object, 
 }
 
 // deleteIsByAuthor reports whether the inner Delete is attributed to the
-// bridged author of the mapped record. Unresolvable in any way — no actor id,
-// no author on the mapping, no bridged_actors row — answers FALSE: the
+// bridged author of the mapped record (actorIsAuthor). On the restore side of
+// a bridged comment on a community that is not PieFed-family, a summary-less
+// Undo whose inner Delete is not provably the author's is read as the
+// community's and lifts its removal. That is no more than the announcing
+// community could already do by adding a summary.
+func (h *Handler) deleteIsByAuthor(ctx context.Context, del *ap.Object, mapping *store.APObjectMapping) (bool, error) {
+	return h.actorIsAuthor(ctx, refID(del.Actor), mapping)
+}
+
+// actorIsAuthor reports whether actorID is the bridged author of the mapped
+// record. Unresolvable in any way — no actor id, no author on the mapping, no
+// bridged_actors row (a native author has none) — answers FALSE: the
 // destructive path needs a positive identification, not the absence of a
 // contradiction.
-func (h *Handler) deleteIsByAuthor(ctx context.Context, del *ap.Object, mapping *store.APObjectMapping) (bool, error) {
-	actorID := refID(del.Actor)
+func (h *Handler) actorIsAuthor(ctx context.Context, actorID string, mapping *store.APObjectMapping) (bool, error) {
 	if actorID == "" || mapping.AuthorDID == "" {
 		return false, nil
 	}
@@ -361,6 +433,211 @@ func (h *Handler) deleteIsByAuthor(ctx context.Context, del *ap.Object, mapping 
 		return false, fmt.Errorf("ingest: resolve author %s of %s: %w", mapping.AuthorDID, mapping.APID, err)
 	}
 	return author.APActorID == actorID, nil
+}
+
+// postRemovalLift decides whether an announced Undo{Delete} of a bridged
+// postv2 lifts a community removal. On a PieFed-family community
+// (communityRestoresWithoutSummary) it lifts only a moderator's Undo, decided
+// by piefedFamilyUndoLifts, and only when a removal stands: with none there is
+// nothing to lift and the moderators collection is not read. Elsewhere a
+// summary present lifts and a summary-less Undo is an author's undelete that
+// lifts nothing: Lemmy 0.19 accepts Undo{Delete} from any actor on the post's
+// own instance, clears `deleted`, leaves `removed`, and announces it, so
+// reading it as a lift would let any account on that instance undo a
+// moderator's removal.
+func (h *Handler) postRemovalLift(ctx context.Context, undo, del *ap.Object, mapping *store.APObjectMapping, announcer *store.Community) (bool, error) {
+	piefedFamily, err := h.communityRestoresWithoutSummary(ctx, announcer)
+	if err != nil {
+		return false, err
+	}
+	if !piefedFamily {
+		return del.HasSummary(), nil
+	}
+	stands, err := h.removalRecordStands(ctx, announcer.DID, mapping)
+	if err != nil || !stands {
+		return false, err
+	}
+	return h.piefedFamilyUndoLifts(ctx, undo, del, mapping, announcer)
+}
+
+// piefedFamilyUndoLifts decides an announced Undo{Delete} of a removal on a
+// PieFed-family community. PieFed and PyLova announce an Undo{Delete} to
+// followers verbatim even after refusing it (piefed
+// app/activitypub/routes.py:1705-1722: the permission check lives in
+// restore_post_or_comment, the announce runs regardless), so the community's
+// Announce vouches only that the Undo's own actor sent it. The inner Delete is
+// inline and written by that same sender, so its actor and summary decide
+// nothing here. The Undo lifts the removal when its actor is in the
+// community's moderators collection, read fresh from the Group
+// (actorModeratesCommunity), and is not the content's author: an author's own
+// Undo never lifts a removal of their content, moderator or not. Instance
+// admins are not recognised, because PieFed publishes no list of them, so an
+// admin who is not a moderator of the community cannot restore content on
+// Coves. A refused Undo is logged; del is read only to word that log.
+func (h *Handler) piefedFamilyUndoLifts(ctx context.Context, undo, del *ap.Object, mapping *store.APObjectMapping, announcer *store.Community) (bool, error) {
+	undoActor := refID(undo.Actor)
+	authored, err := h.actorIsAuthor(ctx, undoActor, mapping)
+	if err != nil {
+		return false, err
+	}
+	if authored {
+		message := "announced undo of a delete is the author's; any moderator removal stays standing"
+		if !del.HasSummary() {
+			message = "summary-less " + message
+		}
+		h.logger.Info(message, "ap_id", mapping.APID, "activity", undo.ID, "actor", undoActor)
+		return false, nil
+	}
+	moderator, err := h.actorModeratesCommunity(ctx, announcer, undoActor)
+	if err != nil {
+		return false, err
+	}
+	if !moderator {
+		h.logger.Info("announced undo of a removal is not by a moderator of the community; the removal stays standing",
+			"ap_id", mapping.APID, "activity", undo.ID, "undo_actor", undoActor,
+			"community", announcer.APGroupID)
+		return false, nil
+	}
+	return true, nil
+}
+
+// refusePiefedFamilyDelete decides an announced Delete on a PieFed-family
+// community (communityRestoresWithoutSummary). PieFed and PyLova announce a
+// Delete to followers verbatim even after refusing it (piefed
+// app/activitypub/routes.py:1284: the permission check lives in
+// delete_post_or_comment, the announce runs regardless), so only the Delete's
+// own actor is vouched for.
+//
+//   - The content's author: byAuthor, an author delete whatever the Delete
+//     carries. handleDelete skips moderateAnnouncedDelete, so a summary writes
+//     no removal record and withReplies cascades nothing.
+//   - A member of the community's moderators collection, read fresh from the
+//     Group (actorModeratesCommunity): neither result is set and the ordinary
+//     path runs. moderateAnnouncedDelete applies it as a community removal of
+//     mapped postv2 and comment content; a legacy post or an id the bridge
+//     never mapped is tombstoned and deleted.
+//   - Anyone else: refused, so handleDelete consumes it with nothing written:
+//     no removal record, no tombstone marker, no delete. That includes a
+//     legacy post and an id the bridge never mapped.
+//
+// Instance admins are not recognised, because PieFed publishes no list of
+// them, so an admin who is not a moderator of the community cannot remove
+// content on Coves.
+//
+// The moderators collection is read only when the actor is not the author.
+// A Delete of the Group itself is not content and is left to the ordinary
+// path. Every other software sets neither result without a read.
+func (h *Handler) refusePiefedFamilyDelete(ctx context.Context, del *ap.Object, targetID string, announcer *store.Community) (refused, byAuthor bool, err error) {
+	if targetID == announcer.APGroupID {
+		return false, false, nil
+	}
+	piefedFamily, err := h.communityRestoresWithoutSummary(ctx, announcer)
+	if err != nil || !piefedFamily {
+		return false, false, err
+	}
+	actorID := refID(del.Actor)
+	mapping, err := h.objects.GetByAPID(ctx, targetID)
+	switch {
+	case err == nil:
+		authored, err := h.actorIsAuthor(ctx, actorID, mapping)
+		if err != nil || authored {
+			return false, authored, err
+		}
+	case !errors.IsNotFound(err):
+		return false, false, fmt.Errorf("ingest: look up mapping for delete of %s: %w", targetID, err)
+	}
+	moderator, err := h.actorModeratesCommunity(ctx, announcer, actorID)
+	if err != nil || moderator {
+		return false, false, err
+	}
+	h.logger.Info("announced delete is by neither the content's author nor a moderator of the community; nothing changes",
+		"ap_id", targetID, "activity", del.ID, "actor", actorID, "community", announcer.APGroupID)
+	return true, false, nil
+}
+
+// actorModeratesCommunity reports whether actorID is in the announcing
+// community's moderators collection, fetched fresh from the Group at this
+// moment (materialize.CommunityModerators); nothing stored is consulted, so a
+// moderator dropped from the collection since an earlier decision is refused
+// at the next one. An empty actorID moderates nothing and reads nothing.
+//
+// A failed read decides nothing and is returned as a retryable error. A
+// validation cause (a document at the collection's IRI that is not a
+// collection) is carried as text, not wrapped, since the queue would poison
+// it at once and a moderator's removal or restore must not be lost to a
+// peer's transient misconfiguration. Any other cause stays wrapped, so a
+// gone host is still errors.IsHostGone. An announced Delete or Undo{Delete}
+// is not content the queue's deferrer takes, so a host-gone read is retried
+// with backoff like any other failure and poisoned at the attempt cap.
+func (h *Handler) actorModeratesCommunity(ctx context.Context, announcer *store.Community, actorID string) (bool, error) {
+	if actorID == "" {
+		return false, nil
+	}
+	moderators, err := h.mat.CommunityModerators(ctx, announcer.APGroupID)
+	if errors.IsValidation(err) {
+		return false, fmt.Errorf("ingest: read the moderators of %s: %v", announcer.APGroupID, err)
+	}
+	if err != nil {
+		return false, fmt.Errorf("ingest: read the moderators of %s: %w", announcer.APGroupID, err)
+	}
+	return slices.Contains(moderators, actorID), nil
+}
+
+// removalRecordStands reports whether communityDID's repo holds a removal
+// record for the mapped content.
+func (h *Handler) removalRecordStands(ctx context.Context, communityDID string, mapping *store.APObjectMapping) (bool, error) {
+	_, _, err := h.records.GetRecord(ctx, communityDID, materialize.CollectionRemoval,
+		materialize.SubjectRKey(mapping.ATURI))
+	if errors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("ingest: read removal of %s: %w", mapping.APID, err)
+	}
+	return true, nil
+}
+
+// communityRestoresWithoutSummary reports whether the announcing community's
+// host runs PieFed-family software, whose moderator restore is a summary-less
+// Undo{Delete}. It is the PieFed-family gate for announced Deletes and Undos
+// alike: where it answers true the announced activity vouches only for its own
+// actor, and authority is decided by authorship and the moderators collection. Both PieFed (piefed app/activitypub/routes.py:197-199,
+// :224-226) and PyLova (pylova app/activitypub/routes.py:180-183,
+// :207-210) report nodeinfo software.name "piefed". It reads only the stored
+// instances row, which the materializer's nodeinfo discovery writes with the
+// community's profile, and never runs discovery. No row or no name is unknown
+// software and answers false.
+func (h *Handler) communityRestoresWithoutSummary(ctx context.Context, announcer *store.Community) (bool, error) {
+	if announcer == nil {
+		return false, nil
+	}
+	software, err := hostSoftwareName(ctx, h.instances, announcer.APGroupID)
+	if err != nil {
+		return false, err
+	}
+	return strings.EqualFold(software, "piefed"), nil
+}
+
+// hostSoftwareName is the stored nodeinfo software name of the host serving
+// iri. It reads only the instances row and never runs discovery; an
+// unparseable iri, no row, or no name answers "" (unknown software).
+func hostSoftwareName(ctx context.Context, instances store.InstanceDiscovery, iri string) (string, error) {
+	u, err := url.Parse(iri)
+	if err != nil {
+		return "", nil
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return "", nil
+	}
+	instance, err := instances.Get(ctx, host)
+	if errors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("ingest: read instance software for %s: %w", host, err)
+	}
+	return instance.SoftwareName, nil
 }
 
 // announcerGroupID is the announcing community's AP group id, or "" for a
@@ -474,6 +751,33 @@ func (h *Handler) handleUndoDelete(ctx context.Context, undo, del *ap.Object, si
 
 	mapping, err := h.objects.GetByAPID(ctx, targetID)
 	if errors.IsNotFound(err) {
+		// With no marker this context can see there is nothing to retract,
+		// so nothing else is read.
+		tombstoned, err := h.tombstones.ExistsFor(ctx, targetID, scope)
+		if err != nil {
+			return fmt.Errorf("ingest: tombstone check for %s: %w", targetID, err)
+		}
+		if !tombstoned {
+			return skip(undo.ID, "restore for an id the bridge never deleted: "+targetID)
+		}
+		// A PieFed-family community re-announces an Undo{Delete} it refused,
+		// so its marker is retracted only on a listed moderator's Undo.
+		piefedFamily, err := h.communityRestoresWithoutSummary(ctx, announcer)
+		if err != nil {
+			return err
+		}
+		if piefedFamily {
+			actorID := refID(undo.Actor)
+			moderator, err := h.actorModeratesCommunity(ctx, announcer, actorID)
+			if err != nil {
+				return err
+			}
+			if !moderator {
+				h.logger.Info("announced undo of a delete of an unmapped id is not by a moderator of the community; the marker stands",
+					"ap_id", targetID, "activity", undo.ID, "actor", actorID, "community", announcer.APGroupID)
+				return skip(undo.ID, "undo of a delete marker by an actor who does not moderate "+announcer.APGroupID)
+			}
+		}
 		return h.retractDeleteMarker(ctx, undo.ID, targetID, scope)
 	}
 	if err != nil {
@@ -495,7 +799,7 @@ func (h *Handler) handleUndoDelete(ctx context.Context, undo, del *ap.Object, si
 	// tombstoning our own AP id — after which moderateAnnouncedDelete declines
 	// forever on IsDeleted() and the post can never be moderated again.
 	if mapping.Origin == store.OriginBridge {
-		return h.restoreNativeContent(ctx, undo, mapping, announcer, scope)
+		return h.restoreNativeContent(ctx, undo, del, mapping, announcer, scope)
 	}
 
 	if announcer == nil {
@@ -517,6 +821,34 @@ func (h *Handler) handleUndoDelete(ctx context.Context, undo, del *ap.Object, si
 	boundCommunityIRI := announcerGroupID(announcer)
 	if boundCommunityIRI == "" {
 		return skip(undo.ID, "bare restore of "+targetID+" is not applied: only an announced restore re-materializes")
+	}
+
+	// A PieFed-family community re-announces an Undo{Delete} it refused, and
+	// PieFed serves deleted content with 200, so the fetch below cannot stop
+	// a restore nobody was entitled to make. Deleted content comes back there
+	// only on an Undo by its author or a listed moderator, decided before the
+	// fetch. Lifting a standing removal stays piefedFamilyUndoLifts' rule.
+	if wasDeleted {
+		entitled, err := h.piefedFamilyUndoRestores(ctx, undo, mapping, announcer)
+		if err != nil {
+			return err
+		}
+		if !entitled {
+			return skip(undo.ID, "undo of a delete by an actor who is neither the author of "+targetID+
+				" nor a moderator of "+announcer.APGroupID)
+		}
+	}
+
+	// Whether this Undo lifts a postv2 removal is decided before the fetch and
+	// every mutation below, so a failed read of the author or the instance
+	// row changes nothing. It depends only on the Undo, the announcer and the
+	// mapping read above; it is applied after the re-materialization.
+	liftPostRemoval := false
+	if mapping.Collection == materialize.CollectionPostV2 {
+		liftPostRemoval, err = h.postRemovalLift(ctx, undo, del, mapping, announcer)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Pinned to the target's own authority: this fetch's answer is what
@@ -558,7 +890,7 @@ func (h *Handler) handleUndoDelete(ctx context.Context, undo, del *ap.Object, si
 	// and before the re-materialization, so lifting it does not depend on
 	// HandleUpdate succeeding.
 	if mapping.Collection == materialize.CollectionComment && !wasDeleted {
-		if err := h.liftBridgedCommentRemoval(ctx, undo, del, mapping); err != nil {
+		if err := h.liftBridgedCommentRemoval(ctx, undo, del, mapping, announcer); err != nil {
 			return err
 		}
 	}
@@ -610,20 +942,57 @@ func (h *Handler) handleUndoDelete(ctx context.Context, undo, del *ap.Object, si
 	// restore.
 	//
 	// Lifting a REMOVAL is a community decision, so only the community may
-	// make it: an ANNOUNCED undo of a delete that carried a summary — the same
-	// pair of signals that produced the removal in the first place.
+	// make it (postRemovalLift, decided before the fetch). On Lemmy and
+	// unknown software that is an ANNOUNCED undo whose undone Delete carries a
+	// summary; a
+	// summary-less one is an author undelete and lifts nothing. On a
+	// PieFed-family community it is an Undo whose own actor is a moderator of
+	// the community, read fresh from its moderators collection, and not the
+	// post's author, whatever the inner Delete says.
 	//
 	// A BARE undo never gets here: a bare restore of content is dropped before
 	// the fetch.
-	if mapping.Collection == materialize.CollectionPostV2 && announcer != nil && del.HasSummary() {
+	if mapping.Collection == materialize.CollectionPostV2 && announcer != nil && liftPostRemoval {
 		if err := h.mat.RestorePost(ctx, mapping); err != nil {
 			return err
 		}
 	}
 	if mapping.Collection == materialize.CollectionComment && announcer != nil && wasDeleted {
-		return h.liftBridgedCommentRemoval(ctx, undo, del, mapping)
+		return h.liftBridgedCommentRemoval(ctx, undo, del, mapping, announcer)
 	}
 	return nil
+}
+
+// piefedFamilyUndoRestores reports whether an announced Undo{Delete} of
+// deleted bridged content may restore it. On a PieFed-family community
+// (communityRestoresWithoutSummary) only the Undo's own actor is vouched for,
+// so it may when that actor is the content's author (actorIsAuthor) or in the
+// community's moderators collection, read fresh from the Group
+// (actorModeratesCommunity); the collection is read only when the actor is not
+// the author. A refusal is logged. Every other software answers true without
+// a read.
+func (h *Handler) piefedFamilyUndoRestores(ctx context.Context, undo *ap.Object, mapping *store.APObjectMapping, announcer *store.Community) (bool, error) {
+	piefedFamily, err := h.communityRestoresWithoutSummary(ctx, announcer)
+	if err != nil {
+		return false, err
+	}
+	if !piefedFamily {
+		return true, nil
+	}
+	undoActor := refID(undo.Actor)
+	authored, err := h.actorIsAuthor(ctx, undoActor, mapping)
+	if err != nil || authored {
+		return authored, err
+	}
+	moderator, err := h.actorModeratesCommunity(ctx, announcer, undoActor)
+	if err != nil {
+		return false, err
+	}
+	if !moderator {
+		h.logger.Info("announced undo of a delete is by neither the content's author nor a moderator of the community; it stays deleted",
+			"ap_id", mapping.APID, "activity", undo.ID, "undo_actor", undoActor, "community", announcer.APGroupID)
+	}
+	return moderator, nil
 }
 
 // liftBridgedCommentRemoval handles the Undo of a community removal of a
@@ -635,13 +1004,44 @@ func (h *Handler) handleUndoDelete(ctx context.Context, undo, del *ap.Object, si
 // and the delete is inert with no commit when no record stands, so a comment
 // deleted under the v1 path keeps today's restore and a re-delivered Undo
 // writes nothing. A failed delete is returned as is: retryable, never a skip.
-func (h *Handler) liftBridgedCommentRemoval(ctx context.Context, undo, del *ap.Object, mapping *store.APObjectMapping) error {
-	removal, err := h.deleteIsCommunityRemoval(ctx, del, mapping)
+//
+// On a PieFed-family community (communityRestoresWithoutSummary) that
+// predicate is not used: when a removal stands, the Undo lifts it only when
+// its own actor is a moderator of the community and not the comment's author
+// (piefedFamilyUndoLifts), whatever the inner Delete says. With no removal
+// standing the moderators collection is not read.
+//
+// An undone Delete carrying withReplies:true also lifts the removal of every
+// live bridged comment under it the announcer owns (Lemmy 1.0,
+// deletion/undo_delete.rs:170-190); without it only the target is lifted. On
+// a PieFed-family community the cascade never runs, summary or not, for the
+// same reason: the Undo is not the community's word for the subtree.
+//
+// The cascade lifts only a descendant whose standing removal is the
+// moderator-discretion one this path writes. That deliberately differs from
+// Lemmy 1.0, which restores the whole subtree: a descendant removed for
+// another reason since — an author-banned removal while the ban stands — was
+// not removed by the Delete being undone, and lifting it would put a banned
+// author's comment back. The target's own lift is unchanged.
+func (h *Handler) liftBridgedCommentRemoval(ctx context.Context, undo, del *ap.Object, mapping *store.APObjectMapping, announcer *store.Community) error {
+	piefedFamily, err := h.communityRestoresWithoutSummary(ctx, announcer)
 	if err != nil {
 		return err
 	}
-	if !removal {
-		return nil
+	if piefedFamily {
+		stands, err := h.removalRecordStands(ctx, announcer.DID, mapping)
+		if err != nil || !stands {
+			return err
+		}
+		lift, err := h.piefedFamilyUndoLifts(ctx, undo, del, mapping, announcer)
+		if err != nil || !lift {
+			return err
+		}
+	} else {
+		removal, err := h.deleteIsCommunityRemoval(ctx, del, mapping)
+		if err != nil || !removal {
+			return err
+		}
 	}
 	publisher, err := h.commentRemovalPublisher()
 	if err != nil {
@@ -655,7 +1055,61 @@ func (h *Handler) liftBridgedCommentRemoval(ctx context.Context, undo, del *ap.O
 		h.logger.Info("community lifted its removal of a bridged comment",
 			"ap_id", mapping.APID, "at_uri", mapping.ATURI, "activity", undo.ID)
 	}
+	if !cascadesToReplies(del) {
+		return nil
+	}
+	if piefedFamily {
+		h.logger.Info("withReplies undo not cascaded: a PieFed-family community's announced undo does not vouch for the replies",
+			"ap_id", mapping.APID, "activity", undo.ID)
+		return nil
+	}
+	descendants, err := h.bridgedCommentDescendants(ctx, mapping, announcer)
+	if err != nil {
+		return err
+	}
+	lifted := 0
+	for _, descendant := range descendants {
+		code, err := h.standingCommentRemovalCode(ctx, announcer.DID, descendant)
+		if err != nil {
+			return err
+		}
+		if code == "" {
+			continue // no removal stands: nothing to lift
+		}
+		if code != materialize.RemovalCodeModeratorDiscretion {
+			h.logger.Info("withReplies restore kept a reply removed for another reason",
+				"ap_id", descendant.APID, "target", mapping.APID, "code", code, "activity", undo.ID)
+			continue
+		}
+		deleted, err := publisher.RestoreBridgedComment(ctx, descendant)
+		if err != nil {
+			return fmt.Errorf("ingest: restore reply %s under %s: %w", descendant.APID, mapping.APID, err)
+		}
+		if deleted {
+			lifted++
+		}
+	}
+	h.logger.Info("community lifted its removal of the replies under a bridged comment",
+		"ap_id", mapping.APID, "activity", undo.ID, "replies", lifted)
 	return nil
+}
+
+// standingCommentRemovalCode is the code of the removal record communityDID
+// holds for a bridged comment, or "" when none stands.
+func (h *Handler) standingCommentRemovalCode(ctx context.Context, communityDID string, comment *store.APObjectMapping) (string, error) {
+	removal, _, err := h.records.GetRecord(ctx, communityDID, materialize.CollectionRemoval,
+		materialize.SubjectRKey(comment.ATURI))
+	if errors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("ingest: read removal of reply %s: %w", comment.APID, err)
+	}
+	code, _ := removal["code"].(string)
+	if code == "" {
+		return "", errors.NewValidationError("code", "removal of "+comment.ATURI+" carries no code")
+	}
+	return code, nil
 }
 
 // restoredTypeMatches reports whether a re-fetched AP object is the kind of
@@ -701,11 +1155,30 @@ func restoredTypeMatches(collection, apType string) bool {
 // converge on the same non-destructive outcome (the acceptance returns), and
 // requiring the key would only create a way for a real restore to be dropped,
 // leaving a removal the moderators lifted standing forever.
-func (h *Handler) restoreNativeContent(ctx context.Context, undo *ap.Object,
+//
+// The one exception is a PieFed-family community (communityRestoresWithoutSummary),
+// as on bridged content (postRemovalLift, liftBridgedCommentRemoval): there an
+// Undo lifts the removal only when its own actor is a moderator of the
+// community, read fresh from its moderators collection (piefedFamilyUndoLifts),
+// with or without a summary and whatever the inner Delete says. Its
+// not-the-author check never refuses here: a native author has no
+// bridged_actors row, so actorIsAuthor answers false for every actor. Every
+// Undo on other software lifts as described above.
+func (h *Handler) restoreNativeContent(ctx context.Context, undo, del *ap.Object,
 	mapping *store.APObjectMapping, announcer *store.Community, scope string) error {
 
 	if announcer == nil {
 		return skip(mapping.APID, "bare undo of a delete cannot restore the bridge's own content")
+	}
+	piefedFamily, err := h.communityRestoresWithoutSummary(ctx, announcer)
+	if err != nil {
+		return err
+	}
+	if piefedFamily {
+		lift, err := h.piefedFamilyUndoLifts(ctx, undo, del, mapping, announcer)
+		if err != nil || !lift {
+			return err
+		}
 	}
 	if mapping.Collection != materialize.CollectionPostV2 {
 		// A COMMENT: its removal lives in the bridge's own moderation state, not

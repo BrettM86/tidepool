@@ -125,6 +125,52 @@ func newModerationWorld(t *testing.T, h *harness, mutate ...func(*consume.Option
 	require.Equal(t, communityBDID, communityB.DID,
 		"precondition: B's minted DID is the one the fixtures name")
 
+	native := newNativeSide(t, h, mutate...)
+	dispatcher, purger, userOrigin := native.dispatcher, native.purger, native.personas
+
+	// --- The post is admitted through the real path: acceptance record,
+	//     outbound state, ap_objects mapping, one Create{Page} enqueued.
+	require.NoError(t, dispatcher.HandleEvent(ctx, mtPostEvent(t, "create", mtPostRev, mtPostCID, mtTimeUS)))
+
+	digest := testDigestRKey(mtPostATURI)
+	_, _, err = h.manager.GetRecord(ctx, communityADID, materialize.CollectionAcceptance, digest)
+	require.NoError(t, err, "precondition: the post is accepted into community A")
+
+	// --- The 17c PREREQUISITE, asserted rather than constructed. Every
+	//     moderation behaviour below is downstream of this column, so a fixture
+	//     that WROTE it would let an implementation that never populates it pass
+	//     the whole suite — the intent field, the enqueuer's copy, and the
+	//     backfill would all be unpinned by the tests that depend on them most.
+	mapping, err := h.objects.GetByAPID(ctx, mtPostAPID)
+	require.NoError(t, err, "the enqueuer maps the federated post")
+	require.Equal(t, store.OriginBridge, mapping.Origin)
+	require.Equal(t, communityADID, mapping.CommunityDID,
+		"the enqueuer must bind the mapping to the community it federated into: "+
+			"CommunityDIDOf reads this column, and an empty one refuses every announced "+
+			"moderation action before it is evaluated")
+
+	return moderationWorld{
+		groupA: groupA, groupB: groupB,
+		communityADID: communityADID, communityBDID: communityBDID,
+		dispatcher: dispatcher, digestRKey: digest,
+		purger: purger, personas: userOrigin,
+	}
+}
+
+// nativeSide is the Coves half of a moderation world: the persona service
+// that serves the user origin, and the real consumer, acceptance engine and
+// enqueuer in front of it. It is independent of which communities are
+// followed, so a peer's conformance rows can admit native posts into that
+// peer's community through the same stack.
+type nativeSide struct {
+	dispatcher *consume.Dispatcher
+	purger     *outbound.Purger
+	personas   *personas.Service
+}
+
+// newNativeSide builds that half; mutate is newModerationWorld's hook.
+func newNativeSide(t *testing.T, h *harness, mutate ...func(*consume.Options)) nativeSide {
+	t.Helper()
 	// --- The native side: a persona service, the real enqueuer, the real
 	//     acceptance engine, and the real consumer in front of them.
 	userOrigin, err := personas.New(personas.Options{
@@ -178,34 +224,7 @@ func newModerationWorld(t *testing.T, h *harness, mutate ...func(*consume.Option
 	}
 	dispatcher, err := consume.NewDispatcher(consumerOpts)
 	require.NoError(t, err)
-
-	// --- The post is admitted through the real path: acceptance record,
-	//     outbound state, ap_objects mapping, one Create{Page} enqueued.
-	require.NoError(t, dispatcher.HandleEvent(ctx, mtPostEvent(t, "create", mtPostRev, mtPostCID, mtTimeUS)))
-
-	digest := testDigestRKey(mtPostATURI)
-	_, _, err = h.manager.GetRecord(ctx, communityADID, materialize.CollectionAcceptance, digest)
-	require.NoError(t, err, "precondition: the post is accepted into community A")
-
-	// --- The 17c PREREQUISITE, asserted rather than constructed. Every
-	//     moderation behaviour below is downstream of this column, so a fixture
-	//     that WROTE it would let an implementation that never populates it pass
-	//     the whole suite — the intent field, the enqueuer's copy, and the
-	//     backfill would all be unpinned by the tests that depend on them most.
-	mapping, err := h.objects.GetByAPID(ctx, mtPostAPID)
-	require.NoError(t, err, "the enqueuer maps the federated post")
-	require.Equal(t, store.OriginBridge, mapping.Origin)
-	require.Equal(t, communityADID, mapping.CommunityDID,
-		"the enqueuer must bind the mapping to the community it federated into: "+
-			"CommunityDIDOf reads this column, and an empty one refuses every announced "+
-			"moderation action before it is evaluated")
-
-	return moderationWorld{
-		groupA: groupA, groupB: groupB,
-		communityADID: communityADID, communityBDID: communityBDID,
-		dispatcher: dispatcher, digestRKey: digest,
-		purger: purger, personas: userOrigin,
-	}
+	return nativeSide{dispatcher: dispatcher, purger: purger, personas: userOrigin}
 }
 
 // mtPostEvent builds a postv2 commit frame the consumer accepts.

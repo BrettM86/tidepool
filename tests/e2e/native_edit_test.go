@@ -13,8 +13,6 @@ package e2e
 
 import (
 	"fmt"
-	"net/http"
-	"net/url"
 	"testing"
 	"time"
 
@@ -22,21 +20,21 @@ import (
 )
 
 func TestNativeEdit_LemmyAppliesPostAndCommentEdits(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 
-	owner := h.registerUser(t, h.uniqueName(t, "edit_own"))
+	owner := h.peer.RegisterUser(t, h.uniqueName(t, "edit_own"))
 	name := h.uniqueName(t, "edit_comm")
-	community := owner.createCommunity(t, name, "native edits "+name)
-	sub := h.subscribeCommunity(t, "!"+name+"@lemmy")
+	community := owner.CreateCommunity(t, name, "native edits "+name)
+	sub := h.subscribeCommunity(t, "!"+name+"@"+h.peer.Host(t))
 	if sub.DID == "" {
 		t.Fatalf("subscribed %s but the bridge reported no community DID: %+v", name, sub)
 	}
 
-	pds := &pdsClient{http: h.http}
-	if err := pds.createSession(nativeHandle, nativePassword); err != nil {
-		t.Fatalf("createSession as the native bootstrap account %q at %s: %v", nativeHandle, pdsURL(), err)
-	}
+	pds, _ := newNativeAccount(t, h, "nedit")
 
 	// --- The post: create, see it on Lemmy. ---
 	postRKey := syntax.NewTIDNow(0).String()
@@ -73,7 +71,7 @@ func TestNativeEdit_LemmyAppliesPostAndCommentEdits(t *testing.T) {
 		t.Fatalf("createRecord comment: %v", err)
 	}
 	t.Logf("wrote %s", commentURI)
-	commentID := h.awaitLemmyCommentByContent(t, community.ID, commentContent, commentURI)
+	commentID := h.commentReader(t).AwaitCommentByContent(t, community.ID, commentContent, commentURI)
 
 	// --- Edit both on the PDS. ---
 	editedPostBody := "edited post body " + h.suffix
@@ -88,67 +86,33 @@ func TestNativeEdit_LemmyAppliesPostAndCommentEdits(t *testing.T) {
 	}
 
 	h.awaitLemmyValue(t, "post "+postURI+" body", editedPostBody, func() (string, error) {
-		body, found, err := h.lemmyPostBody(community.ID, title)
+		body, found, err := h.peer.ReadPost(community.ID, title)
 		if err == nil && !found {
 			err = fmt.Errorf("post %q is no longer listed", title)
 		}
 		return body, err
 	})
 	h.awaitLemmyValue(t, "comment "+commentURI+" content", editedCommentContent, func() (string, error) {
-		return h.lemmyCommentContent(commentID)
+		return h.commentReader(t).CommentContent(commentID)
 	})
 }
 
-// awaitLemmyCommentByContent polls the community's comments on Lemmy until one
-// with exactly content arrives, and returns its Lemmy id.
-func (h *harness) awaitLemmyCommentByContent(t *testing.T, communityID int, content, commentURI string) int {
-	t.Helper()
-	deadline := time.Now().Add(eventTimeout)
-	var lastErr error
-	for {
-		query := url.Values{
-			"community_id": {fmt.Sprint(communityID)},
-			"sort":         {"New"},
-			"type_":        {"All"},
-			"limit":        {"50"},
-		}
-		var out struct {
-			Comments []struct {
-				Comment struct {
-					ID      int    `json:"id"`
-					Content string `json:"content"`
-				} `json:"comment"`
-			} `json:"comments"`
-		}
-		lastErr = h.admin.do(http.MethodGet, "/api/v3/comment/list?"+query.Encode(), nil, &out)
-		if lastErr == nil {
-			for _, c := range out.Comments {
-				if c.Comment.Content == content {
-					return c.Comment.ID
-				}
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("comment %s (%q) never reached Lemmy community %d within %s (last list error: %v)",
-				commentURI, content, communityID, eventTimeout, lastErr)
-		}
-		time.Sleep(time.Second)
-	}
+// peerCommentReader reads the comments a peer stores: every lemmyPeer, and
+// Mbin (*mbinClient).
+type peerCommentReader interface {
+	AwaitCommentByContent(t *testing.T, communityID int, content, commentURI string) int
+	CommentContent(commentID int) (string, error)
 }
 
-// lemmyCommentContent reads one comment's stored content from Lemmy.
-func (h *harness) lemmyCommentContent(commentID int) (string, error) {
-	var out struct {
-		CommentView struct {
-			Comment struct {
-				Content string `json:"content"`
-			} `json:"comment"`
-		} `json:"comment_view"`
+// commentReader returns the lane's peer as a peerCommentReader; a peer that
+// reads no comments fails the scenario.
+func (h *harness) commentReader(t *testing.T) peerCommentReader {
+	t.Helper()
+	reader, ok := h.peer.(peerCommentReader)
+	if !ok {
+		t.Fatalf("peer %s does not read its stored comments", h.peer.Name())
 	}
-	if err := h.admin.do(http.MethodGet, fmt.Sprintf("/api/v3/comment?id=%d", commentID), nil, &out); err != nil {
-		return "", err
-	}
-	return out.CommentView.Comment.Content, nil
+	return reader
 }
 
 // awaitLemmyValue polls read until it returns want, failing with the last

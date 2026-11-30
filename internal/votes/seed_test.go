@@ -3,6 +3,7 @@ package votes
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -73,7 +74,7 @@ func TestSeedPostCountsFromFakeLemmyAPI(t *testing.T) {
 	postID := server.URL + "/post/321"
 	bridgeSubject(t, objects, postID, "3jzfcijpj2z2a")
 
-	seeder, err := NewLemmySeeder(agg,
+	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
 		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
 	require.NoError(t, err)
 	require.NoError(t, seeder.SeedPostCounts(context.Background(), postID, server.URL+"/c/test"))
@@ -87,7 +88,7 @@ func TestSeedPostCountsFromFakeLemmyAPI(t *testing.T) {
 func TestSeedPostCountsNonLemmyShapeIsNoOp(t *testing.T) {
 	database := testDB(t)
 	agg, _ := testAggregator(t, database)
-	seeder, err := NewLemmySeeder(agg, ap.NewGuardedHTTPClient(true, time.Second), "", nil)
+	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"), ap.NewGuardedHTTPClient(true, time.Second), "", nil)
 	require.NoError(t, err)
 
 	// Comments (and anything else that is not /post/N) are not seeded in v1;
@@ -133,7 +134,7 @@ func TestSeedPostCountsMalformedResponseKeepsBaseline(t *testing.T) {
 			// leave it untouched.
 			require.NoError(t, agg.SeedAggregates(context.Background(), postID, 42, 7))
 
-			seeder, err := NewLemmySeeder(agg,
+			seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
 				ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
 			require.NoError(t, err)
 			assert.Error(t, seeder.SeedPostCounts(context.Background(), postID, server.URL+"/c/test"))
@@ -154,7 +155,7 @@ func TestSeedPostCountsAPIFailureReturnsError(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	seeder, err := NewLemmySeeder(agg, ap.NewGuardedHTTPClient(true, time.Second), "", nil)
+	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"), ap.NewGuardedHTTPClient(true, time.Second), "", nil)
 	require.NoError(t, err)
 	// The caller (backfill) logs and moves on; the seeder just reports it.
 	assert.Error(t, seeder.SeedPostCounts(context.Background(), server.URL+"/post/1", server.URL+"/c/test"))
@@ -214,7 +215,7 @@ func TestSeedPostCountsCrossHostAsksTheCommunityHost(t *testing.T) {
 	communityIRI := communityHost.URL + "/c/news"
 	bridgeSubject(t, objects, postID, "3jzfcijpj2z7b")
 
-	seeder, err := NewLemmySeeder(agg,
+	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
 		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
 	require.NoError(t, err)
 	require.NoError(t, seeder.SeedPostCounts(context.Background(), postID, communityIRI))
@@ -241,7 +242,7 @@ func TestSeedPostCountsCrossHostUnknownToCommunityHostKeepsBaseline(t *testing.T
 	bridgeSubject(t, objects, postID, "3jzfcijpj2z8b")
 	require.NoError(t, agg.SeedAggregates(context.Background(), postID, 5, 1))
 
-	seeder, err := NewLemmySeeder(agg,
+	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
 		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
 	require.NoError(t, err)
 	assert.NoError(t, seeder.SeedPostCounts(context.Background(), postID, communityIRI),
@@ -272,7 +273,7 @@ func TestSeedPostCountsCrossHostCommunityHostFailureKeepsBaseline(t *testing.T) 
 	bridgeSubject(t, objects, postID, "3jzfcijpj2z9b")
 	require.NoError(t, agg.SeedAggregates(context.Background(), postID, 5, 1))
 
-	seeder, err := NewLemmySeeder(agg,
+	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
 		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
 	require.NoError(t, err)
 	assert.Error(t, seeder.SeedPostCounts(context.Background(), postID, communityIRI),
@@ -304,7 +305,7 @@ func TestSeedPostCountsCrossHostNotFoundIsAnError(t *testing.T) {
 	bridgeSubject(t, objects, postID, "3jzfcijpj2zab")
 	require.NoError(t, agg.SeedAggregates(context.Background(), postID, 5, 1))
 
-	seeder, err := NewLemmySeeder(agg,
+	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
 		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
 	require.NoError(t, err)
 	assert.Error(t, seeder.SeedPostCounts(context.Background(), postID, communityIRI),
@@ -335,7 +336,7 @@ func TestSeedPostCountsUnusableCommunityIRIIsAnError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			postOrigin, postOriginHits := hostilePostOrigin(t)
-			seeder, err := NewLemmySeeder(agg,
+			seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
 				ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
 			require.NoError(t, err)
 
@@ -370,7 +371,7 @@ func TestSeedPostCountsCrossHostMalformedResolveKeepsBaseline(t *testing.T) {
 			bridgeSubject(t, objects, postID, tt.rkey)
 			require.NoError(t, agg.SeedAggregates(context.Background(), postID, 5, 1))
 
-			seeder, err := NewLemmySeeder(agg,
+			seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
 				ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
 			require.NoError(t, err)
 			assert.Error(t, seeder.SeedPostCounts(context.Background(), postID, communityHost.URL+"/c/news"))
@@ -382,4 +383,62 @@ func TestSeedPostCountsCrossHostMalformedResolveKeepsBaseline(t *testing.T) {
 			assert.Equal(t, int64(0), postOriginHits.Load(), "the post's own host must never be contacted")
 		})
 	}
+}
+
+// fixedSoftware is a SoftwareLookup naming the same software for every host:
+// "lemmy" keeps the seeder on its Lemmy 0.19 path, "" is a host whose
+// nodeinfo software is unknown.
+type fixedSoftware string
+
+func (s fixedSoftware) Software(context.Context, string, string) string { return string(s) }
+
+// TestSeedPostCountsUnknownSoftwareAsksAPI: a community host whose software
+// is unknown ("": no fresh instances row and nodeinfo discovery failed) is
+// not treated as a confirmed non-Lemmy host. Only a named non-Lemmy
+// software skips; an unknown host keeps the pre-gate behaviour, so a Lemmy
+// host whose discovery blipped is still seeded through GET /api/v3/post and
+// nothing logs that it does not run Lemmy.
+func TestSeedPostCountsUnknownSoftwareAsksAPI(t *testing.T) {
+	database := testDB(t)
+	agg, objects := testAggregator(t, database)
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path != "/api/v3/post" || r.URL.Query().Get("id") != "321" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"post_view":{"counts":{"upvotes":128,"downvotes":9}}}`)
+	}))
+	t.Cleanup(server.Close)
+	postID := server.URL + "/post/321"
+	bridgeSubject(t, objects, postID, "3jzfcijpj2zae")
+
+	logs := &capturingHandler{}
+	seeder, err := NewLemmySeeder(agg, fixedSoftware(""),
+		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", slog.New(logs))
+	require.NoError(t, err)
+	require.NoError(t, seeder.SeedPostCounts(context.Background(), postID, server.URL+"/c/test"))
+
+	assert.Equal(t, int64(1), hits.Load(), "a host of unknown software is asked through /api/v3/post")
+	up, down, found := counts(t, database, postID)
+	require.True(t, found, "and its counts are seeded")
+	assert.Equal(t, 128, up)
+	assert.Equal(t, 9, down)
+	for _, message := range logs.messages() {
+		assert.NotContains(t, message, "not Lemmy", "an unknown host is never logged as non-Lemmy")
+		assert.NotContains(t, message, "does not run Lemmy", "an unknown host is never logged as non-Lemmy")
+	}
+}
+
+// messages returns every kept record's message.
+func (h *capturingHandler) messages() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	messages := make([]string, 0, len(h.records))
+	for _, r := range h.records {
+		messages = append(messages, r.Message)
+	}
+	return messages
 }

@@ -23,6 +23,9 @@ import (
 // content first arrived there: nothing is re-resolved, so a refetch from
 // Tidepool cannot stand in for the Announce.
 func TestNativeTakedown_RemovalAndRestoreReachBothLemmyInstances(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	lemmy2 := h.lemmy2Admin(t)
@@ -162,154 +165,6 @@ func TestNativeTakedown_RemovalAndRestoreReachBothLemmyInstances(t *testing.T) {
 	if !flags.Removed {
 		t.Errorf("comment %d (%s) on Lemmy %s has removed = false %s, want true: the Coves restore lifted the Lemmy moderator's removal",
 			secondID, secondURI, h.admin.base(), afterRestore)
-	}
-}
-
-// lemmyContentFlags are the deletion flags Lemmy keeps on a post or comment:
-// deleted by its creator, removed by a moderator.
-type lemmyContentFlags struct {
-	Deleted bool `json:"deleted"`
-	Removed bool `json:"removed"`
-}
-
-// contentFlags reads the flags of the post or comment (kind "post" or
-// "comment") with the given id on the client's Lemmy.
-func (c *lemmyClient) contentFlags(kind string, id int) (lemmyContentFlags, error) {
-	var out struct {
-		PostView struct {
-			Post lemmyContentFlags `json:"post"`
-		} `json:"post_view"`
-		CommentView struct {
-			Comment lemmyContentFlags `json:"comment"`
-		} `json:"comment_view"`
-	}
-	switch kind {
-	case "post", "comment":
-	default:
-		return lemmyContentFlags{}, fmt.Errorf("unknown Lemmy content kind %q", kind)
-	}
-	if err := c.do(http.MethodGet, fmt.Sprintf("/api/v3/%s?id=%d", kind, id), nil, &out); err != nil {
-		return lemmyContentFlags{}, err
-	}
-	if kind == "post" {
-		return out.PostView.Post, nil
-	}
-	return out.CommentView.Comment, nil
-}
-
-// awaitContentFlag polls the post or comment on the client's Lemmy until its
-// flag ("deleted" or "removed") is want.
-func (c *lemmyClient) awaitContentFlag(t *testing.T, kind string, id int, flag string, want bool, when string) {
-	t.Helper()
-	deadline := time.Now().Add(eventTimeout)
-	var last string
-	for {
-		flags, err := c.contentFlags(kind, id)
-		if err != nil {
-			last = "error: " + err.Error()
-		} else {
-			var got bool
-			switch flag {
-			case "deleted":
-				got = flags.Deleted
-			case "removed":
-				got = flags.Removed
-			default:
-				t.Fatalf("unknown Lemmy content flag %q", flag)
-			}
-			if got == want {
-				return
-			}
-			last = fmt.Sprintf("%+v", flags)
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s %d on Lemmy %s never had %s = %v %s within %s (last: %s)",
-				kind, id, c.base(), flag, want, when, eventTimeout, last)
-		}
-		time.Sleep(time.Second)
-	}
-}
-
-// postAPID reads the ActivityPub id Lemmy stored for a post: for a native
-// post it is the Tidepool object id.
-func (c *lemmyClient) postAPID(t *testing.T, postID int) string {
-	t.Helper()
-	var out struct {
-		PostView struct {
-			Post struct {
-				APID string `json:"ap_id"`
-			} `json:"post"`
-		} `json:"post_view"`
-	}
-	if err := c.do(http.MethodGet, fmt.Sprintf("/api/v3/post?id=%d", postID), nil, &out); err != nil {
-		t.Fatalf("read post %d on Lemmy %s: %v", postID, c.base(), err)
-	}
-	if out.PostView.Post.APID == "" {
-		t.Fatalf("post %d on Lemmy %s has no ap_id", postID, c.base())
-	}
-	return out.PostView.Post.APID
-}
-
-// resolveCommunity resolves a community handle (!name@host) on the client's
-// Lemmy, polling until the instance has fetched it, and returns its local id.
-func (c *lemmyClient) resolveCommunity(t *testing.T, handle string) int {
-	t.Helper()
-	deadline := time.Now().Add(eventTimeout)
-	var last string
-	for {
-		var out struct {
-			Community *struct {
-				Community struct {
-					ID int `json:"id"`
-				} `json:"community"`
-			} `json:"community"`
-		}
-		err := c.do(http.MethodGet, "/api/v3/resolve_object?q="+url.QueryEscape(handle), nil, &out)
-		switch {
-		case err != nil:
-			last = "error: " + err.Error()
-		case out.Community == nil || out.Community.Community.ID == 0:
-			last = "resolved, but not to a community"
-		default:
-			return out.Community.Community.ID
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("Lemmy %s never resolved %s within %s (last: %s)", c.base(), handle, eventTimeout, last)
-		}
-		time.Sleep(time.Second)
-	}
-}
-
-// followCommunity follows a community as the client's user and polls until
-// the community's instance accepted the follow.
-func (c *lemmyClient) followCommunity(t *testing.T, communityID int) {
-	t.Helper()
-	if err := c.do(http.MethodPost, "/api/v3/community/follow",
-		map[string]any{"community_id": communityID, "follow": true}, nil); err != nil {
-		t.Fatalf("follow community %d on Lemmy %s: %v", communityID, c.base(), err)
-	}
-	deadline := time.Now().Add(eventTimeout)
-	var last string
-	for {
-		var out struct {
-			CommunityView struct {
-				Subscribed string `json:"subscribed"`
-			} `json:"community_view"`
-		}
-		err := c.do(http.MethodGet, fmt.Sprintf("/api/v3/community?id=%d", communityID), nil, &out)
-		switch {
-		case err != nil:
-			last = "error: " + err.Error()
-		case out.CommunityView.Subscribed == "Subscribed":
-			return
-		default:
-			last = "subscribed = " + out.CommunityView.Subscribed
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("follow of community %d on Lemmy %s was never accepted within %s (last: %s)",
-				communityID, c.base(), eventTimeout, last)
-		}
-		time.Sleep(time.Second)
 	}
 }
 

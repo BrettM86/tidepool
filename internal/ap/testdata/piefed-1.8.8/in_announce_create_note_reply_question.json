@@ -1,0 +1,58 @@
+{
+  "id": "https://piefed.test/activities/announce/Na7nN0oU3nC6eE9",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/create/Nc8rE1aT4eN7oT0",
+    "type": "Create",
+    "actor": "https://piefed.test/u/alice",
+    "object": {
+      "id": "https://piefed.test/comment/8",
+      "url": "https://piefed.test/comment/8",
+      "type": "Note",
+      "attributedTo": "https://piefed.test/u/alice",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://piefed.test/c/tidetest"
+      ],
+      "tag": [],
+      "audience": "https://piefed.test/c/tidetest",
+      "content": "<p>Low tide, obviously.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Low tide, obviously.",
+        "mediaType": "text/markdown"
+      },
+      "inReplyTo": "https://piefed.test/post/46",
+      "published": "2026-11-02T14:30:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "contentMap": {
+        "en": "<p>Low tide, obviously.</p>\n"
+      },
+      "distinguished": false,
+      "flair": ""
+    },
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://piefed.test/c/tidetest"
+    ],
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

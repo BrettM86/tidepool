@@ -1,0 +1,68 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000004",
+  "type": "Announce",
+  "actor": "https://mbin.test/m/tech",
+  "object": {
+    "id": "https://lemmy3.test/activities/create/3c9e5b10-7d42-4f6a-8b1e-2a5c7d9e0f13",
+    "type": "Create",
+    "actor": "https://lemmy3.test/u/carol",
+    "published": "2026-09-21T11:30:00+00:00",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public",
+      "https://mbin.test/u/alice"
+    ],
+    "cc": [
+      "https://mbin.test/m/tech",
+      "https://lemmy3.test/u/carol/followers"
+    ],
+    "object": {
+      "id": "https://lemmy3.test/comment/9",
+      "type": "Note",
+      "attributedTo": "https://lemmy3.test/u/carol",
+      "inReplyTo": "https://mbin.test/m/tech/t/42",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public",
+        "https://mbin.test/u/alice"
+      ],
+      "cc": [
+        "https://mbin.test/m/tech",
+        "https://lemmy3.test/u/carol/followers"
+      ],
+      "audience": "https://mbin.test/m/tech",
+      "sensitive": false,
+      "content": "<p>test</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "test",
+        "mediaType": "text/markdown"
+      },
+      "url": "https://lemmy3.test/comment/9",
+      "tag": [
+        {
+          "type": "Hashtag",
+          "href": "https://mbin.test/tag/tech",
+          "name": "#tech"
+        }
+      ],
+      "published": "2026-09-21T11:30:00+00:00",
+      "contentMap": {
+        "en": "<p>test</p>\n"
+      }
+    },
+    "audience": "https://mbin.test/m/tech"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://mbin.test/m/tech/followers",
+    "https://lemmy3.test/u/carol/followers"
+  ],
+  "published": "2026-09-21T11:30:00+00:00",
+  "audience": "https://mbin.test/m/tech"
+}

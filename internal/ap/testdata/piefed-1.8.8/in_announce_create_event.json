@@ -1,0 +1,78 @@
+{
+  "id": "https://piefed.test/activities/announce/Ea5nN8oU1nC4eE7",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/create/Ec6rE9aT2eE5vE8",
+    "type": "Create",
+    "actor": "https://piefed.test/u/alice",
+    "object": {
+      "id": "https://piefed.test/post/47",
+      "type": "Event",
+      "attributedTo": "https://piefed.test/u/alice",
+      "to": [
+        "https://piefed.test/c/tidetest",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [],
+      "tag": [],
+      "audience": "https://piefed.test/c/tidetest",
+      "content": "<p>Bring gloves.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Bring gloves.",
+        "mediaType": "text/markdown"
+      },
+      "published": "2026-11-02T15:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "name": "Beach clean-up",
+      "attachment": [],
+      "commentsEnabled": true,
+      "sensitive": false,
+      "nsfl": false,
+      "genAI": false,
+      "stickied": false,
+      "interactionPolicy": {
+        "canQuote": {
+          "automaticApproval": [
+            "https://www.w3.org/ns/activitystreams#Public"
+          ]
+        }
+      },
+      "startTime": "2026-11-20T09:00:00+00:00",
+      "endTime": "2026-11-20T12:00:00+00:00",
+      "timezone": "Europe/London",
+      "maximumAttendeeCapacity": 0,
+      "participantCount": 0,
+      "onlineLink": null,
+      "joinMode": "free",
+      "externalParticipationUrl": null,
+      "anonymousParticipation": false,
+      "isOnline": false,
+      "buyTicketsLink": null,
+      "feeCurrency": null,
+      "feeAmount": 0,
+      "location": null
+    },
+    "to": [
+      "https://piefed.test/c/tidetest",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [],
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "to": [
+    "https://piefed.test/c/tidetest",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

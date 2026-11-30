@@ -1,0 +1,46 @@
+{
+  "type": "Page",
+  "id": "https://piefed.test/c/tidetest@piefed.test/p/49/a-friendly-post-from-piefed",
+  "context": "https://piefed.test/post/49/context",
+  "attributedTo": "https://piefed.test/u/alice",
+  "to": [
+    "https://piefed.test/c/tidetest",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "name": "A friendly post from PieFed",
+  "cc": [],
+  "content": "<p>Posted in a friendly-URL community.</p>\n",
+  "mediaType": "text/html",
+  "source": {
+    "content": "Posted in a friendly-URL community.",
+    "mediaType": "text/markdown"
+  },
+  "attachment": [],
+  "commentsEnabled": true,
+  "sensitive": false,
+  "genAI": false,
+  "published": "2026-11-02T17:00:00.000001+00:00",
+  "stickied": false,
+  "audience": "https://piefed.test/c/tidetest",
+  "tag": [],
+  "replies": "https://piefed.test/post/49/replies",
+  "language": {
+    "identifier": "en",
+    "name": "English"
+  },
+  "interactionPolicy": {
+    "canQuote": {
+      "automaticApproval": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ]
+    }
+  },
+  "contentMap": {
+    "en": "<p>Posted in a friendly-URL community.</p>\n"
+  },
+  "searchableBy": "https://www.w3.org/ns/activitystreams#Public",
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "actor": "https://lemmy10.test/c/tech",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "actor": "https://piefed.test/u/alice",
+    "to": [
+      "https://lemmy10.test/c/tech",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "object": {
+      "type": "Page",
+      "id": "https://piefed.test/post/77",
+      "attributedTo": "https://piefed.test/u/alice",
+      "to": [
+        "https://lemmy10.test/c/tech",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [],
+      "audience": "https://lemmy10.test/c/tech",
+      "name": "A PieFed post in a Lemmy 1.0 community",
+      "content": "<p>Posted from PieFed.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Posted from PieFed.",
+        "mediaType": "text/markdown"
+      },
+      "sensitive": false,
+      "published": "2026-10-04T10:00:00.000001+00:00"
+    },
+    "cc": [
+      "https://lemmy10.test/c/tech"
+    ],
+    "audience": "https://lemmy10.test/c/tech",
+    "type": "Create",
+    "id": "https://piefed.test/activities/create/Pf7aB2cD5eF8gH1"
+  },
+  "cc": [
+    "https://lemmy10.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy10.test/activities/announce/create/7e1a0c2e-0000-4000-8000-000000000107"
+}

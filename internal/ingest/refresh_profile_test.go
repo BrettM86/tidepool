@@ -15,7 +15,14 @@ import (
 // communityProfile reads the fixture community's committed profile record.
 func (h *harness) communityProfile(t *testing.T) map[string]any {
 	t.Helper()
-	community, err := h.communities.GetByAPGroupID(context.Background(), groupID)
+	return h.communityProfileOf(t, groupID)
+}
+
+// communityProfileOf is the community.profile record of the subscribed
+// community apGroupID.
+func (h *harness) communityProfileOf(t *testing.T, apGroupID string) map[string]any {
+	t.Helper()
+	community, err := h.communities.GetByAPGroupID(context.Background(), apGroupID)
 	require.NoError(t, err)
 	record, _, err := h.manager.GetRecord(context.Background(), community.DID,
 		materialize.CollectionCommunityProfile, "self")
@@ -79,30 +86,39 @@ func TestRefreshProfileRejectsBadRequests(t *testing.T) {
 // TestRefreshProfileWalk: all=true walks every bridged community in the
 // background and commits what the instance says now — with one community
 // bridged the count is exactly one, and the walk must WRITE (the rename
-// lands), not merely re-fetch. Follow state is untouched.
+// lands), not merely re-fetch. Follow state is untouched. A community that
+// rejected our Follow still has a repo the appview serves, so the walk
+// includes it.
 func TestRefreshProfileWalk(t *testing.T) {
-	h := newHarness(t)
-	h.subscribeTechnology()
+	for _, state := range []store.FollowState{store.FollowStateAccepted, store.FollowStateRejected} {
+		t.Run(string(state), func(t *testing.T) {
+			h := newHarness(t)
+			h.subscribeTechnology()
+			if state != store.FollowStateAccepted {
+				require.NoError(t, h.communities.SetFollowState(context.Background(), groupID, state))
+			}
 
-	doc := loadFixture(t, "group_lemmy_world.json")
-	doc["name"] = "Technology (walked)"
-	h.serveObject("/c/technology", doc)
+			doc := loadFixture(t, "group_lemmy_world.json")
+			doc["name"] = "Technology (walked)"
+			h.serveObject("/c/technology", doc)
 
-	rec := h.adminRequest(http.MethodPost, "/admin/communities/refresh-profile",
-		map[string]any{"all": true})
-	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
-	assert.Contains(t, rec.Body.String(), `"communities":1`)
-	// Wait for the walk (Wait is the same drain shutdown uses) so the next
-	// test's harness does not inherit a running goroutine.
-	h.admin.Wait()
+			rec := h.adminRequest(http.MethodPost, "/admin/communities/refresh-profile",
+				map[string]any{"all": true})
+			require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), `"communities":1`)
+			// Wait for the walk (Wait is the same drain shutdown uses) so the next
+			// test's harness does not inherit a running goroutine.
+			h.admin.Wait()
 
-	record := h.communityProfile(t)
-	assert.Equal(t, "Technology (walked)", record["displayName"], "the walk must commit the refreshed profile")
-	assert.Equal(t, "lemmy.world", record["origin"])
+			record := h.communityProfile(t)
+			assert.Equal(t, "Technology (walked)", record["displayName"], "the walk must commit the refreshed profile")
+			assert.Equal(t, "lemmy.world", record["origin"])
 
-	community, err := h.communities.GetByAPGroupID(context.Background(), groupID)
-	require.NoError(t, err)
-	assert.Equal(t, store.FollowStateAccepted, community.FollowState, "a refresh must not touch follow state")
+			community, err := h.communities.GetByAPGroupID(context.Background(), groupID)
+			require.NoError(t, err)
+			assert.Equal(t, state, community.FollowState, "a refresh must not touch follow state")
+		})
+	}
 }
 
 // TestRefreshProfileWalkCountsSkips: a community whose instance now

@@ -1,0 +1,73 @@
+{
+  "id": "https://piefed.test/activities/announce/Ab3dE6gH9jK2mN5",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/create/Qr8sT1uV4wX7yZ0",
+    "type": "Create",
+    "actor": "https://piefed.test/u/alice",
+    "object": {
+      "id": "https://piefed.test/post/42",
+      "type": "Page",
+      "attributedTo": "https://piefed.test/u/alice",
+      "to": [
+        "https://piefed.test/c/tidetest",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [],
+      "tag": [],
+      "audience": "https://piefed.test/c/tidetest",
+      "content": "<p>Read <strong>this</strong> article &#8211; it&#8217;s short.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Read **this** article -- it's short.",
+        "mediaType": "text/markdown"
+      },
+      "published": "2026-11-02T10:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "name": "A link post from PieFed",
+      "attachment": [
+        {
+          "href": "https://fixtures.test/article",
+          "type": "Link"
+        }
+      ],
+      "commentsEnabled": true,
+      "sensitive": false,
+      "nsfl": false,
+      "genAI": false,
+      "stickied": false,
+      "interactionPolicy": {
+        "canQuote": {
+          "automaticApproval": [
+            "https://www.w3.org/ns/activitystreams#Public"
+          ]
+        }
+      },
+      "image": {
+        "type": "Image",
+        "url": "https://fixtures.test/article-thumbnail.png"
+      }
+    },
+    "to": [
+      "https://piefed.test/c/tidetest",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [],
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "to": [
+    "https://piefed.test/c/tidetest",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

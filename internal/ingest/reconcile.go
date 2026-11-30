@@ -756,11 +756,17 @@ func (r *FollowReconciler) Sweep(ctx context.Context) (SweepResult, error) {
 	return result, nil
 }
 
-// trackedCommunities is the union of accepted and pending: everything the bridge
-// currently follows (the same union the admin list endpoint reports).
+// trackedCommunities is the union of accepted, pending, rejected and gave_up:
+// every community a Follow went to and that was not unfollowed (the same union
+// the admin list endpoint reports). A rejected or gave_up community is tracked
+// so that the file still wanting it does not make it missing, which would
+// follow again a community that refused us or never answered; only an
+// operator's subscribe does that. One the file no longer wants is an extra
+// and is unsubscribed to none like any other.
 func (r *FollowReconciler) trackedCommunities(ctx context.Context) ([]*store.Community, error) {
 	var current []*store.Community
-	for _, state := range []store.FollowState{store.FollowStateAccepted, store.FollowStatePending} {
+	for _, state := range []store.FollowState{store.FollowStateAccepted, store.FollowStatePending,
+		store.FollowStateRejected, store.FollowStateGaveUp} {
 		communities, err := r.admin.communities.ListByFollowState(ctx, state)
 		if err != nil {
 			return nil, fmt.Errorf("follow reconciler: list %s communities: %w", state, err)

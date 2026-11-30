@@ -186,7 +186,14 @@ func claimOn(host string, n int) VoteClaim {
 
 func newTestVerifier(t *testing.T, origin OriginFetcher, clock *fakeClock, hostRPS, globalRPS float64) OriginVerifier {
 	t.Helper()
-	verifier, err := NewOriginVerifier(origin, OriginVerifierOptions{
+	return newTestVerifierOn(t, origin, softwareByHost{}, clock, hostRPS, globalRPS)
+}
+
+// newTestVerifierOn is newTestVerifier with each host's nodeinfo software
+// answered by software.
+func newTestVerifierOn(t *testing.T, origin OriginFetcher, software SoftwareLookup, clock *fakeClock, hostRPS, globalRPS float64) OriginVerifier {
+	t.Helper()
+	verifier, err := NewOriginVerifier(origin, software, OriginVerifierOptions{
 		HostRPS: hostRPS, GlobalRPS: globalRPS, Timeout: 20 * time.Millisecond, Now: clock.Now,
 	}, slog.Default())
 	require.NoError(t, err)
@@ -506,7 +513,7 @@ func TestNewOriginVerifierRefusesAFetcherThatFollowsRedirects(t *testing.T) {
 			origin := newFakeOrigin()
 			origin.followsRedirects = tc.followsRedirects
 
-			verifier, err := NewOriginVerifier(origin, OriginVerifierOptions{}, slog.Default())
+			verifier, err := NewOriginVerifier(origin, softwareByHost{}, OriginVerifierOptions{}, slog.Default())
 
 			if tc.wantErr {
 				require.Error(t, err)
@@ -518,4 +525,223 @@ func TestNewOriginVerifierRefusesAFetcherThatFollowsRedirects(t *testing.T) {
 			assert.NotNil(t, verifier)
 		})
 	}
+}
+
+// softwareByHost is a SoftwareLookup answering a nodeinfo software name per
+// host ("" for an unknown host). during, when set, runs instead and answers
+// for every host (a lookup the caller's context ends inside).
+type softwareByHost struct {
+	names  map[string]string
+	during func(ctx context.Context) string
+}
+
+func (s softwareByHost) Software(ctx context.Context, _, host string) string {
+	if s.during != nil {
+		return s.during(ctx)
+	}
+	return s.names[host]
+}
+
+// PieFed and PyLova federate a vote in their own local community only inside
+// the community's Announce; the inner Like id answers 404 (or 410) at origin.
+// Such a vote is community_vouched only when the Like is missing, the
+// Announcer shares the voter's host, that host runs PieFed, and the voter
+// resolves to an actor document with the claimed id. Every negative row
+// satisfies all the other conditions (the voter serves its Person document)
+// so the one varied predicate decides.
+func TestOriginVerifierCommunityVouched(t *testing.T) {
+	piefed := VoteClaim{
+		ActivityID: "https://piefed.test/activities/like/Ab1Cd2Ef3Gh4Ij5",
+		Actor:      "https://piefed.test/u/bob",
+		Object:     "https://piefed.test/post/42",
+		Type:       ap.TypeLike,
+		Announcer:  "https://piefed.test/c/tidetest",
+	}
+	pylova := VoteClaim{
+		ActivityID: "https://pylova.test/activities/like/Zy9Xw8Vu7Ts6Rq5",
+		Actor:      "https://pylova.test/u/alice",
+		Object:     "https://pylova.test/post/7",
+		Type:       ap.TypeLike,
+		Announcer:  "https://pylova.test/c/tidetest",
+	}
+	// in_announce_like_page_pylova_voter.json: a PyLova voter's Like
+	// announced by a PieFed community.
+	pylovaVoterOnPiefed := VoteClaim{
+		ActivityID: "https://pylova.test/activities/like/Pl1aB2cD3eF4gH5",
+		Actor:      "https://pylova.test/u/alice",
+		Object:     "https://piefed.test/post/42",
+		Type:       ap.TypeLike,
+		Announcer:  "https://piefed.test/c/tidetest",
+	}
+	with := func(c VoteClaim, edit func(*VoteClaim)) VoteClaim {
+		edit(&c)
+		return c
+	}
+	piefedHosts := map[string]string{"piefed.test": "piefed", "pylova.test": "piefed", "lemmy.test": "lemmy"}
+	softwareIs := func(name string) map[string]string {
+		return map[string]string{"piefed.test": name, "pylova.test": name}
+	}
+	notFound := func(iri string) originAnswer { return originAnswer{err: errors.NewNotFoundError("activity", iri)} }
+
+	tests := []struct {
+		name     string
+		claim    VoteClaim
+		software map[string]string
+		// like answers the claim's activity id.
+		like originAnswer
+		// voter answers the claim's actor; nil serves a Person document
+		// whose id is the claimed actor.
+		voter *originAnswer
+		want  OriginVerdict
+	}{
+		{name: "piefed like 404", claim: piefed, software: piefedHosts,
+			like: notFound(piefed.ActivityID), want: OriginCommunityVouched},
+		{name: "piefed like 410", claim: piefed, software: piefedHosts,
+			like: originAnswer{err: ap.GoneError{URL: piefed.ActivityID}}, want: OriginCommunityVouched},
+		{name: "piefed like HTTPError 404", claim: piefed, software: piefedHosts,
+			like: originAnswer{err: ap.HTTPError{URL: piefed.ActivityID, StatusCode: 404}}, want: OriginCommunityVouched},
+		{name: "piefed like HTTPError 410", claim: piefed, software: piefedHosts,
+			like: originAnswer{err: ap.HTTPError{URL: piefed.ActivityID, StatusCode: 410}}, want: OriginCommunityVouched},
+		{name: "pylova reports piefed", claim: pylova, software: piefedHosts,
+			like: notFound(pylova.ActivityID), want: OriginCommunityVouched},
+
+		{name: "software lemmy", claim: piefed, software: softwareIs("lemmy"),
+			like: notFound(piefed.ActivityID), want: "not_found"},
+		{name: "software mbin", claim: piefed, software: softwareIs("mbin"),
+			like: notFound(piefed.ActivityID), want: "not_found"},
+		{name: "software unknown", claim: piefed, software: softwareIs(""),
+			like: notFound(piefed.ActivityID), want: "unavailable"},
+		{name: "software pylova", claim: pylova, software: softwareIs("pylova"),
+			like: notFound(pylova.ActivityID), want: "not_found"},
+		{name: "no announcer", claim: with(piefed, func(c *VoteClaim) { c.Announcer = "" }), software: piefedHosts,
+			like: notFound(piefed.ActivityID), want: "not_found"},
+		{name: "announcer on another host", claim: with(piefed, func(c *VoteClaim) { c.Announcer = "https://lemmy.test/c/tech" }),
+			software: piefedHosts, like: notFound(piefed.ActivityID), want: "not_found"},
+		{name: "pylova voter in a piefed community", claim: pylovaVoterOnPiefed, software: piefedHosts,
+			like: notFound(pylovaVoterOnPiefed.ActivityID), want: "not_found"},
+		{name: "like 401", claim: piefed, software: piefedHosts,
+			like: originAnswer{err: ap.AccessRefusedError{URL: piefed.ActivityID, StatusCode: 401}}, want: "not_found"},
+		{name: "like 403", claim: piefed, software: piefedHosts,
+			like: originAnswer{err: ap.AccessRefusedError{URL: piefed.ActivityID, StatusCode: 403}}, want: "not_found"},
+		{name: "like 400", claim: piefed, software: piefedHosts,
+			like: originAnswer{err: ap.HTTPError{URL: piefed.ActivityID, StatusCode: 400}}, want: "not_found"},
+		{name: "like 200 Tombstone", claim: piefed, software: piefedHosts,
+			like: originAnswer{err: errors.NewTombstonedError("ap_object", piefed.ActivityID)}, want: "not_found"},
+		{name: "like 500", claim: piefed, software: piefedHosts,
+			like: originAnswer{err: ap.HTTPError{URL: piefed.ActivityID, StatusCode: 500}}, want: "unavailable"},
+		{name: "like 200 with another activity", claim: piefed, software: piefedHosts,
+			like: originAnswer{object: &ap.Object{
+				ID: "https://piefed.test/activities/like/Other0000000000", Type: ap.TypeLike,
+				Actor: &ap.Object{ID: piefed.Actor}, Object: &ap.Object{ID: piefed.Object},
+			}}, want: "mismatch"},
+		{name: "like id on another host than the voter",
+			claim:    with(piefed, func(c *VoteClaim) { c.ActivityID = "https://lemmy.test/activities/like/Ab1Cd2Ef3Gh4Ij5" }),
+			software: piefedHosts, like: notFound("https://lemmy.test/activities/like/Ab1Cd2Ef3Gh4Ij5"), want: "mismatch"},
+		{name: "voter 404", claim: piefed, software: piefedHosts, like: notFound(piefed.ActivityID),
+			voter: &originAnswer{err: errors.NewNotFoundError("ap_object", piefed.Actor)}, want: "not_found"},
+		{name: "voter 410", claim: piefed, software: piefedHosts, like: notFound(piefed.ActivityID),
+			voter: &originAnswer{err: ap.GoneError{URL: piefed.Actor}}, want: "not_found"},
+		{name: "voter document id differs", claim: piefed, software: piefedHosts, like: notFound(piefed.ActivityID),
+			voter: &originAnswer{object: &ap.Object{ID: "https://piefed.test/u/mallory", Type: ap.TypePerson}}, want: "not_found"},
+		{name: "voter document is a Note", claim: piefed, software: piefedHosts, like: notFound(piefed.ActivityID),
+			voter: &originAnswer{object: &ap.Object{ID: piefed.Actor, Type: ap.TypeNote}}, want: "not_found"},
+		{name: "voter 503", claim: piefed, software: piefedHosts, like: notFound(piefed.ActivityID),
+			voter: &originAnswer{err: ap.HTTPError{URL: piefed.Actor, StatusCode: 503}}, want: "unavailable"},
+		{name: "voter refused redirect", claim: piefed, software: piefedHosts, like: notFound(piefed.ActivityID),
+			voter: &originAnswer{err: errors.NewValidationError("redirect", "redirected to another authority")}, want: "mismatch"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := newFakeOrigin()
+			origin.answer(tc.claim.ActivityID, tc.like)
+			voter := originAnswer{object: &ap.Object{ID: tc.claim.Actor, Type: ap.TypePerson}}
+			if tc.voter != nil {
+				voter = *tc.voter
+			}
+			origin.answer(tc.claim.Actor, voter)
+			verifier, err := NewOriginVerifier(origin, softwareByHost{names: tc.software}, OriginVerifierOptions{
+				HostRPS: 1, GlobalRPS: 5, Timeout: time.Second, Now: newFakeClock().Now,
+			}, slog.Default())
+			require.NoError(t, err)
+
+			verdict, deferred := verifier.Verify(context.Background(), tc.claim)
+
+			assert.False(t, deferred, "a fresh verifier has a token")
+			assert.Equal(t, tc.want, verdict)
+		})
+	}
+}
+
+// An unknown software name ("" from a failed instance read or a slow
+// nodeinfo discovery) is transient: the vote is unavailable, and a retry once
+// the host backoff passes and the name reads "piefed" vouches for it.
+func TestOriginVerifierCommunityVouchedAfterUnknownSoftwareRetry(t *testing.T) {
+	claim := VoteClaim{
+		ActivityID: "https://piefed.test/activities/like/Ab1Cd2Ef3Gh4Ij5",
+		Actor:      "https://piefed.test/u/bob",
+		Object:     "https://piefed.test/post/42",
+		Type:       ap.TypeLike,
+		Announcer:  "https://piefed.test/c/tidetest",
+	}
+	origin := newFakeOrigin()
+	origin.answer(claim.ActivityID, originAnswer{err: errors.NewNotFoundError("activity", claim.ActivityID)})
+	origin.answer(claim.Actor, originAnswer{object: &ap.Object{ID: claim.Actor, Type: ap.TypePerson}})
+	names := map[string]string{"piefed.test": ""}
+	clock := newFakeClock()
+	verifier := newTestVerifierOn(t, origin, softwareByHost{names: names}, clock, 1, 5)
+
+	verdict, deferred := verifier.Verify(context.Background(), claim)
+	require.False(t, deferred)
+	assert.Equal(t, OriginUnavailable, verdict)
+
+	names["piefed.test"] = "piefed"
+	clock.Advance(originFirstBackoff + time.Second)
+	verdict, deferred = verifier.Verify(context.Background(), claim)
+
+	require.False(t, deferred, "the host backoff has passed")
+	assert.Equal(t, OriginCommunityVouched, verdict)
+}
+
+// The caller's context ending while the software lookup runs defers the
+// check: nothing is stored.
+func TestOriginVerifierCommunityVouchedDefersWhenTheLookupOutlivesTheCaller(t *testing.T) {
+	claim := VoteClaim{
+		ActivityID: "https://piefed.test/activities/like/Ab1Cd2Ef3Gh4Ij5",
+		Actor:      "https://piefed.test/u/bob",
+		Object:     "https://piefed.test/post/42",
+		Type:       ap.TypeLike,
+		Announcer:  "https://piefed.test/c/tidetest",
+	}
+	origin := newFakeOrigin()
+	origin.answer(claim.ActivityID, originAnswer{err: errors.NewNotFoundError("activity", claim.ActivityID)})
+	origin.answer(claim.Actor, originAnswer{object: &ap.Object{ID: claim.Actor, Type: ap.TypePerson}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	software := softwareByHost{during: func(lookupCtx context.Context) string {
+		cancel()
+		select {
+		case <-lookupCtx.Done():
+		case <-time.After(5 * time.Second):
+			// The lookup was not given the caller's context.
+		}
+		return ""
+	}}
+	verifier, err := NewOriginVerifier(origin, software, OriginVerifierOptions{
+		HostRPS: 1, GlobalRPS: 5, Timeout: time.Second, Now: newFakeClock().Now,
+	}, slog.Default())
+	require.NoError(t, err)
+
+	verdict, deferred := verifier.Verify(ctx, claim)
+
+	assert.True(t, deferred)
+	assert.Equal(t, OriginVerdict(""), verdict)
+}
+
+// The verifier needs the software lookup that gates community_vouched.
+func TestNewOriginVerifierRequiresASoftwareLookup(t *testing.T) {
+	verifier, err := NewOriginVerifier(newFakeOrigin(), nil, OriginVerifierOptions{}, slog.Default())
+
+	require.Error(t, err)
+	assert.True(t, errors.IsValidation(err), "got %v", err)
+	assert.Nil(t, verifier)
 }

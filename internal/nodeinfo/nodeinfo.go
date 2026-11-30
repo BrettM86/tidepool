@@ -1,7 +1,16 @@
 // Package nodeinfo discovers the software an ActivityPub instance runs
-// (originSoftware): /.well-known/nodeinfo, then the
-// linked nodeinfo 2.0 or 2.1 document's software.name. The value is
-// self-reported by the instance and is for display only.
+// (originSoftware): /.well-known/nodeinfo, then the linked nodeinfo document
+// (2.1 when listed, else 2.0). It yields three values, all self-reported by
+// the instance:
+//
+//   - the software name: software.name, trimmed and lowercased. The ingest
+//     and votes gates read this raw name (PyLova reports "piefed").
+//   - the platform label, for display only (federatedFrom.platform and
+//     originSoftware): the software name, except that a "piefed" instance
+//     whose software.repository names the PyLova project is "pylova".
+//   - the software version: software.version, trimmed, or "" when absent,
+//     over 64 bytes or containing a control character. The listing lister
+//     reads it only to tell Lemmy 1.0 from Lemmy 0.19.
 package nodeinfo
 
 import (
@@ -22,10 +31,10 @@ import (
 	"tidepool/internal/store"
 )
 
-// DefaultDiscoveryDeadline bounds one Cache.Software call that runs a
-// host's discovery cycle: the row reads, the well-known request and the
-// linked document request together, with a share reserved for storing the
-// outcome (see recordReserveDivisor).
+// DefaultDiscoveryDeadline bounds one Cache.Software or Cache.Platform call
+// that runs a host's discovery cycle: the row reads, the well-known request
+// and the linked document request together, with a share reserved for
+// storing the outcome (see recordReserveDivisor).
 const DefaultDiscoveryDeadline = 5 * time.Second
 
 // recordReserveDivisor reserves 1/recordReserveDivisor of the deadline for
@@ -46,17 +55,26 @@ const maxDocumentBytes = 1 << 20
 // (atproto string maxLength counts UTF-8 bytes).
 const maxSoftwareNameBytes = 64
 
+// maxSoftwareVersionBytes caps a stored software.version; a longer one is
+// unknown ("").
+const maxSoftwareVersionBytes = 64
+
 // recordTimeout bounds storing a discovery outcome. Recording runs on its
 // own detached context, so an expired discovery still records its failure,
 // even after the waiters have been released.
 const recordTimeout = 5 * time.Second
 
-// schemaRels are the well-known link relations whose documents carry
-// software.name in the shape read here. 1.0 and 1.1 are never followed.
-var schemaRels = map[string]bool{
-	"http://nodeinfo.diaspora.software/ns/schema/2.0": true,
-	"http://nodeinfo.diaspora.software/ns/schema/2.1": true,
-}
+// The well-known link relations whose documents carry software.name in the
+// shape read here. 2.1 is preferred: only it defines software.repository.
+// 1.0 and 1.1 are never followed.
+const (
+	schemaRel20 = "http://nodeinfo.diaspora.software/ns/schema/2.0"
+	schemaRel21 = "http://nodeinfo.diaspora.software/ns/schema/2.1"
+)
+
+// pylovaPlatform is the label of PyLova, a PieFed fork that reports
+// software.name "piefed"; its software.repository names the fork.
+const pylovaPlatform = "pylova"
 
 // Fetcher runs nodeinfo discovery against one host.
 type Fetcher struct {
@@ -73,16 +91,25 @@ func NewFetcher(client *http.Client, userAgent string) (*Fetcher, error) {
 	return &Fetcher{client: client, userAgent: userAgent}, nil
 }
 
-// SoftwareName runs one discovery cycle for host, reached over scheme
-// ("http" or "https", the instance's actor ids' own scheme), and returns its
-// software name, trimmed and lowercased. Any failure returns "" and a
-// non-nil error.
-func (f *Fetcher) SoftwareName(ctx context.Context, scheme, host string) (string, error) {
+// Discovery is the outcome of one successful discovery cycle.
+type Discovery struct {
+	SoftwareName string
+	Platform     string
+	// SoftwareVersion is software.version trimmed, "" when unknown.
+	SoftwareVersion string
+}
+
+// Discover runs one discovery cycle for host, reached over scheme ("http"
+// or "https", the instance's actor ids' own scheme), and returns its
+// software name, trimmed and lowercased, its platform label and its
+// software version. An unusable version is "" and does not fail discovery.
+// Any failure returns a zero Discovery and a non-nil error.
+func (f *Fetcher) Discover(ctx context.Context, scheme, host string) (Discovery, error) {
 	if scheme != "http" && scheme != "https" {
-		return "", errors.NewValidationError("scheme", "must be http or https")
+		return Discovery{}, errors.NewValidationError("scheme", "must be http or https")
 	}
 	if host == "" || strings.ContainsAny(host, "/?#@\\ ") {
-		return "", errors.NewValidationError("host", "must be a bare host name")
+		return Discovery{}, errors.NewValidationError("host", "must be a bare host name")
 	}
 	wellKnownURL := (&url.URL{Scheme: scheme, Host: host, Path: "/.well-known/nodeinfo"}).String()
 
@@ -93,43 +120,83 @@ func (f *Fetcher) SoftwareName(ctx context.Context, scheme, host string) (string
 		} `json:"links"`
 	}
 	if err := f.getJSON(ctx, wellKnownURL, &listing); err != nil {
-		return "", err
+		return Discovery{}, err
 	}
-	var documentURL string
+	var documentURL20, documentURL21 string
 	for _, link := range listing.Links {
-		if schemaRels[link.Rel] {
-			documentURL = link.Href
-			break
+		switch {
+		case link.Rel == schemaRel21 && documentURL21 == "":
+			documentURL21 = link.Href
+		case link.Rel == schemaRel20 && documentURL20 == "":
+			documentURL20 = link.Href
 		}
 	}
+	documentURL := documentURL21
 	if documentURL == "" {
-		return "", fmt.Errorf("nodeinfo for %s: no 2.0 or 2.1 schema link", host)
+		documentURL = documentURL20
+	}
+	if documentURL == "" {
+		return Discovery{}, fmt.Errorf("nodeinfo for %s: no 2.0 or 2.1 schema link", host)
 	}
 	// The link may use the instance's own scheme or https; an https
 	// instance linking to http is a downgrade and is refused.
 	if parsed, err := url.Parse(documentURL); err != nil ||
 		(parsed.Scheme != "https" && parsed.Scheme != scheme) || parsed.Host == "" {
-		return "", fmt.Errorf("nodeinfo for %s: schema link is not an absolute %s URL", host, scheme)
+		return Discovery{}, fmt.Errorf("nodeinfo for %s: schema link is not an absolute %s URL", host, scheme)
 	}
 
 	var document struct {
 		Software struct {
-			Name string `json:"name"`
+			Name       string          `json:"name"`
+			Version    json.RawMessage `json:"version"`
+			Repository string          `json:"repository"`
 		} `json:"software"`
 	}
 	if err := f.getJSON(ctx, documentURL, &document); err != nil {
-		return "", err
+		return Discovery{}, err
 	}
 	name := strings.ToLower(strings.TrimSpace(document.Software.Name))
 	switch {
 	case name == "":
-		return "", fmt.Errorf("nodeinfo for %s: no software.name", host)
+		return Discovery{}, fmt.Errorf("nodeinfo for %s: no software.name", host)
 	case len(name) > maxSoftwareNameBytes:
-		return "", fmt.Errorf("nodeinfo for %s: software.name over %d bytes", host, maxSoftwareNameBytes)
+		return Discovery{}, fmt.Errorf("nodeinfo for %s: software.name over %d bytes", host, maxSoftwareNameBytes)
 	case strings.IndexFunc(name, unicode.IsControl) >= 0:
-		return "", fmt.Errorf("nodeinfo for %s: software.name contains control characters", host)
+		return Discovery{}, fmt.Errorf("nodeinfo for %s: software.name contains control characters", host)
 	}
-	return name, nil
+	platform := name
+	if name == "piefed" && isPyLovaRepository(document.Software.Repository) {
+		platform = pylovaPlatform
+	}
+	return Discovery{SoftwareName: name, Platform: platform, SoftwareVersion: softwareVersion(document.Software.Version)}, nil
+}
+
+// softwareVersion decodes raw as a JSON string, trims it and returns it, or
+// "" when raw is absent, null or not a string, or the version is over
+// maxSoftwareVersionBytes or contains a control character.
+func softwareVersion(raw json.RawMessage) string {
+	var decoded string
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return ""
+	}
+	version := strings.TrimSpace(decoded)
+	if len(version) > maxSoftwareVersionBytes || strings.IndexFunc(version, unicode.IsControl) >= 0 {
+		return ""
+	}
+	return version
+}
+
+// isPyLovaRepository reports whether repository is a URL whose last path
+// segment, less a trailing "/" and a ".git" suffix, is PyLova's. An absent
+// or unparsable repository is not.
+func isPyLovaRepository(repository string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(repository))
+	if err != nil {
+		return false
+	}
+	segmentPath := strings.TrimSuffix(strings.TrimSuffix(parsed.Path, "/"), ".git")
+	segment := segmentPath[strings.LastIndex(segmentPath, "/")+1:]
+	return strings.EqualFold(segment, pylovaPlatform)
 }
 
 // getJSON GETs target and decodes its body, capped at maxDocumentBytes,
@@ -174,8 +241,8 @@ type CacheOptions struct {
 	Logger            *slog.Logger
 }
 
-// Cache serves stored software names, refreshing missing or stale ones at
-// most once per RefreshInterval per host.
+// Cache serves stored software names and platform labels, refreshing
+// missing or stale rows at most once per RefreshInterval per host.
 type Cache struct {
 	fetcher  *Fetcher
 	store    store.InstanceDiscovery
@@ -207,8 +274,11 @@ func NewCache(opts CacheOptions) (*Cache, error) {
 
 // Software returns the stored software name for host, or "" when none is
 // known. A missing or stale row first runs one coordinated discovery cycle
-// over scheme, keyed on host alone. It never fails: every problem degrades
-// to the stored name or "".
+// over scheme, keyed on host alone; a row with no platform recorded (a
+// row from before migration 081 whose software name is "piefed" or NULL,
+// which includes hosts whose discovery never succeeded and rows
+// RecordHostGone created alone) counts as stale. It never fails: every problem degrades to the
+// stored name or "".
 //
 // Every call returns within the discovery deadline, whatever ctx carries:
 // its own row read is bounded by it, and a caller waiting on a cycle is
@@ -216,15 +286,41 @@ func NewCache(opts CacheOptions) (*Cache, error) {
 // stored by then (a healthy store; see recordReserveDivisor) returns the
 // stored outcome instead.
 func (c *Cache) Software(ctx context.Context, scheme, host string) string {
+	return c.lookup(ctx, scheme, host).name
+}
+
+// Platform returns host's platform label, for display only, or "" when
+// none is known. It shares Software's rows, cycles, deadline and fallbacks:
+// a failed cycle answers the stored label, a deadline expiry the last label
+// read, and a done ctx "".
+func (c *Cache) Platform(ctx context.Context, scheme, host string) string {
+	return c.lookup(ctx, scheme, host).platform
+}
+
+// SoftwareVersion returns host's software name and nodeinfo
+// software.version, either "" when unknown. It shares Software's rows,
+// cycles, deadline and fallbacks: a failed cycle answers the stored name
+// and version. A fresh row with no version recorded (a pre-082 row) is not
+// rediscovered early; it answers "" for the version until its next refresh.
+func (c *Cache) SoftwareVersion(ctx context.Context, scheme, host string) (name, version string) {
+	row := c.lookup(ctx, scheme, host)
+	return row.name, row.version
+}
+
+// lookup answers Software, Platform and SoftwareVersion for one call.
+func (c *Cache) lookup(ctx context.Context, scheme, host string) storedRow {
 	if host == "" {
-		return ""
+		return storedRow{}
 	}
 	deadline := time.Now().Add(c.deadline)
 	readCtx, cancelRead := context.WithDeadline(ctx, deadline)
-	name, fresh, ok := c.stored(readCtx, host)
+	row, fresh, ok := c.stored(readCtx, host)
 	cancelRead()
-	if !ok || fresh {
-		return name
+	if !ok {
+		return storedRow{}
+	}
+	if fresh {
+		return row
 	}
 	// Only the first caller's function runs, on that caller's deadline; a
 	// caller joining a running cycle has a deadline no earlier than it.
@@ -235,48 +331,75 @@ func (c *Cache) Software(ctx context.Context, scheme, host string) string {
 	defer expired.Stop()
 	select {
 	case r := <-result:
-		// A cycle that could not read the row knows no name; the one this
-		// caller read is still the last known.
-		if refreshed, _ := r.Val.(string); refreshed != "" {
-			return refreshed
+		refreshed, _ := r.Val.(storedRow)
+		// A cycle that could not read the row knows no name, label or
+		// version; the ones this caller read are still the last known. A
+		// successful discovery always has a name, so an empty name marks
+		// that case for the version, which a discovery may report as "".
+		if refreshed.name == "" {
+			refreshed.name = row.name
+			refreshed.version = row.version
 		}
-		return name
+		if refreshed.platform == "" {
+			refreshed.platform = row.platform
+		}
+		return refreshed
 	case <-expired.C:
-		return name
+		return row
 	case <-ctx.Done():
-		return ""
+		return storedRow{}
 	}
 }
 
+// storedRow is what a host's row or a discovery cycle answers.
+type storedRow struct {
+	name     string
+	platform string
+	version  string
+}
+
 // stored reads host's row. ok is false when the read failed (logged); fresh
-// reports a row fetched within RefreshInterval.
-func (c *Cache) stored(ctx context.Context, host string) (name string, fresh, ok bool) {
+// reports a row fetched within RefreshInterval that has a platform recorded
+// (a pre-081 row whose software name is "piefed" or NULL, which includes
+// hosts whose discovery never succeeded and rows RecordHostGone created
+// alone, has none and is rediscovered).
+func (c *Cache) stored(ctx context.Context, host string) (row storedRow, fresh, ok bool) {
 	instance, err := c.store.Get(ctx, host)
 	switch {
 	case errors.IsNotFound(err):
-		return "", false, true
+		return storedRow{}, false, true
 	case err != nil:
 		c.logger.Warn("nodeinfo: read instance row failed", "host", host, "error", err)
-		return "", false, false
+		return storedRow{}, false, false
 	}
-	return instance.SoftwareName, time.Since(instance.FetchedAt) < RefreshInterval, true
+	row.name = instance.SoftwareName
+	row.version = instance.SoftwareVersion
+	if instance.Platform != nil {
+		row.platform = *instance.Platform
+	}
+	fresh = instance.Platform != nil && time.Since(instance.FetchedAt) < RefreshInterval
+	return row, fresh, true
 }
 
 // refresh is the shared work of one coordinated discovery: it re-reads the
 // row (a cycle that finished just before this one started leaves it
 // fresh) and runs discovery, both on a context detached from any one caller
 // and ending at deadline less the record reserve, then stores the outcome
-// on its own detached context and returns the stored name.
-func (c *Cache) refresh(ctx context.Context, scheme, host string, deadline time.Time) string {
+// on its own detached context and returns it. A failed discovery answers
+// the stored name, label and version.
+func (c *Cache) refresh(ctx context.Context, scheme, host string, deadline time.Time) storedRow {
 	detached := context.WithoutCancel(ctx)
 	cycleCtx, cancelCycle := context.WithDeadline(detached, deadline.Add(-c.deadline/recordReserveDivisor))
 	defer cancelCycle()
-	name, fresh, ok := c.stored(cycleCtx, host)
-	if !ok || fresh {
-		return name
+	row, fresh, ok := c.stored(cycleCtx, host)
+	if !ok {
+		return storedRow{}
+	}
+	if fresh {
+		return row
 	}
 
-	discovered, fetchErr := c.fetcher.SoftwareName(cycleCtx, scheme, host)
+	discovered, fetchErr := c.fetcher.Discover(cycleCtx, scheme, host)
 	cancelCycle()
 
 	recordCtx, cancelRecord := context.WithTimeout(detached, recordTimeout)
@@ -286,10 +409,10 @@ func (c *Cache) refresh(ctx context.Context, scheme, host string, deadline time.
 		if err := c.store.RecordFetchFailure(recordCtx, host, time.Now()); err != nil {
 			c.logger.Warn("nodeinfo: record discovery failure failed", "host", host, "error", err)
 		}
-		return name
+		return row
 	}
-	if err := c.store.RecordSoftware(recordCtx, host, discovered, time.Now()); err != nil {
+	if err := c.store.RecordSoftware(recordCtx, host, discovered.SoftwareName, discovered.Platform, discovered.SoftwareVersion, time.Now()); err != nil {
 		c.logger.Warn("nodeinfo: record discovered software failed", "host", host, "error", err)
 	}
-	return discovered
+	return storedRow{name: discovered.SoftwareName, platform: discovered.Platform, version: discovered.SoftwareVersion}
 }

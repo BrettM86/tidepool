@@ -104,7 +104,8 @@ func (a *Admin) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 	// Group would MINT a new one, and minting is the subscribe endpoint's
 	// job (it also sends the Follow; a refresh must never create a
 	// community that nothing follows).
-	if _, err := a.communities.GetByAPGroupID(ctx, groupIRI); err != nil {
+	bridged, err := a.lookupCommunity(ctx, groupIRI)
+	if err != nil {
 		if errors.IsNotFound(err) {
 			http.Error(w, "community is not bridged", http.StatusNotFound)
 			return
@@ -113,7 +114,7 @@ func (a *Admin) handleRefreshProfile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	community, refreshErr := a.refreshCommunityProfile(ctx, groupIRI)
+	community, refreshErr := a.refreshCommunityProfile(ctx, bridged.APGroupID)
 	if refreshErr != nil {
 		http.Error(w, refreshErr.public, refreshErr.status)
 		return
@@ -171,13 +172,14 @@ func (a *Admin) startRefreshProfileWalk(ctx context.Context, w http.ResponseWrit
 // every follow state, accepted first: a community we unfollowed still has a
 // repo the appview serves, and its profile deserves the new fields as much
 // as an active one. Dead instances surface as per-row failures in the log,
-// not as a reason to skip the state. The three queries are not one snapshot
+// not as a reason to skip the state. The queries are not one snapshot
 // — a community whose follow state flips between them can be listed twice —
 // so dedupe by Group id.
 func (a *Admin) listWalkCommunities(ctx context.Context) ([]string, error) {
 	var groupIRIs []string
 	seen := map[string]bool{}
-	for _, state := range []store.FollowState{store.FollowStateAccepted, store.FollowStatePending, store.FollowStateNone} {
+	for _, state := range []store.FollowState{store.FollowStateAccepted, store.FollowStatePending,
+		store.FollowStateRejected, store.FollowStateGaveUp, store.FollowStateNone} {
 		rows, err := a.communities.ListByFollowState(ctx, state)
 		if err != nil {
 			a.logger.Error("refresh-profile: list communities", "state", state, "error", err)

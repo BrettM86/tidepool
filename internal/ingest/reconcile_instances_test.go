@@ -1150,13 +1150,24 @@ instances:
 }
 
 // acceptOnFollowRecorded makes the community accepted right after subscribe
-// records its Follow. The hook is here and not at the fake inbox because
-// subscribe writes pending after the delivery returns, which would overwrite an
-// Accept taken during the delivery.
+// records its Follow, whichever of SetFollowState and SetFollowPendingIf
+// records it.
 type acceptOnFollowRecorded struct {
 	store.Communities
 
 	groupID string
+}
+
+// SetFollowPendingIf is the hook for subscribe's conditional pending write.
+func (c acceptOnFollowRecorded) SetFollowPendingIf(ctx context.Context, id string, from store.FollowState, followActivityID string, provenance store.FollowProvenance) (bool, error) {
+	changed, err := c.Communities.SetFollowPendingIf(ctx, id, from, followActivityID, provenance)
+	if err != nil || !changed {
+		return changed, err
+	}
+	if id == c.groupID {
+		return true, c.Communities.SetFollowState(ctx, id, store.FollowStateAccepted)
+	}
+	return true, nil
 }
 
 func (c acceptOnFollowRecorded) SetFollowState(ctx context.Context, id string, state store.FollowState) error {

@@ -1,0 +1,62 @@
+{
+  "actor": "https://lemmy10.test/c/tech",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "actor": "https://lemmy10.test/u/mod",
+    "to": [
+      "https://lemmy10.test/c/tech",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "object": {
+      "type": "Group",
+      "id": "https://lemmy10.test/c/tech",
+      "preferredUsername": "tech",
+      "name": "The Updated Community",
+      "summary": "<p>updated 2</p>\n",
+      "source": {
+        "content": "updated 2",
+        "mediaType": "text/markdown"
+      },
+      "sensitive": false,
+      "postingRestrictedToMods": false,
+      "inbox": "https://lemmy10.test/c/tech/inbox",
+      "outbox": "https://lemmy10.test/c/tech/outbox",
+      "followers": "https://lemmy10.test/c/tech/followers",
+      "attributedTo": "https://lemmy10.test/c/tech/moderators",
+      "endpoints": {
+        "sharedInbox": "https://lemmy10.test/inbox"
+      },
+      "publicKey": {
+        "id": "https://lemmy10.test/c/tech#main-key",
+        "owner": "https://lemmy10.test/c/tech",
+        "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+      },
+      "language": [
+        {
+          "identifier": "fr",
+          "name": "Français"
+        },
+        {
+          "identifier": "de",
+          "name": "Deutsch"
+        }
+      ],
+      "published": "2021-10-29T15:05:51.476984Z",
+      "updated": "2021-11-01T12:23:50.151874Z"
+    },
+    "cc": [
+      "https://lemmy10.test/c/tech"
+    ],
+    "audience": "https://lemmy10.test/c/tech",
+    "type": "Update",
+    "id": "https://lemmy10.test/activities/update/7e1a0c2e-0000-4000-8000-000000000006"
+  },
+  "cc": [
+    "https://lemmy10.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy10.test/activities/announce/update/7e1a0c2e-0000-4000-8000-000000000106"
+}

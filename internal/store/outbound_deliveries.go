@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	stderrors "errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -28,7 +29,51 @@ func NewOutboundDeliveries(db *sql.DB) OutboundDeliveries {
 const deliveryColumns = `
 	seq, activity_id, target_inbox, ordering_key, state, attempts,
 	next_attempt_at, claimed_until, delivered_at, last_status_code,
-	last_error_class, response_excerpt, created_at, updated_at`
+	last_error_class, response_excerpt, unanswered_posts, rejected_status_code,
+	created_at, updated_at`
+
+// Wire outcome classes: the last_error_class values the worker records after a
+// POST was answered (or was not). The POST history below is keyed on them, so
+// the worker writes these constants rather than its own spellings.
+const (
+	DeliveryClassTransport    = "transport"
+	DeliveryClassTimeout      = "timeout"
+	DeliveryClass5xx          = "5xx"
+	DeliveryClass4xx          = "4xx"
+	DeliveryClassInboxGone    = "inbox_gone"
+	DeliveryClassInboxResolve = "inbox_resolve"
+	// DeliveryClassDuplicate labels a delivery settled by the peer's activity
+	// dedupe answer (MarkDeliveredByDedupe).
+	DeliveryClassDuplicate = "duplicate"
+	// DeliveryClassVoteNotAllowed labels a vote Lemmy 1.0 refused under the
+	// community's vote settings (vote_not_allowed).
+	DeliveryClassVoteNotAllowed = "vote_not_allowed"
+)
+
+// postHistory is what a settled POST outcome adds to the delivery's history:
+// one unanswered POST for a transport failure, a timeout or a 5xx, and the
+// rejection status for a definitive 4xx (a vote_not_allowed refusal is one,
+// and so is the refusal a DeliveryHeldForRefusalSettlement hold carries).
+// 401 and 429 are refused before Lemmy
+// records the id and 408 is a timeout, so none of them is a rejection. The
+// worker's classifier already routes those three away from class 4xx; the
+// guard matters for inbox_gone, which the inbox rotation records with the
+// 401/404/410 that started it or with the status of its second POST, so a
+// 401, 408 or 429 can arrive under that class.
+// A nil rejected leaves the column as it is; the first rejection is kept.
+func postHistory(class string, status int) (unanswered int, rejected *int) {
+	switch class {
+	case DeliveryClassTransport, DeliveryClassTimeout, DeliveryClass5xx:
+		return 1, nil
+	case DeliveryClass4xx, DeliveryClassInboxGone, DeliveryClassInboxResolve, DeliveryClassVoteNotAllowed,
+		DeliveryHeldForRefusalSettlement:
+		if status >= 400 && status < 500 && status != http.StatusUnauthorized &&
+			status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
+			return 0, &status
+		}
+	}
+	return 0, nil
+}
 
 func (r *postgresOutboundDeliveries) Enqueue(ctx context.Context, delivery OutboundDelivery) (*OutboundDelivery, error) {
 	// A fresh delivery is pending, unattempted, unclaimed: state, attempts,
@@ -137,11 +182,14 @@ func (r *postgresOutboundDeliveries) ClaimNext(ctx context.Context, lease time.D
 	// point-fetch and is worth adding if this path ever profiles hot.
 	// FOR UPDATE ... SKIP LOCKED lets concurrent workers race without
 	// serializing on row locks; the UPDATE stamps the lease and counts the
-	// attempt atomically.
+	// attempt atomically. A row whose claimed_until is still set had its
+	// previous claim abandoned between POST and settlement (a crash; every
+	// settlement clears the lease), so that POST counts as unanswered.
 	query := `
 		UPDATE outbound_deliveries
 		SET claimed_until = CURRENT_TIMESTAMP + make_interval(secs => $1),
 		    attempts = attempts + 1,
+		    unanswered_posts = unanswered_posts + CASE WHEN claimed_until IS NULL THEN 0 ELSE 1 END,
 		    updated_at = now()
 		WHERE seq = (
 			SELECT c.seq FROM outbound_deliveries c
@@ -208,6 +256,28 @@ func (r *postgresOutboundDeliveries) MarkDelivered(ctx context.Context, activity
 		activityID, targetInbox, lastStatusCode, claimToken.UTC())
 }
 
+func (r *postgresOutboundDeliveries) MarkDeliveredByDedupe(ctx context.Context, activityID, targetInbox, excerpt string, lastStatusCode int, claimToken time.Time) (bool, bool, error) {
+	// MarkDelivered's fence and terminal guard, plus the evidence: the class
+	// says the peer's dedupe settled it, the excerpt keeps what the peer said.
+	query := `
+		WITH updated AS (
+			UPDATE outbound_deliveries
+			SET state = 'delivered', delivered_at = CURRENT_TIMESTAMP,
+			    claimed_until = NULL, last_status_code = $3,
+			    last_error_class = $4, response_excerpt = $5, updated_at = now()
+			WHERE activity_id = $1 AND target_inbox = $2
+			  AND state = 'pending'
+			  AND claimed_until = $6
+			RETURNING 1
+		)
+		SELECT
+			EXISTS (SELECT 1 FROM outbound_deliveries WHERE activity_id = $1 AND target_inbox = $2),
+			EXISTS (SELECT 1 FROM updated)`
+
+	return r.markResult(ctx, "mark delivered by dedupe", query,
+		activityID, targetInbox, lastStatusCode, DeliveryClassDuplicate, excerpt, claimToken.UTC())
+}
+
 // releaseStatement is the fenced reschedule BOTH releases run, with exactly one
 // slot: what the attempt ledger does. Release leaves it alone; ReleaseParked
 // hands the claim's increment back.
@@ -231,7 +301,9 @@ const releaseStatement = `
 			UPDATE outbound_deliveries
 			SET claimed_until = NULL, next_attempt_at = $3,
 			    last_error_class = $4, response_excerpt = $5,
-			    last_status_code = $6, updated_at = now()%s
+			    last_status_code = $6, updated_at = now(),
+			    unanswered_posts = unanswered_posts + $8,
+			    rejected_status_code = COALESCE(rejected_status_code, $9)%s
 			WHERE activity_id = $1 AND target_inbox = $2
 			  AND state = 'pending'
 			  AND claimed_until = $7
@@ -261,9 +333,11 @@ func (r *postgresOutboundDeliveries) Release(ctx context.Context, activityID, ta
 	// release cannot resurrect a delivery a newer attempt already drove to a
 	// terminal state. The row stays pending with the lease cleared so a retry
 	// can re-claim after the backoff. The attempt ClaimNext charged stays
-	// charged: this delivery was TRIED.
+	// charged: this delivery was TRIED, and its outcome joins the POST history.
+	unanswered, rejected := postHistory(errorClass, lastStatusCode)
 	return r.markResult(ctx, "release", releaseQuery,
-		activityID, targetInbox, nextAttempt.UTC(), errorClass, excerpt, lastStatusCode, claimToken.UTC())
+		activityID, targetInbox, nextAttempt.UTC(), errorClass, excerpt, lastStatusCode, claimToken.UTC(),
+		unanswered, rejected)
 }
 
 // ReleaseParked is the ATTEMPT-NEUTRAL release: the same fenced reschedule as
@@ -284,8 +358,10 @@ func (r *postgresOutboundDeliveries) Release(ctx context.Context, activityID, ta
 // short-circuits before re-POSTing it, so it can never re-poison and its growing
 // attempt count only widens the backoff between bookkeeping retries.
 func (r *postgresOutboundDeliveries) ReleaseParked(ctx context.Context, activityID, targetInbox, errorClass, excerpt string, lastStatusCode int, nextAttempt, claimToken time.Time) (bool, bool, error) {
+	// A park sent nothing, so it adds nothing to the POST history.
 	return r.markResult(ctx, "release parked", releaseParkedQuery,
-		activityID, targetInbox, nextAttempt.UTC(), errorClass, excerpt, lastStatusCode, claimToken.UTC())
+		activityID, targetInbox, nextAttempt.UTC(), errorClass, excerpt, lastStatusCode, claimToken.UTC(),
+		0, nil)
 }
 
 func (r *postgresOutboundDeliveries) MarkPoisoned(ctx context.Context, activityID, targetInbox, errorClass, excerpt string, lastStatusCode int, claimToken time.Time) (bool, bool, error) {
@@ -297,7 +373,9 @@ func (r *postgresOutboundDeliveries) MarkPoisoned(ctx context.Context, activityI
 			UPDATE outbound_deliveries
 			SET state = 'poisoned', claimed_until = NULL,
 			    last_error_class = $3, response_excerpt = $4,
-			    last_status_code = $5, updated_at = now()
+			    last_status_code = $5, updated_at = now(),
+			    unanswered_posts = unanswered_posts + $7,
+			    rejected_status_code = COALESCE(rejected_status_code, $8)
 			WHERE activity_id = $1 AND target_inbox = $2
 			  AND state = 'pending'
 			  AND claimed_until = $6
@@ -307,8 +385,35 @@ func (r *postgresOutboundDeliveries) MarkPoisoned(ctx context.Context, activityI
 			EXISTS (SELECT 1 FROM outbound_deliveries WHERE activity_id = $1 AND target_inbox = $2),
 			EXISTS (SELECT 1 FROM updated)`
 
+	// The history outlives the poison: a redriven delivery is judged against it.
+	unanswered, rejected := postHistory(errorClass, lastStatusCode)
 	return r.markResult(ctx, "poison", query,
-		activityID, targetInbox, errorClass, excerpt, lastStatusCode, claimToken.UTC())
+		activityID, targetInbox, errorClass, excerpt, lastStatusCode, claimToken.UTC(),
+		unanswered, rejected)
+}
+
+func (r *postgresOutboundDeliveries) HoldForRefusalSettlement(ctx context.Context, activityID, targetInbox, excerpt string, lastStatusCode int, claimToken time.Time) (bool, bool, error) {
+	// Fenced like MarkPoisoned, but the lease is kept: the claim that wrote
+	// the hold goes on to settle and poison the row under the same token.
+	query := `
+		WITH updated AS (
+			UPDATE outbound_deliveries
+			SET last_error_class = $3, response_excerpt = $4,
+			    last_status_code = $5, updated_at = now(),
+			    rejected_status_code = COALESCE(rejected_status_code, $7)
+			WHERE activity_id = $1 AND target_inbox = $2
+			  AND state = 'pending'
+			  AND claimed_until = $6
+			RETURNING 1
+		)
+		SELECT
+			EXISTS (SELECT 1 FROM outbound_deliveries WHERE activity_id = $1 AND target_inbox = $2),
+			EXISTS (SELECT 1 FROM updated)`
+
+	_, rejected := postHistory(DeliveryHeldForRefusalSettlement, lastStatusCode)
+	return r.markResult(ctx, "hold for refusal settlement", query,
+		activityID, targetInbox, DeliveryHeldForRefusalSettlement, excerpt, lastStatusCode, claimToken.UTC(),
+		rejected)
 }
 
 // markResult runs a fenced (exists, applied) mark statement and maps a missing
@@ -352,17 +457,20 @@ const DeliveryHeldForSettlement = "ledger_unsettled"
 
 // DeliveryHeldForRefusalSettlement is the last_error_class of a vote Undo the
 // PEER HAS REFUSED terminally whose local retraction (the outbound_votes row
-// delete) has not committed yet. The row stays `pending` so a worker can
-// re-claim it, finish the delete and then poison it, WITHOUT POSTing the Undo
-// again.
+// delete) has not committed yet, or of a Like/Dislike the peer refused
+// (vote_not_allowed) that is not poisoned yet: the worker writes that hold
+// (HoldForRefusalSettlement) before it marks the vote row refused. The row
+// stays `pending` so a worker can re-claim it, finish the local write and then
+// poison it, WITHOUT POSTing the activity again. The refusal's status is in the
+// POST history (postHistory), so a dedupe answer never reads it as delivered.
 const DeliveryHeldForRefusalSettlement = "refusal_unsettled"
 
 // notHeldForSettlement is the term EVERY cancellation carries, and it is one
 // constant rather than three because forgetting it is silent.
 //
 // It covers both holds: DeliveryHeldForSettlement (the peer accepted) and
-// DeliveryHeldForRefusalSettlement (the peer refused a vote Undo terminally and
-// the outbound_votes row delete is outstanding).
+// DeliveryHeldForRefusalSettlement (the peer refused a vote Undo or a vote
+// terminally and the outbound_votes write is outstanding).
 //
 // A cancellation answers "this must not go out". A held delivery already WENT
 // out: the peer has answered it, and the only thing outstanding is our own
@@ -821,11 +929,12 @@ func scanOutboundDelivery(row rowScanner) (*OutboundDelivery, error) {
 	var delivery OutboundDelivery
 	var state string
 	var claimedUntil, deliveredAt sql.NullTime
-	var lastStatus sql.NullInt64
+	var lastStatus, rejectedStatus sql.NullInt64
 	err := row.Scan(
 		&delivery.Seq, &delivery.ActivityID, &delivery.TargetInbox, &delivery.OrderingKey,
 		&state, &delivery.Attempts, &delivery.NextAttemptAt, &claimedUntil, &deliveredAt,
 		&lastStatus, &delivery.LastErrorClass, &delivery.ResponseExcerpt,
+		&delivery.UnansweredPosts, &rejectedStatus,
 		&delivery.CreatedAt, &delivery.UpdatedAt,
 	)
 	if err != nil {
@@ -841,6 +950,10 @@ func scanOutboundDelivery(row rowScanner) (*OutboundDelivery, error) {
 	if lastStatus.Valid {
 		code := int(lastStatus.Int64)
 		delivery.LastStatusCode = &code
+	}
+	if rejectedStatus.Valid {
+		code := int(rejectedStatus.Int64)
+		delivery.RejectedStatusCode = &code
 	}
 	return &delivery, nil
 }

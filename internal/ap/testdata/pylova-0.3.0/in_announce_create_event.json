@@ -1,0 +1,77 @@
+{
+  "id": "https://pylova.test/activities/announce/Pe5nN8oU1nC4eE7",
+  "type": "Announce",
+  "actor": "https://pylova.test/c/gardening",
+  "object": {
+    "id": "https://pylova.test/activities/create/Pe6rE9aT2eE5vE8",
+    "type": "Create",
+    "actor": "https://pylova.test/u/alice",
+    "object": {
+      "id": "https://pylova.test/c/gardening/p/47/seed-swap",
+      "type": "Event",
+      "attributedTo": "https://pylova.test/u/alice",
+      "to": [
+        "https://pylova.test/c/gardening",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [],
+      "tag": [],
+      "audience": "https://pylova.test/c/gardening",
+      "content": "<p>Bring spare seeds.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Bring spare seeds.",
+        "mediaType": "text/markdown"
+      },
+      "published": "2026-11-02T15:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "name": "Seed swap",
+      "attachment": [],
+      "commentsEnabled": true,
+      "sensitive": false,
+      "nsfl": false,
+      "genAI": false,
+      "stickied": false,
+      "interactionPolicy": {
+        "canQuote": {
+          "automaticApproval": [
+            "https://www.w3.org/ns/activitystreams#Public"
+          ]
+        }
+      },
+      "startTime": "2026-11-20T09:00:00+00:00",
+      "endTime": "2026-11-20T12:00:00+00:00",
+      "timezone": "Europe/London",
+      "maximumAttendeeCapacity": 0,
+      "participantCount": 0,
+      "onlineLink": null,
+      "joinMode": "free",
+      "externalParticipationUrl": null,
+      "anonymousParticipation": false,
+      "isOnline": false,
+      "buyTicketsLink": null,
+      "feeCurrency": null,
+      "feeAmount": 0
+    },
+    "to": [
+      "https://pylova.test/c/gardening",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [],
+    "audience": "https://pylova.test/c/gardening"
+  },
+  "to": [
+    "https://pylova.test/c/gardening",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://pylova.test/c/gardening/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

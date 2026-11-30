@@ -59,18 +59,6 @@ type CommunityRemovals interface {
 	// has an active removal, or a community `!takedown` stands on did.
 	CommunityRemoved(ctx context.Context, did string) (bool, error)
 
-	// SetFollowPending records a sent Follow as SetFollowState(pending)
-	// does, and records provenance when the community was not followed or
-	// had none recorded. It returns ErrCommunityRemoved, changing nothing,
-	// when the community is removed.
-	SetFollowPending(ctx context.Context, apGroupID string, provenance FollowProvenance) error
-
-	// AcceptPendingFollow records an Accept as SetFollowState(accepted)
-	// does, only while the community is pending and not removed, and
-	// reports whether it did. A removal that committed after the caller
-	// read the community pending leaves it unfollowed.
-	AcceptPendingFollow(ctx context.Context, apGroupID string) (bool, error)
-
 	// Unfollow records an unsubscribe as SetFollowState(none) does and, in
 	// the same write, marks the community's active removal as not followed
 	// at the removal, so the removal's negation does not follow it again. An
@@ -100,7 +88,8 @@ type CommunityRemovals interface {
 	// Lemmy after the new Follow and undone it: the community is re-pended
 	// with its Follow owed (RestoreFollowTx with sent false), so an Accept of
 	// the undone Follow is refused and the follow retrier sends a fresh one.
-	// It reports whether it did.
+	// Only a pending or accepted community is re-pended; a rejected or
+	// gave_up one keeps its state. It reports whether it did.
 	CompleteOwedUnfollow(ctx context.Context, removalID int64) (refollowOwed bool, err error)
 }
 
@@ -139,80 +128,6 @@ func (r *postgresCommunities) CommunityRemoved(ctx context.Context, did string) 
 		return false, fmt.Errorf("read removal of community %s: %w", did, err)
 	}
 	return removed, nil
-}
-
-func (r *postgresCommunities) SetFollowPending(ctx context.Context, apGroupID string, provenance FollowProvenance) error {
-	if !provenance.valid() || provenance == FollowProvenanceUnknown {
-		return errors.NewValidationError("follow_provenance", fmt.Sprintf("unknown provenance %q", provenance))
-	}
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("set follow pending for %q: begin: %w", apGroupID, err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	// The row lock orders this write with a removal, which takes the same
-	// lock (LockCommunityByDIDTx) before recording itself: the removal check
-	// below runs after any removal holding the row has committed.
-	community, err := scanCommunity(tx.QueryRowContext(ctx,
-		`SELECT`+communityColumns+` FROM communities WHERE ap_group_id = $1 FOR UPDATE`, apGroupID))
-	if stderrors.Is(err, sql.ErrNoRows) {
-		return errors.NewNotFoundError("community", apGroupID)
-	}
-	if err != nil {
-		return fmt.Errorf("set follow pending for %q: lock: %w", apGroupID, err)
-	}
-	var removed bool
-	if err := tx.QueryRowContext(ctx,
-		`SELECT `+communityRemovedCondition("$1::text"), community.DID).Scan(&removed); err != nil {
-		return fmt.Errorf("set follow pending for %q: read removal: %w", apGroupID, err)
-	}
-	if removed {
-		return ErrCommunityRemoved
-	}
-	if err := setFollowState(ctx, tx, apGroupID, FollowStatePending); err != nil {
-		return err
-	}
-	// A resend to a community already followed keeps the provenance of the
-	// path that followed it.
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE communities SET follow_provenance = $2
-		WHERE ap_group_id = $1 AND (follow_provenance IS NULL OR $3)`,
-		apGroupID, string(provenance), community.FollowState == FollowStateNone); err != nil {
-		return fmt.Errorf("set follow provenance for %q: %w", apGroupID, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("set follow pending for %q: commit: %w", apGroupID, err)
-	}
-	return nil
-}
-
-func (r *postgresCommunities) AcceptPendingFollow(ctx context.Context, apGroupID string) (bool, error) {
-	// Under READ COMMITTED an UPDATE that waited on a removal's row lock
-	// rechecks follow_state against the committed row, which the removal
-	// set to none.
-	//
-	// A pending community with no follow_requested_at has a Follow owed and
-	// not yet sent (RestoreFollowTx with sent false): an Accept then answers
-	// a Follow from before the removal, which Lemmy has since seen undone, so
-	// it is refused and the follow retrier sends the owed Follow. Every path
-	// that sends a Follow stamps follow_requested_at (setFollowState pending,
-	// the retrier's claim, RestoreFollowTx with sent true); a pending row
-	// from before migration 012 has none either and is accepted once the
-	// retrier's first claim resends its Follow.
-	result, err := r.db.ExecContext(ctx, `
-		UPDATE communities
-		SET follow_state = 'accepted', followed_at = CURRENT_TIMESTAMP
-		WHERE ap_group_id = $1 AND follow_state = 'pending'
-		  AND follow_requested_at IS NOT NULL
-		  AND NOT `+communityRemovedCondition("communities.did"), apGroupID)
-	if err != nil {
-		return false, fmt.Errorf("accept follow of %q: %w", apGroupID, err)
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("accept follow of %q: rows affected: %w", apGroupID, err)
-	}
-	return affected == 1, nil
 }
 
 func (r *postgresCommunities) ListOwedUnfollows(ctx context.Context) ([]OwedUnfollow, error) {
@@ -277,7 +192,23 @@ func (r *postgresCommunities) CompleteOwedUnfollow(ctx context.Context, removalI
 		UPDATE community_removal_suppressions SET unfollow_owed_at = NULL WHERE id = $1`, removalID); err != nil {
 		return false, fmt.Errorf("complete owed unfollow of removal %d: clear: %w", removalID, err)
 	}
-	refollowOwed := community != nil && community.FollowState != FollowStateNone
+	// Only a community followed again (pending or accepted) is re-pended.
+	// Re-pending a rejected or gave_up one would send a Follow to a community
+	// that refused us, or whose retry budget is spent, without an operator's
+	// subscribe. A removal sets a gave_up community none, so a gave_up row
+	// here was followed again after the removal's negation and gave up,
+	// either before this Undo or with it still unsent through the whole retry
+	// budget. Either way the delivered Undo withdraws its final Follow, so the
+	// Follow's id is cleared: a late Accept of it must not record accepted
+	// with no membership on the peer. The row stays gave_up.
+	if community != nil && community.FollowState == FollowStateGaveUp {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE communities SET follow_activity_id = NULL WHERE id = $1`, community.ID); err != nil {
+			return false, fmt.Errorf("complete owed unfollow of removal %d: clear final follow: %w", removalID, err)
+		}
+	}
+	refollowOwed := community != nil &&
+		(community.FollowState == FollowStatePending || community.FollowState == FollowStateAccepted)
 	if refollowOwed {
 		// RestoreFollowTx also clears last_backfill_at, so the fresh Follow's
 		// Accept walks the outbox again: that walk covers what the community
@@ -446,7 +377,9 @@ func ClearCommunityRemovalTx(ctx context.Context, tx *sql.Tx, did string) (*Comm
 // its next sweep and counts it as an attempt then. The restored Follow is a new
 // obligation, so it starts a fresh attempt budget, as a fresh subscription
 // does: attempts the Follow before it used would otherwise leave the retrier
-// no budget to send it. Provenance is kept.
+// no budget to send it. Provenance is kept. No Follow is outstanding until
+// the retrier's claim records the one it sends, so no earlier Follow's Accept
+// counts.
 func RestoreFollowTx(ctx context.Context, tx *sql.Tx, apGroupID string, sent bool) error {
 	if tx == nil {
 		return errors.NewValidationError("tx", "must not be nil")
@@ -454,6 +387,7 @@ func RestoreFollowTx(ctx context.Context, tx *sql.Tx, apGroupID string, sent boo
 	result, err := tx.ExecContext(ctx, `
 		UPDATE communities
 		SET follow_state = 'pending',
+		    follow_activity_id = NULL,
 		    follow_requested_at = CASE WHEN $2 THEN CURRENT_TIMESTAMP ELSE NULL END,
 		    follow_attempts = CASE WHEN $2 THEN 1 ELSE 0 END,
 		    last_backfill_at = NULL

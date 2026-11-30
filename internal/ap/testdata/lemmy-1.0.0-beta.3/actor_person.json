@@ -1,0 +1,32 @@
+{
+  "id": "https://lemmy10.test/u/alice",
+  "type": "Person",
+  "preferredUsername": "alice",
+  "name": "Alice",
+  "summary": "<p>Captain of the starship <strong>Enterprise</strong>.</p>\n",
+  "source": {
+    "content": "Captain of the starship **Enterprise**.",
+    "mediaType": "text/markdown"
+  },
+  "icon": {
+    "type": "Image",
+    "url": "https://lemmy10.test/pictrs/image/ed9ej7.jpg"
+  },
+  "image": {
+    "type": "Image",
+    "url": "https://lemmy10.test/pictrs/image/XenaYI5hTn.png"
+  },
+  "matrixUserId": "@alice:example.invalid",
+  "inbox": "https://lemmy10.test/u/alice/inbox",
+  "outbox": "https://lemmy10.test/u/alice/outbox",
+  "endpoints": {
+    "sharedInbox": "https://lemmy10.test/inbox"
+  },
+  "published": "2020-01-17T01:38:22.348392Z",
+  "updated": "2021-08-13T00:11:15.941990Z",
+  "publicKey": {
+    "id": "https://lemmy10.test/u/alice#main-key",
+    "owner": "https://lemmy10.test/u/alice",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+  }
+}

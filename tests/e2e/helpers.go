@@ -27,6 +27,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"encoding/base32"
 	"encoding/base64"
@@ -34,7 +36,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -75,6 +77,180 @@ func envOr(name, fallback string) string {
 
 func tidepoolURL() string { return envOr("TIDEPOOL_E2E_URL", "http://localhost:8092") }
 func lemmyURL() string    { return envOr("LEMMY_E2E_URL", "http://localhost:8541") }
+
+// lemmy10URL is the Lemmy 1.0 peer (compose service lemmy10, profile
+// lemmy10) through handle-tls. LEMMY10_E2E_URL overrides the whole URL,
+// LEMMY10_E2E_PORT the loopback port.
+func lemmy10URL() string {
+	return envOr("LEMMY10_E2E_URL", "http://localhost:"+envOr("LEMMY10_E2E_PORT", "8543"))
+}
+
+// lanePeerName is the lane's peer, named by TIDEPOOL_E2E_PEER (default
+// lemmy019). TestMain has already rejected unknown names, so an error here
+// is a harness bug.
+func lanePeerName() string {
+	name, err := selectedPeerName(os.Getenv("TIDEPOOL_E2E_PEER"))
+	if err != nil {
+		panic(err)
+	}
+	return name
+}
+
+// lanePeerURL is the host-side origin of the lane peer's HTTP API.
+func lanePeerURL() string {
+	switch lanePeerName() {
+	case "lemmy10":
+		return lemmy10URL()
+	}
+	if cfg, ok := httpsLanePeer(lanePeerName()); ok {
+		return "https://" + cfg.loopbackAddress()
+	}
+	return lemmyURL()
+}
+
+// httpsPeerAddresses is where the host reaches an https lane peer through
+// handle-tls (the PieFed-family peers and Mbin).
+type httpsPeerAddresses interface {
+	// loopbackAddress is handle-tls's published port for the peer.
+	loopbackAddress() string
+	// tlsAddress is the peer's host on that port, the address host-side
+	// clients put in a request so SNI and Host are the peer's host.
+	tlsAddress() string
+}
+
+// httpsLanePeer returns the addresses of the lane's peer when the host
+// reaches it over https through handle-tls, or false for a plain-http
+// (Lemmy) lane.
+func httpsLanePeer(peerName string) (httpsPeerAddresses, bool) {
+	if peerName == mbinLane.name {
+		return &mbinLane, true
+	}
+	if cfg, ok := piefedLaneConfig(peerName); ok {
+		return cfg, true
+	}
+	return nil, false
+}
+
+// laneIsLemmy reports whether the lane's peer is a Lemmy (lemmy019, lemmy10):
+// plain-http peers that do not fetch the suite's body links.
+func laneIsLemmy() bool {
+	return strings.HasPrefix(lanePeerName(), "lemmy")
+}
+
+// fixtureURL is the URL of path (it starts with "/") on the lane's fixture
+// host: https://example.com on the Lemmy lanes, for body links, which the
+// Lemmy peers do not fetch, and https://fixtures.test (handle-tls file_server over e2e/fixtures/,
+// serving /page, an HTML page with OpenGraph tags, and /p.png) on every other
+// lane, whose peer fetches link and image URLs at runtime.
+func fixtureURL(path string) string {
+	if laneIsLemmy() {
+		return "https://example.com" + path
+	}
+	return "https://fixtures.test" + path
+}
+
+// handleTLSRootCAs is the pool holding handle-tls's local CA root (copied from
+// the handle-tls-ca volume), which host-side clients of an https peer origin
+// (piefed.test) trust. It is nil on the Lemmy lanes, whose peers the host
+// reaches over plain http.
+func handleTLSRootCAs(t *testing.T) *x509.CertPool {
+	t.Helper()
+	if laneIsLemmy() {
+		return nil
+	}
+	pool, err := loadHandleTLSRootCAs()
+	if err != nil {
+		t.Fatalf("handle-tls root CA: %v", err)
+	}
+	return pool
+}
+
+var (
+	handleTLSRootMu   sync.Mutex
+	handleTLSRootPool *x509.CertPool
+)
+
+// loadHandleTLSRootCAs reads handle-tls's root certificate out of the
+// handle-tls-ca volume once it is there and returns the system roots plus it.
+// A failure is not cached: the stack may still be starting.
+func loadHandleTLSRootCAs() (*x509.CertPool, error) {
+	handleTLSRootMu.Lock()
+	defer handleTLSRootMu.Unlock()
+	if handleTLSRootPool != nil {
+		return handleTLSRootPool, nil
+	}
+	file, err := composeFilePath()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", "compose", "-f", file, "exec", "-T", "handle-tls", "cat", "/handle-tls-ca/root.crt")
+	cmd.Env = composeEnv()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	root, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("read /handle-tls-ca/root.crt from handle-tls: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	// handle-tls's root is the only CA the lane's peer chains to, so a host
+	// without a readable system pool still verifies the peer from an empty
+	// pool; the system roots are a convenience, not a requirement.
+	pool, err := x509.SystemCertPool()
+	if err != nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(root) {
+		return nil, fmt.Errorf("handle-tls root.crt holds no PEM certificate (%d bytes)", len(root))
+	}
+	handleTLSRootPool = pool
+	return pool, nil
+}
+
+// laneHTTPClient is the host-side HTTP client of the lane. On the https
+// lanes (piefed, pylova, mbin) it trusts roots (handle-tls's CA) and
+// sends a request for the peer's loopback address, or for its host on the
+// published port, to handle-tls's published port with the peer's host as TLS
+// server name and Host, which handle-tls and the peer's SERVER_NAME need.
+func laneHTTPClient(roots *x509.CertPool, timeout time.Duration) *http.Client {
+	if roots == nil {
+		return &http.Client{Timeout: timeout}
+	}
+	cfg, ok := httpsLanePeer(lanePeerName())
+	if !ok {
+		// roots are loaded only off the Lemmy lanes, and every other lane's
+		// peer is reached over https, so this is a harness bug.
+		panic(fmt.Sprintf("lane %s has handle-tls roots but no https peer", lanePeerName()))
+	}
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	// No proxy: a proxied request would skip the loopback redirect below.
+	base.Proxy = nil
+	base.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	base.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address == cfg.tlsAddress() {
+			address = cfg.loopbackAddress()
+		}
+		return dialer.DialContext(ctx, network, address)
+	}
+	return &http.Client{Timeout: timeout, Transport: peerAddressTransport{base: base, config: cfg}}
+}
+
+// peerAddressTransport readdresses a request for the peer's loopback address
+// to the peer's host on the same port (see laneHTTPClient).
+type peerAddressTransport struct {
+	base   http.RoundTripper
+	config httpsPeerAddresses
+}
+
+func (transport peerAddressTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Host == transport.config.loopbackAddress() {
+		request = request.Clone(request.Context())
+		request.URL.Host = transport.config.tlsAddress()
+		request.Host = ""
+	}
+	return transport.base.RoundTrip(request)
+}
 
 // lemmy2URL is the second Lemmy instance (compose service lemmy2), which
 // federates with lemmy and tidepool. LEMMY2_E2E_URL overrides the whole URL,
@@ -233,8 +409,13 @@ var expectedCollections = map[string]bool{
 
 // harness bundles the service endpoints plus a logged-in Lemmy admin.
 type harness struct {
-	http  *http.Client
-	admin *lemmyClient // Lemmy admin (setup credentials from lemmy.hjson)
+	http *http.Client
+	// admin is the Lemmy 0.19 admin (setup credentials from lemmy.hjson). It
+	// is nil on any other lane; only the lemmy019-only scenarios use it.
+	admin *lemmyClient
+	// peer is the admin account on the lane's peer (TIDEPOOL_E2E_PEER);
+	// peer-parameterized scenarios talk to the peer through it.
+	peer peer
 	// suffix makes names unique per run so the suite can run repeatedly
 	// against a long-lived stack (deterministic rkeys make true re-runs
 	// idempotent, but distinct communities keep scenarios independent).
@@ -242,16 +423,23 @@ type harness struct {
 }
 
 var (
-	stackOnce  sync.Once
-	stackErr   error
-	setupOnce  sync.Once
-	setupErr   error
-	adminJWT   string
-	nameSerial int
+	// stackOnce/stackErr record the full wait (bridge side plus the lane
+	// peer); bridgeStackOnce/bridgeStackErr the bridge-side-only wait. They
+	// are separate so a peer-free wait never satisfies newHarness's.
+	stackOnce       sync.Once
+	stackErr        error
+	bridgeStackOnce sync.Once
+	bridgeStackErr  error
+	setupOnce       sync.Once
+	setupErr        error
+	adminJWT        string
+	nameSerial      int
 	// The second Lemmy's site setup runs once, on first use by a test.
 	lemmy2SetupOnce sync.Once
 	lemmy2SetupErr  error
 	lemmy2AdminJWT  string
+	// lemmy10AdminJWT is the Lemmy 1.0 admin's token (lemmy10 lane).
+	lemmy10AdminJWT string
 	nameMu          sync.Mutex
 )
 
@@ -297,62 +485,124 @@ func newSuffix() string {
 	return fmt.Sprintf("%x", value)
 }
 
-// newHarness waits for the stack once per process, logs in the Lemmy admin,
-// and (once) applies the site settings the suite needs: open registration,
-// no captcha, federation on, and the tidepool host allowlisted.
+// newHarness waits for the stack once per process, logs in the lane peer's
+// admin, and (once) applies the site settings the suite needs: open
+// registration, no captcha, federation on, and the bridge's hosts
+// allowlisted.
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 
-	stackOnce.Do(func() { stackErr = waitForStack() })
+	stackOnce.Do(func() { stackErr = waitForStack(true) })
 	if stackErr != nil {
 		t.Fatalf("e2e stack not ready: %v (start it with `make e2e-up`)", stackErr)
 	}
 
-	h := &harness{
-		http:   &http.Client{Timeout: 30 * time.Second},
-		suffix: newSuffix(),
-	}
+	h := newBareHarness(t)
 
-	setupOnce.Do(func() { setupErr = h.setupLemmySite() })
+	peerName := lanePeerName()
+	setupOnce.Do(func() {
+		switch peerName {
+		case "lemmy10":
+			setupErr = h.setupLemmy10Site()
+		case mbinLane.name:
+			setupErr = h.setupMbinSite()
+		default:
+			if cfg, ok := piefedLaneConfig(peerName); ok {
+				setupErr = h.setupPiefedSite(cfg)
+				return
+			}
+			setupErr = h.setupLemmySite()
+		}
+	})
 	if setupErr != nil {
-		t.Fatalf("lemmy site setup: %v", setupErr)
+		t.Fatalf("%s site setup: %v", peerName, setupErr)
 	}
-	h.admin = &lemmyClient{h: h, jwt: adminJWT}
+	if peerName == "lemmy019" {
+		h.admin = &lemmyClient{h: h, jwt: adminJWT}
+	}
+	h.peer = h.selectedPeer(t)
 	return h
 }
 
-// uniqueName mints a lemmy-legal name ([a-z0-9_], ≤20 chars) unique across
-// the process and across runs. Truncating would cut off the unique suffix
-// and silently collide across runs, so an over-long compose is fatal.
+// newStackHarness is newHarness for tests that touch no peer: it waits once
+// per process for the bridge-side stack only (tidepool, relay, reference PDS,
+// Jetstream), so those tests also run on a stack started with no peer lane,
+// e.g. the https compose profile. It runs no peer site setup and leaves
+// h.peer and h.admin nil, so its tests must not call anything that reads
+// them (uniqueName does, through h.peer.NameLimit).
+func newStackHarness(t *testing.T) *harness {
+	t.Helper()
+
+	bridgeStackOnce.Do(func() { bridgeStackErr = waitForStack(false) })
+	if bridgeStackErr != nil {
+		t.Fatalf("e2e bridge-side stack not ready: %v (start it with `make e2e-up`, or the HTTPS bridge profile command in docs/E2E.md)", bridgeStackErr)
+	}
+	return newBareHarness(t)
+}
+
+// newBareHarness builds the harness fields both constructors share: the HTTP
+// client and the per-run name suffix.
+func newBareHarness(t *testing.T) *harness {
+	t.Helper()
+	return &harness{
+		http:   laneHTTPClient(handleTLSRootCAs(t), 30*time.Second),
+		suffix: newSuffix(),
+	}
+}
+
+// uniqueName mints a peer-legal name ([a-z0-9_], at most the lane peer's
+// NameLimit) unique across the process and across runs. Truncating would cut
+// off the unique suffix and silently collide across runs, so an over-long
+// compose is fatal.
 func (h *harness) uniqueName(t *testing.T, prefix string) string {
 	t.Helper()
+	if h.peer == nil {
+		t.Fatalf("uniqueName needs a peer; use newHarness, not newStackHarness")
+	}
 	nameMu.Lock()
 	defer nameMu.Unlock()
 	nameSerial++
 	name := fmt.Sprintf("%s_%s%d", prefix, h.suffix, nameSerial)
-	if len(name) > 20 {
-		t.Fatalf("uniqueName(%q) = %q exceeds lemmy's 20-char limit — shorten the prefix", prefix, name)
+	if limit := h.peer.NameLimit(); len(name) > limit {
+		t.Fatalf("uniqueName(%q) = %q exceeds %s's %d-char limit — shorten the prefix", prefix, name, h.peer.Name(), limit)
 	}
 	return name
 }
 
-// waitForStack polls every service the tests talk to until healthy.
+// stackProbe is one service waitForStack polls until it answers.
+type stackProbe struct {
+	name  string
+	check func() error
+}
+
+// waitForStack polls every service the tests talk to until healthy:
+// the bridge side always, and the lane peer's API when includePeer is set
+// (false for tests that touch no peer, see newStackHarness).
 // Wait-for-healthy loops, not fixed sleeps: container startup time varies
 // wildly between a warm laptop and cold CI.
-func waitForStack() error {
+func waitForStack(includePeer bool) error {
 	deadline := time.Now().Add(stackTimeout)
 	client := &http.Client{Timeout: 5 * time.Second}
 
-	probes := []struct {
-		name  string
-		check func() error
-	}{
+	probes := []stackProbe{
 		{"tidepool /healthz", func() error {
 			return probeHTTP(client, tidepoolURL()+"/healthz")
 		}},
-		{"lemmy /api/v3/site", func() error {
-			return probeHTTP(client, lemmyURL()+"/api/v3/site")
-		}},
+	}
+	if includePeer {
+		probes = append(probes, stackProbe{lanePeerName() + " " + lanePeerProbePath(), func() error {
+			peerClient := client
+			if !laneIsLemmy() {
+				roots, err := loadHandleTLSRootCAs()
+				if err != nil {
+					return err
+				}
+				peerClient = laneHTTPClient(roots, 5*time.Second)
+			}
+			return probeHTTP(peerClient, lanePeerURL()+lanePeerProbePath())
+		}})
+	}
+	probes = append(probes, []stackProbe{
 		{"relay /xrpc/_health", func() error {
 			return probeHTTP(client, relayURL()+"/xrpc/_health")
 		}},
@@ -367,7 +617,7 @@ func waitForStack() error {
 			}
 			return conn.Close()
 		}},
-	}
+	}...)
 
 	for _, probe := range probes {
 		for {
@@ -382,6 +632,18 @@ func waitForStack() error {
 		}
 	}
 	return nil
+}
+
+// lanePeerProbePath is the API path whose 200 means the lane's peer is up:
+// Lemmy's site, Mbin's instance info, or PieFed's /api/alpha/site.
+func lanePeerProbePath() string {
+	switch {
+	case laneIsLemmy():
+		return "/api/v3/site"
+	case lanePeerName() == mbinLane.name:
+		return "/api/info"
+	}
+	return "/api/alpha/site"
 }
 
 func probeHTTP(client *http.Client, url string) error {
@@ -461,550 +723,6 @@ func (h *harness) lemmy2Admin(t *testing.T) *lemmyClient {
 			lemmy2URL(), lemmy2SetupErr)
 	}
 	return &lemmyClient{h: h, baseURL: lemmy2URL(), jwt: lemmy2AdminJWT}
-}
-
-// ── Lemmy HTTP API client (v3, lemmy 0.19) ─────────────────────────────────
-
-type lemmyClient struct {
-	h *harness
-	// baseURL is the Lemmy instance the client talks to; "" is the first
-	// Lemmy (lemmyURL).
-	baseURL string
-	jwt     string
-	// password is kept so account-lifecycle scenarios can call endpoints
-	// that re-authenticate (POST /api/v3/user/delete_account requires it).
-	password string
-}
-
-// do issues one JSON API call with the client's bearer token.
-func (c *lemmyClient) do(method, path string, body, out any) error {
-	var reqBody io.Reader
-	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
-		reqBody = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequest(method, c.base()+path, reqBody)
-	if err != nil {
-		return err
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if c.jwt != "" {
-		req.Header.Set("Authorization", "Bearer "+c.jwt)
-	}
-	resp, err := c.h.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("lemmy %s %s: status %d: %s", method, path, resp.StatusCode, truncate(raw, 300))
-	}
-	if out != nil {
-		if err := json.Unmarshal(raw, out); err != nil {
-			return fmt.Errorf("lemmy %s %s: decode: %w (%s)", method, path, err, truncate(raw, 200))
-		}
-	}
-	return nil
-}
-
-// base is the client's Lemmy origin.
-func (c *lemmyClient) base() string {
-	if c.baseURL != "" {
-		return c.baseURL
-	}
-	return lemmyURL()
-}
-
-func truncate(b []byte, n int) string {
-	if len(b) > n {
-		return string(b[:n]) + "…"
-	}
-	return string(b)
-}
-
-func (c *lemmyClient) login(user, password string) error {
-	var out struct {
-		JWT string `json:"jwt"`
-	}
-	err := c.do(http.MethodPost, "/api/v3/user/login",
-		map[string]any{"username_or_email": user, "password": password}, &out)
-	if err != nil {
-		return err
-	}
-	if out.JWT == "" {
-		return fmt.Errorf("login %s: empty jwt", user)
-	}
-	c.jwt = out.JWT
-	return nil
-}
-
-// registerUser creates a fresh user on the first Lemmy and returns a
-// logged-in client.
-func (h *harness) registerUser(t *testing.T, username string) *lemmyClient {
-	t.Helper()
-	return h.registerUserOn(t, lemmyURL(), username)
-}
-
-// registerUserOn creates a fresh user on the Lemmy instance at baseURL and
-// returns a logged-in client for that instance.
-func (h *harness) registerUserOn(t *testing.T, baseURL, username string) *lemmyClient {
-	t.Helper()
-	c := &lemmyClient{h: h, baseURL: baseURL}
-	password := "password_" + username
-	var out struct {
-		JWT string `json:"jwt"`
-	}
-	err := c.do(http.MethodPost, "/api/v3/user/register", map[string]any{
-		"username":        username,
-		"password":        password,
-		"password_verify": password,
-		"show_nsfw":       true,
-	}, &out)
-	if err != nil {
-		t.Fatalf("register lemmy user %s at %s: %v", username, baseURL, err)
-	}
-	if out.JWT == "" {
-		t.Fatalf("register lemmy user %s: no jwt in response (site requires verification?)", username)
-	}
-	c.jwt = out.JWT
-	c.password = password
-	return c
-}
-
-type lemmyCommunity struct {
-	ID   int
-	Name string
-	APID string
-}
-
-// lemmyCommunityOptions are the optional fields of Lemmy's CreateCommunity
-// request. The zero value leaves them out.
-type lemmyCommunityOptions struct {
-	Description string
-	NSFW        bool
-}
-
-func (c *lemmyClient) createCommunity(t *testing.T, name, title string) lemmyCommunity {
-	t.Helper()
-	return c.createCommunityWith(t, name, title, lemmyCommunityOptions{})
-}
-
-// createCommunityWith creates a community with options. A community Lemmy did
-// not store as NSFW would make an NSFW scenario pass on an ordinary one, so the
-// response is checked.
-func (c *lemmyClient) createCommunityWith(t *testing.T, name, title string, options lemmyCommunityOptions) lemmyCommunity {
-	t.Helper()
-	body := map[string]any{"name": name, "title": title}
-	if options.Description != "" {
-		body["description"] = options.Description
-	}
-	if options.NSFW {
-		body["nsfw"] = true
-	}
-	var out struct {
-		CommunityView struct {
-			Community struct {
-				ID      int    `json:"id"`
-				Name    string `json:"name"`
-				ActorID string `json:"actor_id"`
-				NSFW    bool   `json:"nsfw"`
-			} `json:"community"`
-		} `json:"community_view"`
-	}
-	if err := c.do(http.MethodPost, "/api/v3/community", body, &out); err != nil {
-		t.Fatalf("create community %s: %v", name, err)
-	}
-	comm := out.CommunityView.Community
-	if comm.NSFW != options.NSFW {
-		t.Fatalf("create community %s: lemmy stored nsfw = %v, want %v", name, comm.NSFW, options.NSFW)
-	}
-	return lemmyCommunity{ID: comm.ID, Name: comm.Name, APID: comm.ActorID}
-}
-
-type lemmyPost struct {
-	ID   int
-	APID string
-}
-
-func (c *lemmyClient) createPost(t *testing.T, communityID int, title, body string) lemmyPost {
-	t.Helper()
-	return c.createLinkPost(t, communityID, title, body, "")
-}
-
-// createLinkPost creates a post with a shared link (url ""), which the
-// bridge materializes as an embed.external. The url must stay on the
-// compose network (LOCAL-ONLY) — Lemmy fetches it for opengraph metadata.
-func (c *lemmyClient) createLinkPost(t *testing.T, communityID int, title, body, url string) lemmyPost {
-	t.Helper()
-	req := map[string]any{"name": title, "community_id": communityID, "body": body}
-	if url != "" {
-		req["url"] = url
-	}
-	var out struct {
-		PostView struct {
-			Post struct {
-				ID   int    `json:"id"`
-				APID string `json:"ap_id"`
-			} `json:"post"`
-		} `json:"post_view"`
-	}
-	if err := c.do(http.MethodPost, "/api/v3/post", req, &out); err != nil {
-		t.Fatalf("create post %q: %v", title, err)
-	}
-	return lemmyPost{ID: out.PostView.Post.ID, APID: out.PostView.Post.APID}
-}
-
-func (c *lemmyClient) editPost(t *testing.T, postID int, newBody string) {
-	t.Helper()
-	if err := c.do(http.MethodPut, "/api/v3/post",
-		map[string]any{"post_id": postID, "body": newBody}, nil); err != nil {
-		t.Fatalf("edit post %d: %v", postID, err)
-	}
-}
-
-type lemmyComment struct {
-	ID   int
-	APID string
-}
-
-// createComment creates a comment; parentID 0 means a top-level comment.
-func (c *lemmyClient) createComment(t *testing.T, postID, parentID int, content string) lemmyComment {
-	t.Helper()
-	body := map[string]any{"post_id": postID, "content": content}
-	if parentID != 0 {
-		body["parent_id"] = parentID
-	}
-	var out struct {
-		CommentView struct {
-			Comment struct {
-				ID   int    `json:"id"`
-				APID string `json:"ap_id"`
-			} `json:"comment"`
-		} `json:"comment_view"`
-	}
-	if err := c.do(http.MethodPost, "/api/v3/comment", body, &out); err != nil {
-		t.Fatalf("create comment on post %d: %v", postID, err)
-	}
-	return lemmyComment{ID: out.CommentView.Comment.ID, APID: out.CommentView.Comment.APID}
-}
-
-func (c *lemmyClient) deleteComment(t *testing.T, commentID int) {
-	t.Helper()
-	if err := c.do(http.MethodPost, "/api/v3/comment/delete",
-		map[string]any{"comment_id": commentID, "deleted": true}, nil); err != nil {
-		t.Fatalf("delete comment %d: %v", commentID, err)
-	}
-}
-
-// removePost is a MODERATOR action: Lemmy federates it as
-// Announce{Delete{post}} whose inner Delete carries a `summary` — present
-// (and EMPTY when no reason is given) is exactly what distinguishes it from
-// the author's own delete, which carries no summary key at all. Verified
-// against Lemmy 0.19.20 on the wire.
-func (c *lemmyClient) removePost(t *testing.T, postID int, removed bool, reason string) {
-	t.Helper()
-	body := map[string]any{"post_id": postID, "removed": removed}
-	if reason != "" {
-		body["reason"] = reason
-	}
-	if err := c.do(http.MethodPost, "/api/v3/post/remove", body, nil); err != nil {
-		t.Fatalf("remove post %d (removed=%v): %v", postID, removed, err)
-	}
-}
-
-// removeComment is removePost's comment twin: a MODERATOR action Lemmy
-// federates as Announce{Delete{comment}} with a `summary`, and restores with
-// Announce{Undo{Delete}} when removed is false.
-func (c *lemmyClient) removeComment(t *testing.T, commentID int, removed bool, reason string) {
-	t.Helper()
-	body := map[string]any{"comment_id": commentID, "removed": removed}
-	if reason != "" {
-		body["reason"] = reason
-	}
-	if err := c.do(http.MethodPost, "/api/v3/comment/remove", body, nil); err != nil {
-		t.Fatalf("remove comment %d (removed=%v): %v", commentID, removed, err)
-	}
-}
-
-// deletePost is the AUTHOR's own delete — no summary on the wire, so the
-// bridge must read it as a self-delete and write no moderation record.
-func (c *lemmyClient) deletePost(t *testing.T, postID int) {
-	t.Helper()
-	if err := c.do(http.MethodPost, "/api/v3/post/delete",
-		map[string]any{"post_id": postID, "deleted": true}, nil); err != nil {
-		t.Fatalf("delete post %d: %v", postID, err)
-	}
-}
-
-// lemmyPerson is a Lemmy user as the local instance knows it.
-type lemmyPerson struct {
-	ID      int
-	ActorID string
-}
-
-// person looks a local Lemmy user up by name (GET /api/v3/user).
-func (c *lemmyClient) person(t *testing.T, username string) lemmyPerson {
-	t.Helper()
-	var out struct {
-		PersonView struct {
-			Person struct {
-				ID      int    `json:"id"`
-				ActorID string `json:"actor_id"`
-			} `json:"person"`
-		} `json:"person_view"`
-	}
-	if err := c.do(http.MethodGet, "/api/v3/user?username="+url.QueryEscape(username), nil, &out); err != nil {
-		t.Fatalf("look up lemmy user %s: %v", username, err)
-	}
-	if out.PersonView.Person.ID == 0 || out.PersonView.Person.ActorID == "" {
-		t.Fatalf("look up lemmy user %s: no id or actor_id in response", username)
-	}
-	return lemmyPerson{ID: out.PersonView.Person.ID, ActorID: out.PersonView.Person.ActorID}
-}
-
-// siteActorID is the local Lemmy site's actor id (GET /api/v3/site) — the
-// target of a site ban's Block.
-func (c *lemmyClient) siteActorID(t *testing.T) string {
-	t.Helper()
-	var out struct {
-		SiteView struct {
-			Site struct {
-				ActorID string `json:"actor_id"`
-			} `json:"site"`
-		} `json:"site_view"`
-	}
-	if err := c.do(http.MethodGet, "/api/v3/site", nil, &out); err != nil {
-		t.Fatalf("read lemmy site: %v", err)
-	}
-	if out.SiteView.Site.ActorID == "" {
-		t.Fatal("read lemmy site: no actor_id in response")
-	}
-	return out.SiteView.Site.ActorID
-}
-
-// banFromSite is a SITE ADMIN action: ban personID from the whole instance,
-// removing their content (remove_data). Lemmy federates a home-instance site
-// ban as a DIRECT Block{target: site actor, removeData: true}.
-func (c *lemmyClient) banFromSite(t *testing.T, personID int, reason string) {
-	t.Helper()
-	if err := c.do(http.MethodPost, "/api/v3/user/ban", map[string]any{
-		"person_id": personID, "ban": true, "remove_data": true, "reason": reason,
-	}, nil); err != nil {
-		t.Fatalf("site-ban person %d: %v", personID, err)
-	}
-}
-
-// purgePost is a SITE ADMIN action: permanently delete postID from the Lemmy
-// database (POST /api/v3/admin/purge/post).
-func (c *lemmyClient) purgePost(t *testing.T, postID int, reason string) {
-	t.Helper()
-	if err := c.do(http.MethodPost, "/api/v3/admin/purge/post", map[string]any{
-		"post_id": postID, "reason": reason,
-	}, nil); err != nil {
-		t.Fatalf("purge post %d: %v", postID, err)
-	}
-}
-
-// likePost casts a vote: score 1 (up), -1 (down), 0 (retract).
-func (c *lemmyClient) likePost(t *testing.T, postID, score int) {
-	t.Helper()
-	if err := c.do(http.MethodPost, "/api/v3/post/like",
-		map[string]any{"post_id": postID, "score": score}, nil); err != nil {
-		t.Fatalf("vote %+d on post %d: %v", score, postID, err)
-	}
-}
-
-// likeComment casts a comment vote: score 1 (up), -1 (down), 0 (retract).
-func (c *lemmyClient) likeComment(t *testing.T, commentID, score int) {
-	t.Helper()
-	if err := c.do(http.MethodPost, "/api/v3/comment/like",
-		map[string]any{"comment_id": commentID, "score": score}, nil); err != nil {
-		t.Fatalf("vote %+d on comment %d: %v", score, commentID, err)
-	}
-}
-
-// likePostErr is likePost for goroutines: t.Fatalf must only be called from
-// the test goroutine, so the vote-hammer's concurrent voters collect errors
-// instead.
-func (c *lemmyClient) likePostErr(postID, score int) error {
-	return c.do(http.MethodPost, "/api/v3/post/like",
-		map[string]any{"post_id": postID, "score": score}, nil)
-}
-
-// saveBio sets the user's bio (markdown) via save_user_settings. NOTE
-// (verified against Lemmy 0.19.19 source): this does NOT federate an
-// Update{Person} — SendActivityData has no Update-Person variant at that
-// tag — so remote instances only see a bio change when they next re-fetch
-// the actor (the e2e compose shortens PROFILE_REFRESH_TTL for exactly this).
-func (c *lemmyClient) saveBio(t *testing.T, bio string) {
-	t.Helper()
-	if err := c.do(http.MethodPut, "/api/v3/user/save_user_settings",
-		map[string]any{"bio": bio}, nil); err != nil {
-		t.Fatalf("save bio: %v", err)
-	}
-}
-
-// deleteAccount deletes the Lemmy account (POST in 0.19.x, password
-// re-auth). delete_content=true purges the user's posts/comments on Lemmy;
-// federation-wise both variants arrive at the bridge as ONE Delete{Person}
-// (with a nonstandard removeData flag) sent to all known instances — there
-// is no per-object Delete for the content.
-func (c *lemmyClient) deleteAccount(t *testing.T) {
-	t.Helper()
-	if c.password == "" {
-		t.Fatal("deleteAccount: client has no stored password (only registerUser clients can delete themselves)")
-	}
-	if err := c.do(http.MethodPost, "/api/v3/user/delete_account",
-		map[string]any{"password": c.password, "delete_content": true}, nil); err != nil {
-		t.Fatalf("delete account: %v", err)
-	}
-}
-
-// lemmyCommunityEdit is the fields of Lemmy's EditCommunity request. An empty
-// string or a nil NSFW leaves that field out.
-type lemmyCommunityEdit struct {
-	Title       string
-	Description string
-	NSFW        *bool
-}
-
-// editCommunity edits a community (caller must be a mod — the harness admin
-// created every suite community, and a registered user mods its own). Federates
-// as Announce{Update{Group}} to the community's followers. A set NSFW that Lemmy
-// did not store would make the scenario pass on an unchanged community, so the
-// response is checked.
-func (c *lemmyClient) editCommunity(t *testing.T, communityID int, edit lemmyCommunityEdit) {
-	t.Helper()
-	body := map[string]any{"community_id": communityID}
-	if edit.Title != "" {
-		body["title"] = edit.Title
-	}
-	if edit.Description != "" {
-		body["description"] = edit.Description
-	}
-	if edit.NSFW != nil {
-		body["nsfw"] = *edit.NSFW
-	}
-	var out struct {
-		CommunityView struct {
-			Community struct {
-				NSFW bool `json:"nsfw"`
-			} `json:"community"`
-		} `json:"community_view"`
-	}
-	if err := c.do(http.MethodPut, "/api/v3/community", body, &out); err != nil {
-		t.Fatalf("edit community %d: %v", communityID, err)
-	}
-	if edit.NSFW != nil && out.CommunityView.Community.NSFW != *edit.NSFW {
-		t.Fatalf("edit community %d: lemmy stored nsfw = %v, want %v",
-			communityID, out.CommunityView.Community.NSFW, *edit.NSFW)
-	}
-}
-
-// lemmyInternalOrigin is Lemmy's origin as seen INSIDE the compose network —
-// the form that must appear in post URLs so both Lemmy (opengraph metadata
-// fetch) and the bridge (blob fetch) can resolve it. LOCAL-ONLY by
-// construction.
-func lemmyInternalOrigin() string { return envOr("LEMMY_E2E_INTERNAL_ORIGIN", "http://lemmy") }
-
-// lemmyHostname is the bare host of Lemmy's AP ids ("lemmy" in compose) —
-// what the bridge writes into community.profile.origin, since the origin
-// field is derived from the Group actor's id host and nothing else.
-func lemmyHostname(t *testing.T) string {
-	t.Helper()
-	u, err := url.Parse(lemmyInternalOrigin())
-	if err != nil || u.Hostname() == "" {
-		t.Fatalf("LEMMY_E2E_INTERNAL_ORIGIN %q has no hostname (err=%v)", lemmyInternalOrigin(), err)
-	}
-	return u.Hostname()
-}
-
-// uploadImage pushes image bytes through Lemmy's authenticated pictrs proxy
-// (POST /pictrs/image, multipart field "images[]" — Lemmy streams the body
-// to pict-rs unchanged) and returns the compose-internal image URL in the
-// exact shape Lemmy's own clients embed (…/pictrs/image/<alias>).
-func (c *lemmyClient) uploadImage(t *testing.T, filename string, data []byte) string {
-	t.Helper()
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	part, err := mw.CreateFormFile("images[]", filename)
-	if err != nil {
-		t.Fatalf("upload image: build multipart: %v", err)
-	}
-	if _, err := part.Write(data); err != nil {
-		t.Fatalf("upload image: write multipart: %v", err)
-	}
-	if err := mw.Close(); err != nil {
-		t.Fatalf("upload image: close multipart: %v", err)
-	}
-	req, err := http.NewRequest(http.MethodPost, c.base()+"/pictrs/image", &buf)
-	if err != nil {
-		t.Fatalf("upload image: build request: %v", err)
-	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	req.Header.Set("Authorization", "Bearer "+c.jwt)
-	resp, err := c.h.http.Do(req)
-	if err != nil {
-		t.Fatalf("upload image: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("upload image: read body: %v", err)
-	}
-	if resp.StatusCode/100 != 2 {
-		t.Fatalf("upload image: status %d: %s", resp.StatusCode, truncate(raw, 300))
-	}
-	var out struct {
-		Msg   string `json:"msg"`
-		Files []struct {
-			File string `json:"file"`
-		} `json:"files"`
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		t.Fatalf("upload image: decode: %v (%s)", err, truncate(raw, 200))
-	}
-	if out.Msg != "ok" || len(out.Files) == 0 || out.Files[0].File == "" {
-		t.Fatalf("upload image: pictrs refused: %s", truncate(raw, 300))
-	}
-	return lemmyInternalOrigin() + "/pictrs/image/" + out.Files[0].File
-}
-
-// createImagePost creates a post whose url is an (already uploaded) image,
-// optionally NSFW-flagged and alt-texted — the shape the materializer turns
-// into an embed.images (+ nsfw self-label).
-func (c *lemmyClient) createImagePost(t *testing.T, communityID int, title, imageURL, altText string, nsfw bool) lemmyPost {
-	t.Helper()
-	req := map[string]any{
-		"name":         title,
-		"community_id": communityID,
-		"url":          imageURL,
-		"nsfw":         nsfw,
-	}
-	if altText != "" {
-		req["alt_text"] = altText
-	}
-	var out struct {
-		PostView struct {
-			Post struct {
-				ID   int    `json:"id"`
-				APID string `json:"ap_id"`
-			} `json:"post"`
-		} `json:"post_view"`
-	}
-	if err := c.do(http.MethodPost, "/api/v3/post", req, &out); err != nil {
-		t.Fatalf("create image post %q: %v", title, err)
-	}
-	return lemmyPost{ID: out.PostView.Post.ID, APID: out.PostView.Post.APID}
 }
 
 // ── Tidepool admin client ──────────────────────────────────────────────────
@@ -1424,37 +1142,6 @@ func (h *harness) bridgeResolveHandle(t *testing.T, handle string) (did string, 
 		did = out.Did
 	}
 	return did, res
-}
-
-// bridgedHandle predicts the bridge handle (normalized-name.lemmy.ap.BRIDGE_HOSTNAME)
-// for a uniqueName-generated Lemmy username ONLY — [a-z0-9_], ≤20 chars.
-// Its sanitizer agrees with production on those names; longer or non-ASCII
-// usernames require additional normalization and are outside this helper.
-// The suite's uniqueName usernames also make collision suffixes (-2, -3…)
-// impossible within a run.
-func bridgedHandle(username string) string {
-	var b strings.Builder
-	dash := false
-	for _, r := range strings.ToLower(username) {
-		switch {
-		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
-			b.WriteRune(r)
-			dash = false
-		default:
-			if !dash {
-				b.WriteByte('-')
-				dash = true
-			}
-		}
-	}
-	return strings.Trim(b.String(), "-") + ".lemmy.ap." + bridgeHostname()
-}
-
-// bridgedCommunityHandle predicts a bridged Lemmy community's handle: the
-// bridgedHandle label with the "c-" community prefix. Same input limits as
-// bridgedHandle.
-func bridgedCommunityHandle(name string) string {
-	return "c-" + bridgedHandle(name)
 }
 
 // bridgeRecord is one record read back from the bridge's repo surface.
@@ -2509,14 +2196,62 @@ func recordField(t *testing.T, record json.RawMessage, path ...string) string {
 // composeFile locates docker-compose.e2e.yml relative to this source file.
 func composeFile(t *testing.T) string {
 	t.Helper()
+	file, err := composeFilePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+// composeFilePath is composeFile for callers without a test.
+func composeFilePath() (string, error) {
 	if v := os.Getenv("TIDEPOOL_E2E_COMPOSE"); v != "" {
-		return v
+		return v, nil
 	}
 	_, self, _, ok := runtime.Caller(0)
 	if !ok {
-		t.Fatal("cannot locate test source for compose file discovery")
+		return "", fmt.Errorf("cannot locate test source for compose file discovery")
 	}
-	return filepath.Join(filepath.Dir(self), "..", "..", "docker-compose.e2e.yml")
+	return filepath.Join(filepath.Dir(self), "..", "..", "docker-compose.e2e.yml"), nil
+}
+
+// composeEnv is the environment for every `docker compose` call the suite
+// makes. Each peer's services sit behind the compose profile named after the
+// peer (lemmy019, lemmy10); `make` exports COMPOSE_PROFILES, but a suite run
+// outside make would otherwise address a project without the peer, so an
+// unset COMPOSE_PROFILES becomes the lane's profiles (laneComposeProfiles).
+// An explicit COMPOSE_PROFILES, even an empty one, is left as it is.
+func composeEnv() []string {
+	env := os.Environ()
+	if _, set := os.LookupEnv("COMPOSE_PROFILES"); !set {
+		env = append(env, "COMPOSE_PROFILES="+laneComposeProfiles())
+	}
+	return env
+}
+
+// laneComposeProfiles is the lane's default COMPOSE_PROFILES, as `make`
+// exports it: the peer's name, plus the https bridge profile on the mbin
+// lane (Makefile PEER=mbin).
+func laneComposeProfiles() string {
+	if lanePeerName() == mbinLane.name {
+		return "mbin,https"
+	}
+	return lanePeerName()
+}
+
+// composeProfileActive reports whether the suite's `docker compose` calls
+// run with profile among their COMPOSE_PROFILES.
+func composeProfileActive(profile string) bool {
+	profiles, set := os.LookupEnv("COMPOSE_PROFILES")
+	if !set {
+		profiles = laneComposeProfiles()
+	}
+	for _, active := range strings.Split(profiles, ",") {
+		if strings.TrimSpace(active) == profile {
+			return true
+		}
+	}
+	return false
 }
 
 // restartTidepool restarts the bridge container and waits for /healthz —
@@ -2526,6 +2261,7 @@ func (h *harness) restartTidepool(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "docker", "compose", "-f", composeFile(t), "restart", "tidepool")
+	cmd.Env = composeEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("restart tidepool: %v\n%s", err, out)
@@ -2538,6 +2274,44 @@ func (h *harness) restartTidepool(t *testing.T) {
 	cmd = exec.CommandContext(ctx, "docker", "compose", "-f", composeFile(t), "restart", "coves-appview-forwarder")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("restart coves-appview-forwarder: %v\n%s", err, out)
+	}
+	// tidepool-tls (profile https) shares that namespace too: restart it and
+	// wait until https://tidepool answers through it again, or the peer's
+	// deliveries and fetches fail after this returns.
+	if composeProfileActive("https") {
+		cmd = exec.CommandContext(ctx, "docker", "compose", "-f", composeFile(t), "restart", "tidepool-tls")
+		cmd.Env = composeEnv()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("restart tidepool-tls: %v\n%s", err, out)
+		}
+		if err := awaitTidepoolTLSServing(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// awaitTidepoolTLSServing polls https://tidepool/healthz inside tidepool-tls
+// (the healthcheck's own probe, certificate unchecked: the chain is
+// TestHTTPSBridge_TLSFrontChainsToHandleTLSRootAndIDsAreHTTPS's) until the
+// front proxies to the bridge again.
+func awaitTidepoolTLSServing(ctx context.Context) error {
+	file, err := composeFilePath()
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(time.Minute)
+	for {
+		cmd := exec.CommandContext(ctx, "docker", "compose", "-f", file, "exec", "-T", "tidepool-tls",
+			"wget", "--spider", "-q", "--no-check-certificate", "https://tidepool/healthz")
+		cmd.Env = composeEnv()
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("tidepool-tls did not serve https://tidepool/healthz within a minute of its restart: %v\n%s", err, out)
+		}
+		time.Sleep(time.Second)
 	}
 }
 
@@ -2558,39 +2332,40 @@ func awaitTidepoolHealthy() error {
 	}
 }
 
-// lemmyCompose runs one docker compose action on the lemmy service alone.
-func lemmyCompose(t *testing.T, action string) {
+// peerCompose runs one docker compose action on one peer service alone.
+func peerCompose(t *testing.T, service, action string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "docker", "compose", "-f", composeFile(t), action, "lemmy")
+	cmd := exec.CommandContext(ctx, "docker", "compose", "-f", composeFile(t), action, service)
+	cmd.Env = composeEnv()
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%s lemmy: %v\n%s", action, err, out)
+		t.Fatalf("%s %s: %v\n%s", action, service, err, out)
 	}
 }
 
-// stopLemmy stops the Lemmy container and keeps it, so startLemmy brings back
-// the same container. Pair it with a t.Cleanup(startLemmy): the rest of the
-// suite needs Lemmy.
-func stopLemmy(t *testing.T) {
+// stopPeerContainer stops a peer's container and keeps it, so
+// startPeerContainer brings back the same container. Pair it with a
+// t.Cleanup(startPeerContainer): the rest of the suite needs the peer.
+func stopPeerContainer(t *testing.T, service string) {
 	t.Helper()
-	lemmyCompose(t, "stop")
+	peerCompose(t, service, "stop")
 }
 
-// startLemmy starts the Lemmy container and waits until its API answers. It is a
-// no-op on a running Lemmy.
-func startLemmy(t *testing.T) {
+// startPeerContainer starts a peer's container and waits until its API at
+// baseURL answers. It is a no-op on a running peer.
+func startPeerContainer(t *testing.T, service, baseURL string) {
 	t.Helper()
-	lemmyCompose(t, "start")
+	peerCompose(t, service, "start")
 	client := &http.Client{Timeout: 5 * time.Second}
 	deadline := time.Now().Add(stackTimeout)
 	for {
-		err := probeHTTP(client, lemmyURL()+"/api/v3/site")
+		err := probeHTTP(client, baseURL+"/api/v3/site")
 		if err == nil {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("lemmy did not come back within %s: %v", stackTimeout, err)
+			t.Fatalf("%s did not come back within %s: %v", service, stackTimeout, err)
 		}
 		time.Sleep(time.Second)
 	}
@@ -2627,4 +2402,74 @@ func isAcceptanceRepinOf(ev *jsEvent, postURI string) bool {
 	}
 	uri, ok := fieldOf(ev.Commit.Record, "subject", "uri")
 	return ok && uri == postURI
+}
+
+// newNativeAccount creates a fresh account on the reference PDS
+// (com.atproto.server.createAccount, invites off) with a unique handle under
+// .pds.test built from prefix, and returns it logged in with its password, for
+// a Coves sign-in as it. A native persona is minted on the peer by its first
+// delivered post, and PieFed refuses a persona younger than a day its fifth
+// post (piefed app/utils.py:2105), so every outbound scenario writes from its
+// own accounts and at most 4 posts from each.
+func newNativeAccount(t *testing.T, h *harness, prefix string) (pds *pdsClient, password string) {
+	t.Helper()
+	nameMu.Lock()
+	nameSerial++
+	label := fmt.Sprintf("%s%s%d", prefix, h.suffix, nameSerial)
+	nameMu.Unlock()
+	// Truncating would cut off the unique suffix, so an over-long label is
+	// fatal.
+	if !validPDSHandleLabel(label) {
+		t.Fatalf("newNativeAccount(%q): handle label %q is not 3-18 characters of [a-z0-9-]; shorten the prefix", prefix, label)
+	}
+	return createPDSAccount(t, h, label+".pds.test", label)
+}
+
+// validPDSHandleLabel reports whether label can be the first label of a
+// service-domain handle on the reference PDS: 3 to 18 characters of [a-z0-9-]
+// (atproto PDS handle service constraints).
+func validPDSHandleLabel(label string) bool {
+	return len(label) >= 3 && len(label) <= 18 && strings.Trim(label, "abcdefghijklmnopqrstuvwxyz0123456789-") == ""
+}
+
+// createPDSAccount creates handle on the reference PDS
+// (com.atproto.server.createAccount, invites off) and returns it logged in
+// with its password; label names its email and password.
+func createPDSAccount(t *testing.T, h *harness, handle, label string) (pds *pdsClient, password string) {
+	t.Helper()
+	password = "native-" + label + "-e2e-pass"
+	pds = &pdsClient{http: h.http}
+	var out struct {
+		DID       string `json:"did"`
+		Handle    string `json:"handle"`
+		AccessJWT string `json:"accessJwt"`
+	}
+	err := pds.do(http.MethodPost, "com.atproto.server.createAccount",
+		map[string]any{"handle": handle, "email": label + "@pds.test", "password": password}, &out)
+	if err != nil {
+		t.Fatalf("create native account %s on the reference PDS: %v", handle, err)
+	}
+	if out.DID == "" || out.AccessJWT == "" {
+		t.Fatalf("create native account %s: no did or accessJwt in the answer", handle)
+	}
+	pds.did, pds.handle, pds.accessJWT = out.DID, out.Handle, out.AccessJWT
+	t.Logf("native account %s is %s", handle, out.DID)
+	return pds, password
+}
+
+// newNativeSpaceAccount creates a fresh account on the reference PDS whose
+// handle is label.coves-users.test, in the native handle space, so its
+// persona's local part is label itself (internal/personas/localpart.go). The
+// caller picks label (unique per run) for its exact length; default personas
+// come from newNativeAccount instead. The reference PDS serves
+// .coves-users.test as a second handle domain, and handle-tls and CoreDNS
+// answer its well-known (docker-compose.e2e.yml, e2e/handle-tls/Caddyfile,
+// tests/e2e/dns/test.zone). The local part is label only where
+// AP_USER_ORIGIN's host is coves-users.test (the piefed and pylova lanes).
+func newNativeSpaceAccount(t *testing.T, h *harness, label string) (pds *pdsClient, password string) {
+	t.Helper()
+	if !validPDSHandleLabel(label) {
+		t.Fatalf("newNativeSpaceAccount(%q): the label is not 3-18 characters of [a-z0-9-]", label)
+	}
+	return createPDSAccount(t, h, label+".coves-users.test", label)
 }

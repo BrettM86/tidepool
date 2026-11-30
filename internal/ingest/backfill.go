@@ -26,7 +26,10 @@ const (
 	// DeadHostAfter is how long a restored community's reconcile keeps
 	// retrying objects whose origin fetch fails (community_reconcile.go).
 	DeadHostAfter = 72 * time.Hour
-	// maxRepliesPerPost bounds one post's replies-collection walk.
+	// maxRepliesPerPost bounds one post's replies-collection walk. PyLova
+	// serves up to 2000 replies inline and each reply can mint a PLC identity
+	// for a new author, so an unbounded walk would spend the PLC create
+	// budget; hitting the cap is logged.
 	maxRepliesPerPost = 200
 	// maxConcurrentBackfills bounds how many TriggerAsync walks run at once.
 	maxConcurrentBackfills = 4
@@ -73,6 +76,11 @@ type BackfillOptions struct {
 	// recorded into its host's streak, and a successful fetch clears it.
 	// Required.
 	Instances store.HostGoneStreaks
+	// Objects and Software (the instances rows' nodeinfo software names) let
+	// a recovered Mbin relay mark the magazine's native thread root
+	// community-announced, as the inbox does (markMbinThreadRoot). Required.
+	Objects  store.APObjects
+	Software store.InstanceDiscovery
 	// Prober checks a host's nodeinfo before an object its host answers with
 	// an HTML page is skipped. Required.
 	Prober HostProber
@@ -115,6 +123,8 @@ type Backfill struct {
 	communities store.Communities
 	tombstones  store.Tombstones
 	instances   store.HostGoneStreaks
+	objects     store.APObjects
+	software    store.InstanceDiscovery
 	prober      HostProber
 	deferred    store.DeferredBackfillItems
 	classifier  EchoClassifier
@@ -163,6 +173,12 @@ func NewBackfill(opts BackfillOptions) (*Backfill, error) {
 	if opts.Instances == nil {
 		return nil, errors.NewValidationError("instances", "must not be nil")
 	}
+	if opts.Objects == nil {
+		return nil, errors.NewValidationError("objects", "must not be nil")
+	}
+	if opts.Software == nil {
+		return nil, errors.NewValidationError("software", "must not be nil")
+	}
 	if opts.Prober == nil {
 		return nil, errors.NewValidationError("prober", "must not be nil")
 	}
@@ -186,6 +202,8 @@ func NewBackfill(opts BackfillOptions) (*Backfill, error) {
 		communities: opts.Communities,
 		tombstones:  opts.Tombstones,
 		instances:   opts.Instances,
+		objects:     opts.Objects,
+		software:    opts.Software,
 		prober:      opts.Prober,
 		deferred:    opts.Deferred,
 		classifier:  opts.Echo,
@@ -445,27 +463,52 @@ func (b *Backfill) walk(ctx context.Context, community *store.Community) (stampe
 	// collections walk first/next.
 	var items []*ap.Object
 	walkTruncated := false
-	err = b.fetcher.FetchCollection(ctx, group.Outbox, func(item *ap.Object) error {
+	collect := func(item *ap.Object) error {
 		if len(items) >= b.maxPosts {
 			return ap.ErrStop
 		}
 		clone := *item
 		items = append(items, &clone)
 		return nil
-	})
-	if err != nil {
+	}
+	// collectFrom walks one collection into items. A truncated walk is not a
+	// failure: everything collected is still materialized, but the run is
+	// NOT a clean completion, so last_backfill_at stays unset (like the
+	// failures>0 branch) and an un-forced re-trigger actually re-walks
+	// rather than skipping inside the freshness window.
+	collectFrom := func(kind, iri string) error {
+		err := b.fetcher.FetchCollection(ctx, iri, collect)
 		var truncated *ap.CollectionTruncatedError
 		if stderrors.As(err, &truncated) {
-			// The walk hit the page cap or a paging loop before the natural
-			// end: everything collected is still materialized, but the run is
-			// NOT a clean completion. We leave last_backfill_at unset (like the
-			// failures>0 branch) so an un-forced re-trigger actually re-walks
-			// rather than skipping inside the freshness window.
 			walkTruncated = true
-			b.logger.Warn("backfill: outbox walk truncated; older history not reached",
+			b.logger.Warn("backfill: "+kind+" walk truncated; older history not reached",
 				"community", community.APGroupID, "pages", truncated.Pages, "next", truncated.Next)
-		} else {
-			return false, fmt.Errorf("ingest: backfill outbox %s: %w", group.Outbox, err)
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("ingest: backfill %s %s: %w", kind, iri, err)
+		}
+		return nil
+	}
+	if err := collectFrom("outbox", group.Outbox); err != nil {
+		return false, err
+	}
+	// Mbin's magazine outbox is always `{}`, so its pinned (featured) entries
+	// are the only history it exposes. Coves has no pin state, so they land
+	// as ordinary posts. A non-empty outbox never fetches featured. A 404 on
+	// the featured collection itself means it is not served, which is not a
+	// failure (an empty-outbox Lemmy community must still complete). Any
+	// other error fails the walk: a 401/403 refusal (which unwraps to not
+	// found) and a 404 on a later page both leave history unread.
+	if len(items) == 0 && group.Featured != "" {
+		if err := collectFrom("featured", group.Featured); err != nil {
+			var notFound errors.NotFoundError
+			var refused ap.AccessRefusedError
+			if stderrors.As(err, &refused) || !stderrors.As(err, &notFound) || notFound.ID != group.Featured {
+				return false, err
+			}
+			b.logger.Info("backfill: featured collection not served",
+				"community", community.APGroupID, "featured", group.Featured)
 		}
 	}
 
@@ -853,6 +896,7 @@ func (b *Backfill) backfillReplies(ctx context.Context, post *ap.Object, communi
 	}
 	err = b.fetcher.FetchCollection(ctx, repliesIRI, func(item *ap.Object) error {
 		if count >= maxRepliesPerPost {
+			b.logger.Warn("backfill replies cap reached", "post", post.ID, "replies", repliesIRI, "cap", maxRepliesPerPost)
 			return ap.ErrStop
 		}
 		count++
@@ -1318,6 +1362,7 @@ var deferredRetrySteps = []time.Duration{
 const (
 	deferredDropCommunityRemoved    = "community_removed"
 	deferredDropCommunityUnfollowed = "community_unfollowed"
+	deferredDropCommunityRejected   = "community_rejected"
 	deferredDropRetriesExhausted    = "retries_exhausted"
 )
 
@@ -1539,8 +1584,12 @@ func (b *Backfill) retryDeferredItem(ctx context.Context, item store.DeferredIte
 	}
 	switch community.FollowState {
 	case store.FollowStateAccepted:
-	case store.FollowStatePending:
+	// A gave_up community's final Follow may still be accepted (its Accept
+	// then recovers the row), so its items wait as a pending one's do.
+	case store.FollowStatePending, store.FollowStateGaveUp:
 		return b.deferPendingCommunityItem(ctx, item)
+	case store.FollowStateRejected:
+		return b.dropDeferredItem(ctx, item, deferredDropCommunityRejected, nil)
 	default:
 		return b.dropDeferredItem(ctx, item, deferredDropCommunityUnfollowed, nil)
 	}
@@ -1555,11 +1604,20 @@ func (b *Backfill) retryDeferredItem(ctx context.Context, item store.DeferredIte
 		}
 	}
 	landed, err := b.materializeDeferredItem(ctx, item, community)
-	if err != nil && landed != "" {
-		// The content landed but its replies did not: an inbox row's
-		// content is announced now, though the row stays for the replies.
-		if markErr := b.deferred.MarkInboxContentAnnounced(ctx, item, landed); markErr != nil {
+	if landed != "" {
+		// An inbox row's content is announced as soon as it lands, before
+		// the row is deleted (or kept for replies that did not land), so a
+		// failed mark leaves the row for the next sweep. A relayed Mbin
+		// comment also marks the magazine's native thread root, as the
+		// inbox does.
+		inbox, markErr := b.deferred.MarkInboxContentAnnounced(ctx, item, landed)
+		if markErr != nil {
 			return fmt.Errorf("ingest: mark landed deferred inbox content announced: %w", markErr)
+		}
+		if inbox {
+			if markErr := markMbinThreadRoot(ctx, b.objects, b.software, landed, item.CommunityAPID); markErr != nil {
+				return markErr
+			}
 		}
 	}
 	hostGone := errors.IsHostGone(err)

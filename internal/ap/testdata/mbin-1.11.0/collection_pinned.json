@@ -1,0 +1,51 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "type": "OrderedCollection",
+  "id": "https://mbin.test/m/tech/pinned",
+  "totalItems": 1,
+  "orderedItems": [
+    {
+      "id": "https://mbin.test/m/tech/t/46",
+      "type": "Page",
+      "attributedTo": "https://mbin.test/u/alice",
+      "inReplyTo": null,
+      "to": [
+        "https://mbin.test/m/tech",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://mbin.test/u/alice/followers"
+      ],
+      "name": "A pinned link entry",
+      "audience": "https://mbin.test/m/tech",
+      "content": "<p>Pinned link entry body text</p>\n",
+      "summary": "A pinned link entry #tech",
+      "mediaType": "text/html",
+      "source": "https://example.invalid/article",
+      "tag": [
+        {
+          "type": "Hashtag",
+          "href": "https://mbin.test/tag/tech",
+          "name": "#tech"
+        }
+      ],
+      "commentsEnabled": true,
+      "sensitive": false,
+      "stickied": true,
+      "published": "2026-09-21T11:30:00+00:00",
+      "contentMap": {
+        "en": "<p>Pinned link entry body text</p>\n"
+      },
+      "attachment": [
+        {
+          "href": "https://example.invalid/article",
+          "type": "Link"
+        }
+      ]
+    }
+  ]
+}

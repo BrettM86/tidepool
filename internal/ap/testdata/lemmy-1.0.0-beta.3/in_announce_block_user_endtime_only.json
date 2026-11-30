@@ -1,0 +1,30 @@
+{
+  "actor": "https://lemmy10.test/c/tech",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "actor": "https://lemmy10.test/u/mod",
+    "to": [
+      "https://lemmy10.test/c/tech",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "object": "https://lemmy10.test/u/bob",
+    "cc": [
+      "https://lemmy10.test/c/tech"
+    ],
+    "target": "https://lemmy10.test/c/tech",
+    "type": "Block",
+    "id": "https://lemmy10.test/activities/block/7e1a0c2e-0000-4000-8000-000000000053",
+    "removeData": false,
+    "summary": "spam post",
+    "endTime": "2100-01-01T00:00:00Z",
+    "audience": "https://lemmy10.test/c/tech"
+  },
+  "cc": [
+    "https://lemmy10.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy10.test/activities/announce/block/7e1a0c2e-0000-4000-8000-000000000153"
+}

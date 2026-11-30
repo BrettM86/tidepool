@@ -16,25 +16,26 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
-// An instance-admin account ban of native-alice reaches Lemmy as the author's
-// Delete of every delivered object and the unban as Undo{Delete}, except for an
+// An instance-admin account ban of the native author reaches Lemmy as the
+// author's Delete of every delivered object and the unban as Undo{Delete},
+// except for an object that has its own
 // instance removal: that one stays deleted until its own restore, whichever
-// of the two lifts comes first. Her deactivating and reactivating on the stack
+// of the two lifts comes first. The author deactivating and reactivating on the stack
 // PDS during the ban changes nothing on Lemmy: a status pause and the ban are
 // separate sources, and an `#account active` never lifts the ban.
 //
 // Each order gets its own post and comment, so the first order's restores
 // cannot satisfy the second order's expectations.
 func TestNativeAccountBan_UnbanRestoresThePostAndLeavesTheRemovedCommentDeleted(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	h := newHarness(t)
 	community, sub := setupSubscribedCommunity(t, h, "nban")
 	h.awaitAppViewCommunityIndexed(t, sub.DID)
 	db := openTidepoolDB(t)
 
-	pds := &pdsClient{http: h.http}
-	if err := pds.createSession(nativeHandle, nativePassword); err != nil {
-		t.Fatalf("createSession as %q at %s: %v", nativeHandle, pdsURL(), err)
-	}
+	pds, _ := newNativeAccount(t, h, "nban")
 	pdsAddress, err := url.Parse(pdsURL())
 	if err != nil {
 		t.Fatalf("parse pdsURL %q: %v", pdsURL(), err)
@@ -57,7 +58,7 @@ func TestNativeAccountBan_UnbanRestoresThePostAndLeavesTheRemovedCommentDeleted(
 		ok := t.Run(order.name, func(t *testing.T) {
 			key := fmt.Sprintf("b14-%d-%s", index, h.suffix)
 
-			// ── native-alice's post and comment, delivered to lemmy ───────
+			// ── the native author's post and comment, delivered to lemmy ───────
 			postRKey := syntax.NewTIDNow(0).String()
 			title := fmt.Sprintf("native account ban %s %s", h.suffix, postRKey)
 			postURI, postCID, err := pds.createRecord(colPostV2, postRKey, map[string]any{
@@ -104,10 +105,10 @@ func TestNativeAccountBan_UnbanRestoresThePostAndLeavesTheRemovedCommentDeleted(
 			if commentRemoved.LocalRemoval == nil || commentRemoved.LocalRemoval.ActionID == "" {
 				t.Fatalf("removeContent of the native comment left no localRemoval action: %+v", commentRemoved)
 			}
-			h.admin.awaitContentFlag(t, "comment", commentID, "deleted", true, "after the comment's instance removal")
+			h.lemmy(t).AwaitContentFlag(t, "comment", commentID, "deleted", true, "after the comment's instance removal")
 
-			// ── The instance admin bans native-alice ──────────────────────
-			unbanned := h.awaitCovesSubjectState(t, accountSubject, adminToken, "native-alice with no account ban", func(s covesSubjectState) bool {
+			// ── The instance admin bans the native author ──────────────────────
+			unbanned := h.awaitCovesSubjectState(t, accountSubject, adminToken, "the native author with no account ban", func(s covesSubjectState) bool {
 				return s.Version != "" && s.LocalRemoval == nil
 			})
 			banned := h.covesModerationMutation(t, "social.coves.moderation.banAccount", adminToken, map[string]any{
@@ -118,19 +119,19 @@ func TestNativeAccountBan_UnbanRestoresThePostAndLeavesTheRemovedCommentDeleted(
 			})
 			t.Cleanup(func() { h.liftStandingAccountBan(t, pds.did, adminToken, key+"-cleanup-unban") })
 			if banned.LocalRemoval == nil || banned.LocalRemoval.ActionID == "" {
-				t.Fatalf("banAccount of native-alice left no localRemoval action: %+v", banned)
+				t.Fatalf("banAccount of the native author left no localRemoval action: %+v", banned)
 			}
 
-			const whileBanned = "while native-alice's account ban stands"
-			h.admin.awaitContentFlag(t, "post", postID, "deleted", true, whileBanned)
-			h.admin.awaitContentFlag(t, "comment", commentID, "deleted", true, whileBanned)
+			const whileBanned = "while the native author's account ban stands"
+			h.lemmy(t).AwaitContentFlag(t, "post", postID, "deleted", true, whileBanned)
+			h.lemmy(t).AwaitContentFlag(t, "comment", commentID, "deleted", true, whileBanned)
 
 			// ── She deactivates and reactivates during the ban ────────────
 			// Tidepool advances last_account_seq only once it has handled an
 			// #account event, so each wait proves that event was applied.
 			beforeDeactivation := accountSeqOf(t, db, pds.did)
 			if err := pds.deactivateAccount(); err != nil {
-				t.Fatalf("deactivateAccount as %s: %v", nativeHandle, err)
+				t.Fatalf("deactivateAccount as %s: %v", pds.handle, err)
 			}
 			reactivated := false
 			t.Cleanup(func() {
@@ -138,23 +139,23 @@ func TestNativeAccountBan_UnbanRestoresThePostAndLeavesTheRemovedCommentDeleted(
 					return
 				}
 				if err := pds.activateAccount(); err != nil {
-					t.Errorf("cleanup: activateAccount as %s: %v", nativeHandle, err)
+					t.Errorf("cleanup: activateAccount as %s: %v", pds.handle, err)
 				}
 			})
 			afterDeactivation := awaitAccountSeqAfter(t, db, pds.did, beforeDeactivation, "the deactivation")
 			if err := pds.activateAccount(); err != nil {
-				t.Fatalf("activateAccount as %s: %v", nativeHandle, err)
+				t.Fatalf("activateAccount as %s: %v", pds.handle, err)
 			}
 			reactivated = true
 			awaitAccountSeqAfter(t, db, pds.did, afterDeactivation, "the reactivation")
 
-			const afterReactivation = "after native-alice reactivated during the ban"
-			h.admin.requireContentFlag(t, "post", postID, "deleted", true, afterReactivation)
-			h.admin.requireContentFlag(t, "comment", commentID, "deleted", true, afterReactivation)
+			const afterReactivation = "after the native author reactivated during the ban"
+			h.lemmy(t).RequireContentFlag(t, "post", postID, "deleted", true, afterReactivation)
+			h.lemmy(t).RequireContentFlag(t, "comment", commentID, "deleted", true, afterReactivation)
 
 			unban := func() {
 				t.Helper()
-				standing := h.awaitCovesSubjectState(t, accountSubject, adminToken, "native-alice's standing account ban", func(s covesSubjectState) bool {
+				standing := h.awaitCovesSubjectState(t, accountSubject, adminToken, "the native author's standing account ban", func(s covesSubjectState) bool {
 					return s.LocalRemoval != nil
 				})
 				h.covesModerationMutation(t, "social.coves.moderation.unbanAccount", adminToken, map[string]any{
@@ -182,18 +183,18 @@ func TestNativeAccountBan_UnbanRestoresThePostAndLeavesTheRemovedCommentDeleted(
 				// ── Order (i): unban, then the comment's restore ──────────
 				unban()
 				const afterUnban = "after the unban, with the comment's removal standing"
-				h.admin.awaitContentFlag(t, "post", postID, "deleted", false, afterUnban)
+				h.lemmy(t).AwaitContentFlag(t, "post", postID, "deleted", false, afterUnban)
 				// A control comment enqueued after the unban shares the
 				// community's delivery order, so its arrival proves any
 				// restore the unban enqueued for the comment was delivered.
 				controlBody := fmt.Sprintf("a control comment after the unban %s %d", h.suffix, index)
 				createComment(controlBody)
 				h.awaitLemmyCommentID(t, postID, controlBody)
-				h.admin.requireContentFlag(t, "comment", commentID, "deleted", true, afterUnban)
+				h.lemmy(t).RequireContentFlag(t, "comment", commentID, "deleted", true, afterUnban)
 
 				restoreComment()
-				h.admin.awaitContentFlag(t, "comment", commentID, "deleted", false, "after the comment's own restore")
-				h.admin.requireContentFlag(t, "post", postID, "deleted", false, "after the comment's own restore")
+				h.lemmy(t).AwaitContentFlag(t, "comment", commentID, "deleted", false, "after the comment's own restore")
+				h.lemmy(t).RequireContentFlag(t, "post", postID, "deleted", false, "after the comment's own restore")
 				return
 			}
 
@@ -201,42 +202,19 @@ func TestNativeAccountBan_UnbanRestoresThePostAndLeavesTheRemovedCommentDeleted(
 			restoreComment()
 			awaitCovesLabelNegated(t, db, commentURI)
 			const afterRestore = "after the comment's restore, with the account ban standing"
-			h.admin.requireContentFlag(t, "comment", commentID, "deleted", true, afterRestore)
-			h.admin.requireContentFlag(t, "post", postID, "deleted", true, afterRestore)
+			h.lemmy(t).RequireContentFlag(t, "comment", commentID, "deleted", true, afterRestore)
+			h.lemmy(t).RequireContentFlag(t, "post", postID, "deleted", true, afterRestore)
 
 			unban()
 			const afterUnban = "after the unban"
-			h.admin.awaitContentFlag(t, "post", postID, "deleted", false, afterUnban)
-			h.admin.awaitContentFlag(t, "comment", commentID, "deleted", false, afterUnban)
+			h.lemmy(t).AwaitContentFlag(t, "post", postID, "deleted", false, afterUnban)
+			h.lemmy(t).AwaitContentFlag(t, "comment", commentID, "deleted", false, afterUnban)
 		})
 		if !ok {
-			// The next order's ban needs native-alice unbanned and active,
+			// The next order's ban needs the native author unbanned and active,
 			// which the failed order's cleanup only attempts.
 			t.FailNow()
 		}
-	}
-}
-
-// requireContentFlag reads the post or comment once and fails unless its flag
-// ("deleted" or "removed") is want. Use it only after a barrier that proves
-// the change it rules out would already have landed.
-func (c *lemmyClient) requireContentFlag(t *testing.T, kind string, id int, flag string, want bool, when string) {
-	t.Helper()
-	flags, err := c.contentFlags(kind, id)
-	if err != nil {
-		t.Fatalf("read %s %d on Lemmy %s %s: %v", kind, id, c.base(), when, err)
-	}
-	var got bool
-	switch flag {
-	case "deleted":
-		got = flags.Deleted
-	case "removed":
-		got = flags.Removed
-	default:
-		t.Fatalf("unknown Lemmy content flag %q", flag)
-	}
-	if got != want {
-		t.Errorf("%s %d on Lemmy %s has %s = %v %s, want %v", kind, id, c.base(), flag, got, when, want)
 	}
 }
 

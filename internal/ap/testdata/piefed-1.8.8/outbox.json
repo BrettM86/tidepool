@@ -1,0 +1,141 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "type": "OrderedCollection",
+  "id": "https://piefed.test/c/tidetest/outbox",
+  "totalItems": 2,
+  "orderedItems": [
+    {
+      "actor": "https://piefed.test/c/tidetest",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "object": {
+        "id": "https://piefed.test/activities/create/Ob5cR8eA1tE4dX7",
+        "actor": "https://piefed.test/u/alice",
+        "to": [
+          "https://www.w3.org/ns/activitystreams#Public"
+        ],
+        "object": {
+          "type": "Page",
+          "id": "https://piefed.test/post/45",
+          "context": "https://piefed.test/post/45/context",
+          "attributedTo": "https://piefed.test/u/alice",
+          "to": [
+            "https://piefed.test/c/tidetest",
+            "https://www.w3.org/ns/activitystreams#Public"
+          ],
+          "name": "Second outbox post",
+          "cc": [],
+          "content": "<p>Tide tables for <em>November</em>.</p>\n",
+          "mediaType": "text/html",
+          "source": {
+            "content": "Tide tables for *November*.",
+            "mediaType": "text/markdown"
+          },
+          "attachment": [],
+          "commentsEnabled": true,
+          "sensitive": false,
+          "genAI": false,
+          "published": "2026-11-01T18:00:00.000001+00:00",
+          "stickied": false,
+          "audience": "https://piefed.test/c/tidetest",
+          "tag": [],
+          "replies": "https://piefed.test/post/45/replies",
+          "language": {
+            "identifier": "en",
+            "name": "English"
+          },
+          "interactionPolicy": {
+            "canQuote": {
+              "automaticApproval": [
+                "https://www.w3.org/ns/activitystreams#Public"
+              ]
+            }
+          },
+          "contentMap": {
+            "en": "<p>Tide tables for <em>November</em>.</p>\n"
+          },
+          "searchableBy": "https://www.w3.org/ns/activitystreams#Public"
+        },
+        "cc": [
+          "https://piefed.test/c/tidetest"
+        ],
+        "type": "Create",
+        "audience": "https://piefed.test/c/tidetest"
+      },
+      "cc": [
+        "https://piefed.test/c/tidetest/followers"
+      ],
+      "type": "Announce",
+      "id": "https://piefed.test/activities/announce/Ob5aN8nC1eE4dX7"
+    },
+    {
+      "actor": "https://piefed.test/c/tidetest",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "object": {
+        "id": "https://piefed.test/activities/create/Ob4cR7eA0tE3dX6",
+        "actor": "https://piefed.test/u/alice",
+        "to": [
+          "https://www.w3.org/ns/activitystreams#Public"
+        ],
+        "object": {
+          "type": "Page",
+          "id": "https://piefed.test/post/44",
+          "context": "https://piefed.test/post/44/context",
+          "attributedTo": "https://piefed.test/u/alice",
+          "to": [
+            "https://piefed.test/c/tidetest",
+            "https://www.w3.org/ns/activitystreams#Public"
+          ],
+          "name": "First outbox post",
+          "cc": [],
+          "content": "<p>Hello from the <strong>outbox</strong>.</p>\n",
+          "mediaType": "text/html",
+          "source": {
+            "content": "Hello from the **outbox**.",
+            "mediaType": "text/markdown"
+          },
+          "attachment": [],
+          "commentsEnabled": true,
+          "sensitive": false,
+          "genAI": false,
+          "published": "2026-10-30T09:00:00.000001+00:00",
+          "stickied": false,
+          "audience": "https://piefed.test/c/tidetest",
+          "tag": [],
+          "replies": "https://piefed.test/post/44/replies",
+          "language": {
+            "identifier": "en",
+            "name": "English"
+          },
+          "interactionPolicy": {
+            "canQuote": {
+              "automaticApproval": [
+                "https://www.w3.org/ns/activitystreams#Public"
+              ]
+            }
+          },
+          "contentMap": {
+            "en": "<p>Hello from the <strong>outbox</strong>.</p>\n"
+          },
+          "searchableBy": "https://www.w3.org/ns/activitystreams#Public"
+        },
+        "cc": [
+          "https://piefed.test/c/tidetest"
+        ],
+        "type": "Create",
+        "audience": "https://piefed.test/c/tidetest"
+      },
+      "cc": [
+        "https://piefed.test/c/tidetest/followers"
+      ],
+      "type": "Announce",
+      "id": "https://piefed.test/activities/announce/Ob4aN7nC0eE3dX6"
+    }
+  ]
+}

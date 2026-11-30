@@ -1,0 +1,33 @@
+{
+  "id": "https://pylova.test/activities/announce/Bk1nN4oU7nC0eE3",
+  "type": "Announce",
+  "actor": "https://pylova.test/c/gardening",
+  "object": {
+    "id": "https://pylova.test/activities/block/Bk2lO5cK8eD1mA4",
+    "type": "Block",
+    "actor": "https://pylova.test/u/bob",
+    "object": "https://pylova.test/u/mallory",
+    "target": "https://pylova.test/c/gardening",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://pylova.test/c/gardening"
+    ],
+    "endTime": "2100-01-01T00:00:00+00:00",
+    "expires": "2100-01-01T00:00:00+00:00",
+    "removeData": false,
+    "summary": "Spam",
+    "audience": "https://pylova.test/c/gardening"
+  },
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://pylova.test/c/gardening/followers"
+  ]
+}

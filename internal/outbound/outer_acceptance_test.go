@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -78,9 +80,10 @@ var outKEK = []byte("0123456789abcdef0123456789abcdef")
 //     as a SINGLE STRING, inReplyTo = the parent AP id, content AND source both
 //     carried;
 //  4. the outbound_deliveries row reaches 'delivered';
-//  5. a REPLAY (redeliver) is deduped by activity id — the fake Lemmy's
-//     duplicate-activity response leaves the delivery 'delivered', never
-//     poisoned.
+//  5. a REDELIVERY is deduped by activity id: the first worker POSTs and dies
+//     before settling, its claim lapses, and the next worker's POST meets
+//     Lemmy 0.19's dedupe body ({"error":"unknown","message":""}), which
+//     settles the delivery as 'delivered', never poisoned.
 //
 // No network: the only hosts the AP clients may dial (coves.social and
 // lemmy.world) are rewritten onto the two httptest listeners.
@@ -110,10 +113,11 @@ func TestOutboundDeliversASignedNativeComment(t *testing.T) {
 
 	// --- The bridged community's home: a fake Lemmy. ---
 	lemmy := &fakeLemmy{
-		host:         outLemmyHost,
-		communityAPI: outCommunityAPID,
-		sharedInbox:  outSharedInbox,
-		seen:         map[string]bool{},
+		host:          outLemmyHost,
+		communityAPI:  outCommunityAPID,
+		sharedInbox:   outSharedInbox,
+		seen:          map[string]bool{},
+		duplicateBody: lemmy019DedupeFixture(t),
 	}
 	lemmyServer := httptest.NewServer(lemmy)
 	t.Cleanup(lemmyServer.Close)
@@ -144,14 +148,15 @@ func TestOutboundDeliversASignedNativeComment(t *testing.T) {
 	})
 	require.NoError(t, err, "build enqueuer")
 
-	worker, err := NewWorker(WorkerOptions{
+	workerOptions := WorkerOptions{
 		DB:      conn,
 		Actors:  store.NewAPActors(conn),
 		Signers: sealedSigners{actors: store.NewAPActors(conn), custodian: custodian},
 		Inboxes: inboxResolver{client: client},
 		Sender:  client,
 		Lease:   time.Minute,
-	})
+	}
+	worker, err := NewWorker(workerOptions)
 	require.NoError(t, err, "build worker")
 
 	intent := consume.CommentIntent{
@@ -207,9 +212,16 @@ func TestOutboundDeliversASignedNativeComment(t *testing.T) {
 		"the ordering key is the community AP id — the per-community serial line")
 
 	// -------------------------------------------------------------------
-	// 2-4. Run the worker: one signed Create{Note} is delivered.
+	// 2-3. A worker POSTs one signed Create{Note}, Lemmy records and
+	//      processes it, and the worker dies before settling the delivery.
 	// -------------------------------------------------------------------
-	drainWorker(t, ctx, worker)
+	crashCtx, crash := context.WithCancel(ctx)
+	crashedOptions := workerOptions
+	crashedOptions.Sender = crashAfterPost{sender: client, cancel: crash}
+	crashedWorker, err := NewWorker(crashedOptions)
+	require.NoError(t, err, "build the worker that crashes")
+	_, _ = crashedWorker.DeliverNext(crashCtx) // its error is the crash
+	crash()
 
 	require.Equal(t, 1, lemmy.postCount(),
 		"exactly one activity must be POSTed to the community inbox, got %d", lemmy.postCount())
@@ -248,27 +260,35 @@ func TestOutboundDeliversASignedNativeComment(t *testing.T) {
 	assert.Equal(t, "text/markdown", source["mediaType"],
 		"Lemmy uses source verbatim when present (content/source duality)")
 
-	delivered, err := deliveries.Get(ctx, intent.ID, outSharedInbox)
+	crashed, err := deliveries.Get(ctx, intent.ID, outSharedInbox)
 	require.NoError(t, err)
-	require.NotNil(t, delivered)
-	assert.Equal(t, store.DeliveryStateDelivered, delivered.State,
-		"a delivered activity's row reaches the delivered state")
+	require.NotNil(t, crashed)
+	require.Equal(t, store.DeliveryStatePending, crashed.State, "the crash left the delivery unsettled")
+	require.NotNil(t, crashed.ClaimedUntil, "...under the dead worker's claim")
 
 	// -------------------------------------------------------------------
-	// 5. Replay: a redelivery of the same activity id is deduped, not poisoned.
+	// 4-5. The claim lapses; the redelivery of the same activity id meets
+	//      Lemmy's dedupe and the delivery reaches 'delivered'.
 	// -------------------------------------------------------------------
-	resetDeliveryToPending(t, conn, intent.ID, outSharedInbox)
+	lapseClaim(t, conn, intent.ID)
 	drainWorker(t, ctx, worker)
 
 	assert.Equal(t, 2, lemmy.postCount(),
 		"the redelivery POSTs the same activity again (dedupe is the peer's job, keyed on our id)")
+	assert.Equal(t, intent.ID, lemmy.lastActivity(t).body["id"], "the redelivery carries the same id")
 
 	redelivered, err := deliveries.Get(ctx, intent.ID, outSharedInbox)
 	require.NoError(t, err)
 	require.NotNil(t, redelivered)
 	assert.Equal(t, store.DeliveryStateDelivered, redelivered.State,
-		"Lemmy's duplicate-activity response must classify as DELIVERED, never poisoned — a crash "+
+		"Lemmy's dedupe after a crash classifies as DELIVERED, never poisoned — a crash "+
 			"between deliver and mark is expected and safe under at-least-once")
+	assert.Equal(t, "duplicate", redelivered.LastErrorClass)
+	assert.Equal(t, `{"error":"unknown","message":""}`, redelivered.ResponseExcerpt,
+		"the dedupe body is kept on the row")
+	if assert.NotNil(t, redelivered.LastStatusCode) {
+		assert.Equal(t, http.StatusBadRequest, *redelivered.LastStatusCode)
+	}
 }
 
 func TestOutboundFederatesNativeCovesFacetsAsSafeLemmyMarkdown(t *testing.T) {
@@ -353,7 +373,7 @@ func TestOutboundFederatesNativeCovesFacetsAsSafeLemmyMarkdown(t *testing.T) {
 	t.Cleanup(personasServer.Close)
 	lemmy := &fakeLemmy{
 		host: outLemmyHost, communityAPI: outCommunityAPID, sharedInbox: outSharedInbox,
-		seen: map[string]bool{},
+		seen: map[string]bool{}, duplicateBody: lemmy019DedupeFixture(t),
 	}
 	lemmyServer := httptest.NewServer(lemmy)
 	t.Cleanup(lemmyServer.Close)
@@ -523,23 +543,30 @@ func seedAcceptedParent(t *testing.T, conn *sql.DB) {
 // thread context the Translator renders the Note from.
 func commentSnapshot(t *testing.T) []byte {
 	t.Helper()
+	return commentSnapshotAt(t, outCommentATURI, outRootATURI, outRootAPID, outCommunityAPID, "first reply from atproto")
+}
+
+// commentSnapshotAt is commentSnapshot for a comment at atURI replying to the
+// parent (parentATURI, parentAPID) in communityAPID with the given content.
+func commentSnapshotAt(t *testing.T, atURI, parentATURI, parentAPID, communityAPID, content string) []byte {
+	t.Helper()
 	snap, err := json.Marshal(map[string]any{
-		"atUri":      outCommentATURI,
+		"atUri":      atURI,
 		"cid":        outCommentCID,
 		"rev":        outCommentRev,
 		"collection": "social.coves.community.comment",
 		"record": map[string]any{
 			"$type": "social.coves.community.comment",
 			"reply": map[string]any{
-				"root":   map[string]any{"uri": outRootATURI, "cid": outRootCID},
-				"parent": map[string]any{"uri": outRootATURI, "cid": outRootCID},
+				"root":   map[string]any{"uri": parentATURI, "cid": outRootCID},
+				"parent": map[string]any{"uri": parentATURI, "cid": outRootCID},
 			},
-			"content":   "first reply from atproto",
+			"content":   content,
 			"createdAt": "2026-08-12T10:00:00.000Z",
 		},
-		"parentAtUri":   outRootATURI,
-		"parentApId":    outRootAPID,
-		"communityApId": outCommunityAPID,
+		"parentAtUri":   parentATURI,
+		"parentApId":    parentAPID,
+		"communityApId": communityAPID,
 	})
 	require.NoError(t, err)
 	return snap
@@ -556,16 +583,6 @@ func drainWorker(t *testing.T, ctx context.Context, worker *Worker) {
 		}
 	}
 	t.Fatal("worker did not drain within 20 iterations")
-}
-
-func resetDeliveryToPending(t *testing.T, conn *sql.DB, activityID, inbox string) {
-	t.Helper()
-	_, err := conn.ExecContext(context.Background(), `
-		UPDATE outbound_deliveries
-		SET state = 'pending', delivered_at = NULL, claimed_until = NULL,
-		    next_attempt_at = now()
-		WHERE activity_id = $1 AND target_inbox = $2`, activityID, inbox)
-	require.NoError(t, err, "reset the delivery to pending to force a redelivery")
 }
 
 func countRows(t *testing.T, conn *sql.DB, table string) int {
@@ -656,6 +673,9 @@ type fakeLemmy struct {
 	sharedInbox  string
 
 	verifier *ap.Verifier
+	// duplicateBody is what this Lemmy 0.19.20 answers, with a 400, to an
+	// activity id it already recorded: lemmy019DedupeFixture.
+	duplicateBody []byte
 
 	mu       sync.Mutex
 	received []receivedActivity
@@ -707,11 +727,13 @@ func (l *fakeLemmy) serveInbox(w http.ResponseWriter, r *http.Request) {
 	l.mu.Unlock()
 
 	if duplicate {
-		// Lemmy's received_activity dedupe rejects an activity id it already
-		// processed. The exact wire code/message is a GREEN classification
-		// detail; the pinned CONTRACT is that the sender treats it as DELIVERED.
+		// Lemmy 0.19.20's received_activity dedupe (crates/db_schema/src/
+		// impls/activity.rs:54-62) answers an id it already recorded with 400
+		// and the UniqueViolation body (crates/utils/src/error.rs:201-213,
+		// :232-246).
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":"activity was already received"}`))
+		_, _ = w.Write(l.duplicateBody)
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)
@@ -729,6 +751,16 @@ func (l *fakeLemmy) lastActivity(t *testing.T) receivedActivity {
 	defer l.mu.Unlock()
 	require.NotEmpty(t, l.received, "the fake Lemmy received no activity")
 	return l.received[len(l.received)-1]
+}
+
+// lemmy019DedupeFixture is Lemmy 0.19.20's activity-dedupe body
+// (testdata/lemmy-0.19.20/err_dedupe_unknown_unique_violation.json; its
+// MANIFEST.md row cites the source).
+func lemmy019DedupeFixture(t *testing.T) []byte {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join("..", "ap", "testdata", "lemmy-0.19.20", "err_dedupe_unknown_unique_violation.json"))
+	require.NoError(t, err)
+	return body
 }
 
 // readFull reads exactly len(buf) bytes from the request body.

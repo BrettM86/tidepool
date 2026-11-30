@@ -81,8 +81,22 @@
 # network; offset from the dev stack AND the Coves dev relay so all can run):
 #   127.0.0.1:8092  Tidepool HTTP (admin API, XRPC, healthz)
 #   127.0.0.1:5380  Tidepool DNS (UDP and TCP; TIDEPOOL_E2E_DNS_PORT overrides)
-#   127.0.0.1:8541  Lemmy HTTP API (8541 nods to lemmy_alpha in upstream's federation compose)
-#   127.0.0.1:8542  Second Lemmy (lemmy2) HTTP API (LEMMY2_E2E_PORT overrides)
+#   127.0.0.1:8541  Lemmy HTTP API through handle-tls (8541 nods to lemmy_alpha in
+#                   upstream's federation compose; lemmy itself sits on the
+#                   internal peers network and cannot publish ports)
+#   127.0.0.1:8542  Second Lemmy (lemmy2) HTTP API through handle-tls
+#                   (LEMMY2_E2E_PORT overrides)
+#   127.0.0.1:8543  Lemmy 1.0 (lemmy10, profile lemmy10) HTTP API through
+#                   handle-tls (LEMMY10_E2E_PORT overrides)
+#   127.0.0.1:8544  PieFed (piefed, profile piefed) over HTTPS through
+#                   handle-tls: SNI piefed.test, handle-tls's local CA, Host
+#                   rewritten to piefed.test (PIEFED_E2E_PORT overrides)
+#   127.0.0.1:8545  PyLova (pylova, profile pylova) over HTTPS through
+#                   handle-tls: SNI pylova.test, handle-tls's local CA, Host
+#                   rewritten to pylova.test (PYLOVA_E2E_PORT overrides)
+#   127.0.0.1:8546  Mbin (mbin, profile mbin) over HTTPS through handle-tls:
+#                   SNI mbin.test, handle-tls's local CA, Host rewritten to
+#                   mbin.test (MBIN_E2E_PORT overrides)
 #   127.0.0.1:2480  Relay (BigSky) XRPC + admin API
 #   127.0.0.1:3081  Reference PDS XRPC — PUBLISHED ON THE `relay` SERVICE (the
 #                   pds shares its network namespace and so cannot publish its
@@ -96,8 +110,10 @@
 # LOCAL-ONLY: nothing here talks to plc.directory, public relays, or public
 # Lemmy instances — the reference PDS mints its DIDs against the compose PLC
 # (PDS_DID_PLC_URL) and announces itself only to the compose relay. All
-# egress stays on the compose network (image pulls and build-time
-# package/source downloads aside).
+# egress stays on the compose networks (image pulls and build-time
+# package/source downloads aside). The Lemmy peer (profile lemmy019, which
+# `make e2e` selects by default) is on the internal `tidepool-e2e-peers`
+# network: no route out, and DNS only through the in-stack CoreDNS.
 
 name: tidepool-e2e
 
@@ -170,8 +186,13 @@ services:
       # Serve bridged handles on an unprivileged port; publish DNS on host loopback.
       DNS_LISTEN: ":5300"
       DNS_PUBLIC_IPV4: "192.0.2.80"
-      # Plain-HTTP AP ids so a debug-mode Lemmy can fetch/deliver to us.
-      BRIDGE_SCHEME: http
+      # Plain-HTTP AP ids by default so a debug-mode Lemmy can fetch/deliver
+      # to us. The `https` profile sets BRIDGE_E2E_SCHEME=https (Mbin needs
+      # https keyIds, ids and WebFinger): tidepool-tls then terminates TLS on
+      # :443 in this namespace, and minted DID documents name
+      # https://tidepool as the PDS endpoint. One variable drives both this
+      # and AP_USER_ORIGIN below, so the two surfaces never disagree.
+      BRIDGE_SCHEME: ${BRIDGE_E2E_SCHEME:-http}
       # The compose network is private address space; the SSRF guard must let
       # the bridge fetch lemmy/plc (dev-only, refused in production).
       ALLOW_PRIVATE_FETCH: "1"
@@ -242,7 +263,13 @@ services:
       COVES_MEDIA_BASE_URL: http://relay:8081
       JETSTREAM_URL: ws://jetstream:6018/subscribe
       OUTBOUND_WORKERS: "1"
-      AP_USER_ORIGIN: http://coves-users
+      # The piefed lane sets AP_USER_E2E_HOST=coves-users.test (Makefile):
+      # PieFed's /api/alpha validates every listed comment's ap_id as a URL
+      # with a top-level domain (marshmallow fields.Url, piefed
+      # app/api/alpha/schema.py:555), so a native comment under the bare
+      # http://coves-users fails the whole comment list with a 400. The scheme
+      # follows BRIDGE_SCHEME (tidepool-tls serves both names under https).
+      AP_USER_ORIGIN: ${BRIDGE_E2E_SCHEME:-http}://${AP_USER_E2E_HOST:-coves-users}
       # Minting a native author's actor verifies their handle against the
       # HTTPS well-known (https://{handle}/.well-known/atproto-did). The
       # `handle-tls` service terminates that TLS with Caddy's local CA; this
@@ -272,11 +299,18 @@ services:
     # service names and aliases itself; `dns:` only replaces the upstream it
     # forwards EVERYTHING ELSE to (the host's resolvers by default). Pointed
     # at the in-stack `dns` service, no query reaches a host or public
-    # resolver. `dns:` takes an IP, hence that service's fixed address.
+    # resolver. `dns:` takes an IP, hence that service's fixed address on
+    # tidepool-e2e (the bridge is on both networks; one upstream is enough).
     dns: [10.231.53.53]
+    # On both networks: the peers on tidepool-e2e-peers fetch and deliver to
+    # http://tidepool and http://coves-users (coves-users.test on the piefed
+    # lane) directly, or to https:// on the same names under the `https`
+    # profile, where tidepool-tls answers in this namespace.
     networks:
       tidepool-e2e:
-        aliases: [coves-users]
+        aliases: [coves-users, coves-users.test]
+      tidepool-e2e-peers:
+        aliases: [coves-users, coves-users.test]
     depends_on:
       tidepool-migrate:
         condition: service_completed_successfully
@@ -431,6 +465,23 @@ services:
       # directory". Recreate the stack with `make e2e-down` first.
       RELAY_PERSISTER_DIR: /data/persister
       BSKYLOG_LOG_LEVEL: info
+      # Under the `https` profile minted DID documents name https://tidepool
+      # as the PDS endpoint, whose TLS certificate handle-tls's local CA
+      # signs. The crawl stays ws:// (bigsky 0a2d4173): with
+      # --crawl-insecure-ws (above) the relay is not in SSL mode, so
+      # requestCrawl rejects an https:// host with 400 "this server does not
+      # support https" (bgs/handlers.go:154-156) and the subscription
+      # protocol follows that global mode (bgs/fedmgr.go:476-479). This trust
+      # covers createExternalUser's describeServer call over https, made only
+      # for an endpoint host that is not yet a peering (bgs/bgs.go:1041-1080).
+      # No current path reaches it: tidepool is always already peered and the
+      # reference PDS is http. Both variables point at the volume for the
+      # reason given on the bridge: SSL_CERT_FILE alone still leaves the
+      # default directories.
+      SSL_CERT_FILE: /handle-tls-ca/root.crt
+      SSL_CERT_DIR: /handle-tls-ca
+    volumes:
+      - handle-tls-ca:/handle-tls-ca:ro
     ports:
       - "127.0.0.1:${RELAY_E2E_PORT:-2480}:2470"
       # The reference PDS's port, published HERE because the `pds` service
@@ -443,11 +494,19 @@ services:
       # The Coves AppView's port, published here for the same reason: it
       # runs in this namespace too (see the `coves-appview` service).
       - "127.0.0.1:${COVES_APPVIEW_E2E_PORT:-8093}:8081"
-    networks: [tidepool-e2e]
+    # Also on the peers network: a native image post federates with its
+    # image at the AppView's image proxy (COVES_MEDIA_BASE_URL,
+    # http://relay:8081), and Lemmy fetches it from there for the thumbnail
+    # and content type. The peers still have no route out: relay's default
+    # route stays on tidepool-e2e.
+    networks: [tidepool-e2e, tidepool-e2e-peers]
     depends_on:
       relay-postgres:
         condition: service_healthy
       plc:
+        condition: service_healthy
+      # root.crt (above) is in the volume once handle-tls is healthy.
+      handle-tls:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:2470/xrpc/_health"]
@@ -554,8 +613,12 @@ services:
       # `.test` is RFC-6761 reserved and can never resolve on the public
       # internet — the same reasoning as the `.invalid` fixtures in the unit
       # suite. native-alice.pds.test (the bootstrap account, and a constant
-      # in tests/e2e/native_pds_test.go) lives under it.
-      PDS_SERVICE_HANDLE_DOMAINS: .pds.test
+      # in tests/e2e/native_pds_test.go) lives under it. .coves-users.test
+      # is the native handle space (AP_USER_ORIGIN's host on the piefed and
+      # pylova lanes): an account <label>.coves-users.test gets the persona
+      # local part <label> itself (internal/personas/localpart.go), which the
+      # pylova lane's 8-character persona needs (newNativeSpaceAccount).
+      PDS_SERVICE_HANDLE_DOMAINS: .pds.test,.coves-users.test
       PDS_DEV_MODE: "true"
       # No invite codes, so pds-bootstrap creates its account over the plain
       # public createAccount endpoint rather than the admin API — the same
@@ -564,18 +627,27 @@ services:
       NODE_ENV: development
       LOG_ENABLED: "true"
       LOG_LEVEL: info
+      # handle-tls's root on top of Node's bundled roots, for any pds fetch
+      # of https://tidepool under the `https` profile. No current path makes
+      # one; the trust is configured ahead of the Mbin lane. Node reads it
+      # once at startup, hence depends_on handle-tls below.
+      NODE_EXTRA_CA_CERTS: /handle-tls-ca/root.crt
     volumes:
       # Not durability — EXISTENCE. The image ships no /pds, and @atproto/pds
       # opens its sqlite files in PDS_DATA_DIRECTORY without creating the
       # directory first ("Cannot open database because the directory does not
       # exist", verified on this digest).
       - pds-data:/pds
+      - handle-tls-ca:/handle-tls-ca:ro
     depends_on:
       # Not an ordering preference: the namespace this container joins does
       # not exist until the relay's container does.
       relay:
         condition: service_healthy
       plc:
+        condition: service_healthy
+      # Publishes the root NODE_EXTRA_CA_CERTS names.
+      handle-tls:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:3001/xrpc/_health"]
@@ -690,52 +762,78 @@ services:
   # Caddy answers that name (a network alias) with a certificate from its own
   # local CA and proxies to the reference PDS, which serves the DID for the
   # handles it hosts by Host header. The CA root is copied world-readable
-  # into a shared volume the bridge mounts as its ONLY trust store.
+  # into a shared volume (handle-tls-ca) the bridge mounts as its ONLY trust
+  # store; the relay, the reference PDS and coves-appview trust it too, for
+  # the https://tidepool endpoint under the `https` profile.
   #
-  # The volume outlives the container (only `down -v` removes it) while
-  # Caddy's /data — and so its CA — is the image's anonymous volume, which a
-  # container created after `down` (without -v) does not inherit, so Caddy
-  # mints a new CA. A root.crt left by a previous run would pass
-  # the healthcheck before this Caddy's root is copied, and the bridge would
-  # start trusting a CA that no longer signs anything. So the old file is
-  # deleted first, and the new one lands by rename so the healthcheck never
-  # sees a partial copy.
+  # It also gives the host its only way into the peers on the internal
+  # network: one loopback port per peer, each a reverse proxy to a fixed
+  # upstream (e2e/handle-tls/Caddyfile), never a forward proxy.
+  #
+  # The CA itself lives in the named volume handle-tls-pki (Caddy's
+  # /data/caddy/pki), which tidepool-tls mounts too so its leaf certificates
+  # chain to the same root. It survives container recreation and `down`
+  # without -v; only `down -v` resets it, and that removes handle-tls-ca in
+  # the same breath. A root.crt can still outlive its CA (handle-tls-pki
+  # removed on its own), and it would pass the healthcheck before this
+  # Caddy's root is copied, so the bridge would trust a CA that signs
+  # nothing. So the old file is deleted first, and the new one lands by
+  # rename so the healthcheck never sees a partial copy.
+  #
+  # No depends_on: Caddy's reverse proxies start before their upstreams and
+  # resolve them per request. The reference PDS, relay and coves-appview
+  # wait on this service for the root, so an edge back to `pds` would be a
+  # cycle; tidepool still starts after pds through pds-bootstrap, which waits
+  # on pds healthy.
   handle-tls:
     image: caddy:2.11-alpine
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
         rm -f /handle-tls-ca/root.crt /handle-tls-ca/root.crt.tmp
-        cat > /etc/caddy/Caddyfile <<'CADDYFILE'
-        {
-          skip_install_trust
-        }
-        native-alice.pds.test {
-          tls internal
-          reverse_proxy relay:3001
-        }
-        coves-appview.test {
-          tls internal
-          reverse_proxy relay:8081
-        }
-        CADDYFILE
         caddy run --config /etc/caddy/Caddyfile --adapter caddyfile &
         caddy_pid=$$!
-        until [ -f /data/caddy/pki/authorities/local/root.crt ]; do sleep 0.2; done
+        # tidepool-tls shares this pki dir and starts once root.crt is
+        # copied, so wait for the whole CA, intermediate pair included.
+        until [ -f /data/caddy/pki/authorities/local/root.crt ] &&
+          [ -f /data/caddy/pki/authorities/local/intermediate.crt ] &&
+          [ -f /data/caddy/pki/authorities/local/intermediate.key ]; do sleep 0.2; done
         cp /data/caddy/pki/authorities/local/root.crt /handle-tls-ca/root.crt.tmp
         chmod 644 /handle-tls-ca/root.crt.tmp
         mv /handle-tls-ca/root.crt.tmp /handle-tls-ca/root.crt
         wait $$caddy_pid
     volumes:
       - handle-tls-ca:/handle-tls-ca
+      - handle-tls-pki:/data/caddy/pki
+      - ./e2e/handle-tls/Caddyfile:/etc/caddy/Caddyfile:ro
+      # fixtures.test's link and image fixtures (see the Caddyfile).
+      - ./e2e/fixtures:/srv/fixtures:ro
+    ports:
+      - "127.0.0.1:${LEMMY_E2E_PORT:-8541}:8541"
+      - "127.0.0.1:${LEMMY2_E2E_PORT:-8542}:8542"
+      - "127.0.0.1:${LEMMY10_E2E_PORT:-8543}:8543"
+      - "127.0.0.1:${PIEFED_E2E_PORT:-8544}:8544"
+      - "127.0.0.1:${PYLOVA_E2E_PORT:-8545}:8545"
+      - "127.0.0.1:${MBIN_E2E_PORT:-8546}:8546"
     networks:
       tidepool-e2e:
+        # The fixed address (outside the dynamic ip_range) is what the
+        # in-stack CoreDNS answers for *.pds.test (tests/e2e/dns/test.zone):
+        # the handles of accounts the suite creates on the reference PDS have
+        # no alias of their own, and the bridge verifies each one at
+        # https://<handle>/.well-known/atproto-did.
+        ipv4_address: 10.231.53.44
         # coves-appview.test is the AppView's instance did:web host: Tidepool
         # reads https://coves-appview.test/.well-known/did.json through here.
-        aliases: [native-alice.pds.test, coves-appview.test]
-    depends_on:
-      pds:
-        condition: service_healthy
+        # piefed.test is PieFed's ActivityPub host (profile piefed), which the
+        # bridge fetches and delivers to, and pylova.test and mbin.test the
+        # same for PyLova (profile pylova) and Mbin (profile mbin);
+        # fixtures.test serves the lanes' link and image fixtures.
+        aliases: [native-alice.pds.test, coves-appview.test, piefed.test, pylova.test, mbin.test, fixtures.test]
+      tidepool-e2e-peers:
+        # The peers reach PieFed, PyLova, Mbin and the fixtures over HTTPS
+        # here too.
+        aliases: [piefed.test, pylova.test, mbin.test, fixtures.test]
     healthcheck:
       test: ["CMD", "test", "-f", "/handle-tls-ca/root.crt"]
       interval: 2s
@@ -748,8 +846,10 @@ services:
   # other name NXDOMAIN; it forwards nothing. Config: tests/e2e/dns/. The
   # `log` plugin prints each query it receives, so
   # `docker compose -f docker-compose.e2e.yml logs dns` is the full list of
-  # names the bridge asked about beyond compose service names. Fixed address
-  # (outside the network's dynamic ip_range) because `dns:` takes an IP.
+  # names the bridge and the peers asked about beyond compose service names.
+  # It is on both networks, with a fixed address on each (outside that
+  # network's dynamic ip_range) because `dns:` takes an IP: the bridge uses
+  # 10.231.53.53, every peer service 192.0.0.53.
   # No healthcheck: the image is scratch-based (no shell/wget), and the
   # first TXT lookup happens long after startup.
   dns:
@@ -760,6 +860,8 @@ services:
     networks:
       tidepool-e2e:
         ipv4_address: 10.231.53.53
+      tidepool-e2e-peers:
+        ipv4_address: 192.0.0.53
     restart: "no"
 
   # ── Jetstream (consumes the RELAY's firehose — the tested pipeline) ─────
@@ -857,6 +959,7 @@ services:
         exec /app/coves-server
     volumes:
       - coves-admin:/coves-admin:ro
+      - handle-tls-ca:/handle-tls-ca:ro
     environment:
       APPVIEW_PORT: "8081"
       DATABASE_URL: postgres://coves:coves@coves-appview-postgres:5432/coves?sslmode=disable
@@ -874,8 +977,9 @@ services:
       # LOCAL-ONLY: the default is the public plc.directory.
       PLC_DIRECTORY_URL: http://plc:3000
       # Bridged handles verify against the bridge's Host-keyed well-known,
-      # native ones against the reference PDS.
-      HANDLE_WELL_KNOWN_HOSTS: .ap.tidepool=tidepool:80,.lemmy.tidepool=tidepool:80,.pds.test=localhost:3001
+      # native ones (.pds.test and the native handle space .coves-users.test)
+      # against the reference PDS.
+      HANDLE_WELL_KNOWN_HOSTS: .ap.tidepool=tidepool:80,.lemmy.tidepool=tidepool:80,.pds.test=localhost:3001,.coves-users.test=localhost:3001
       # The only feed. The legacy JETSTREAM_* variables make startup fail.
       JETSTREAM_FEEDS: self=ws://jetstream:6018
       # A record that arrives before its author's DID resolves is retried;
@@ -895,6 +999,11 @@ services:
       INSTANCE_DID: did:web:coves-appview.test
       LABEL_SIGNING_KEY: z3vLUNLEz8hbtfFPZ7bGBCV8exUbxbWNEx9MQH4g2MTi3hxh
       INSTANCE_ATPROTO_PUBLIC_KEY: zQ3shtJmoNJXsVG63UEyGbAdezpqYHq46eaJ6MG2D4tpdWMMy
+      # The image proxy fetches getBlob from the DID-document endpoint, which
+      # is https://tidepool for bridged authors under the `https` profile;
+      # trust handle-tls's root, set as the bridge sets it.
+      SSL_CERT_FILE: /handle-tls-ca/root.crt
+      SSL_CERT_DIR: /handle-tls-ca
     depends_on:
       coves-appview-postgres:
         condition: service_healthy
@@ -909,6 +1018,9 @@ services:
       # Writes /coves-admin/admin.did, which the command above reads.
       pds-bootstrap:
         condition: service_completed_successfully
+      # Publishes the root SSL_CERT_FILE names.
+      handle-tls:
+        condition: service_healthy
     healthcheck:
       # Overrides the image's own HEALTHCHECK, which probes port 8080.
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:8081/xrpc/_health"]
@@ -965,6 +1077,38 @@ services:
       retries: 30
       start_period: 5s
 
+  # TLS front for the bridge (profile https, with BRIDGE_E2E_SCHEME=https).
+  # It shares tidepool's namespace, like coves-appview-forwarder, and listens
+  # on :443 there, so https://tidepool, https://coves-users and
+  # https://coves-users.test answer on both networks wherever the bridge's
+  # names already resolve. Its leaf certificates come from handle-tls's local
+  # CA through the shared handle-tls-pki volume, so everything that trusts
+  # /handle-tls-ca/root.crt trusts them. Waiting for handle-tls to be healthy
+  # means that CA already exists, so the two never generate competing
+  # authorities. Config: e2e/tidepool-tls/Caddyfile. Restarting or recreating
+  # `tidepool` drops this container's networking; restart or recreate it
+  # alongside.
+  tidepool-tls:
+    image: caddy:2.11-alpine
+    profiles: [https]
+    network_mode: "service:tidepool"
+    volumes:
+      - handle-tls-pki:/data/caddy/pki
+      - ./e2e/tidepool-tls/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      tidepool:
+        condition: service_started
+      handle-tls:
+        condition: service_healthy
+    healthcheck:
+      # Healthy once the front answers TLS and proxies to the bridge. The
+      # certificate is checked by the bridge's real consumers, not here.
+      test: ["CMD", "wget", "--spider", "-q", "--no-check-certificate", "https://tidepool/healthz"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
   # Debug-only tap: Jetstream wired straight to the bridge, bypassing the
   # relay. NOT the tested path — bring it up alongside the stack with
   #   docker compose -f docker-compose.e2e.yml --profile direct up -d jetstream-direct
@@ -995,14 +1139,21 @@ services:
       retries: 30
       start_period: 10s
 
-  # ── Lemmy ───────────────────────────────────────────────────────────────
+  # ── Lemmy 0.19 peer (profile lemmy019) ──────────────────────────────────
+  # All three services sit only on the internal tidepool-e2e-peers network.
+  # `dns:` points Docker's embedded resolver at CoreDNS for every name that is
+  # not a compose service, so a lookup outside `.test` gets NXDOMAIN instead
+  # of reaching a host or public resolver. The host reaches Lemmy's API only
+  # through handle-tls (127.0.0.1:8541).
   lemmy-postgres:
     image: postgres:16
+    profiles: [lemmy019]
     environment:
       POSTGRES_DB: lemmy
       POSTGRES_USER: lemmy
       POSTGRES_PASSWORD: lemmy
-    networks: [tidepool-e2e]
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U lemmy -d lemmy"]
       interval: 2s
@@ -1013,12 +1164,15 @@ services:
     # Lemmy refuses to boot without a pictrs URL configured; 0.5 is the
     # pairing for lemmy 0.19 (multi-arch, runs fine on arm64).
     image: asonix/pictrs:0.5
+    profiles: [lemmy019]
     environment:
       PICTRS__SERVER__API_KEY: e2e-pictrs-key
-    networks: [tidepool-e2e]
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
 
   lemmy:
     build: e2e/lemmy
+    profiles: [lemmy019]
     # Named so lemmy2 runs the same image: one Rust build serves both.
     image: tidepool-e2e-lemmy
     environment:
@@ -1030,9 +1184,8 @@ services:
       LEMMY_TEST_FAST_FEDERATION: "1"
     volumes:
       - ./e2e/lemmy/lemmy.hjson:/config/config.hjson:ro
-    ports:
-      - "127.0.0.1:${LEMMY_E2E_PORT:-8541}:80"
-    networks: [tidepool-e2e]
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
     depends_on:
       lemmy-postgres:
         condition: service_healthy
@@ -1050,17 +1203,21 @@ services:
   # Its users follow communities hosted on lemmy, so native content reaches
   # it through the community's Announce (the takedown e2e checks Delete and
   # Undo{Delete} arrive there too). Same build and image as lemmy; its own
-  # database and pictrs. Compose DNS names lemmy2, lemmy and coves-users
-  # (tidepool's alias) resolve both ways on the shared network; each
-  # instance's federation allowlist is set by the suite (setupLemmySite,
-  # lemmy2Admin).
+  # database and pictrs. Part of the lemmy019 profile and, like lemmy, only
+  # on the internal peers network with CoreDNS as its resolver; the host
+  # reaches its API through handle-tls (127.0.0.1:8542). Compose DNS names
+  # lemmy2, lemmy and coves-users (tidepool's alias) resolve both ways on
+  # the peers network; each instance's federation allowlist is set by the
+  # suite (setupLemmySite, lemmy2Admin).
   lemmy2-postgres:
     image: postgres:16
+    profiles: [lemmy019]
     environment:
       POSTGRES_DB: lemmy
       POSTGRES_USER: lemmy
       POSTGRES_PASSWORD: lemmy
-    networks: [tidepool-e2e]
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U lemmy -d lemmy"]
       interval: 2s
@@ -1069,9 +1226,11 @@ services:
 
   pictrs2:
     image: asonix/pictrs:0.5
+    profiles: [lemmy019]
     environment:
       PICTRS__SERVER__API_KEY: e2e-pictrs-key
-    networks: [tidepool-e2e]
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
     # A healthcheck keeps it out of the one-shot rule
     # (TestComposeOneShots_AwaitedToCompletionByDefaultService).
     healthcheck:
@@ -1083,6 +1242,7 @@ services:
   lemmy2:
     build: e2e/lemmy
     image: tidepool-e2e-lemmy
+    profiles: [lemmy019]
     hostname: lemmy2
     environment:
       RUST_LOG: "warn,lemmy_server=debug,lemmy_apub=debug,lemmy_federate=debug,activitypub_federation=debug"
@@ -1091,9 +1251,8 @@ services:
       LEMMY_TEST_FAST_FEDERATION: "1"
     volumes:
       - ./e2e/lemmy/lemmy2.hjson:/config/config.hjson:ro
-    ports:
-      - "127.0.0.1:${LEMMY2_E2E_PORT:-8542}:80"
-    networks: [tidepool-e2e]
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
     depends_on:
       lemmy2-postgres:
         condition: service_healthy
@@ -1105,6 +1264,573 @@ services:
       timeout: 5s
       retries: 60
       start_period: 60s
+
+  # ── Lemmy 1.0 peer (profile lemmy10) ───────────────────────────────────
+  # The lane `PEER=lemmy10 make e2e` selects. Like the lemmy019 services,
+  # all four sit only on the internal tidepool-e2e-peers network with
+  # CoreDNS as their resolver and publish no ports; the host reaches Lemmy
+  # 1.0's API through handle-tls (127.0.0.1:8543).
+  lemmy10-postgres:
+    image: postgres:16
+    profiles: [lemmy10]
+    environment:
+      POSTGRES_DB: lemmy
+      POSTGRES_USER: lemmy
+      POSTGRES_PASSWORD: lemmy
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U lemmy -d lemmy"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  pictrs10:
+    # 0.5 is the pairing in lemmy-1.0 docker/docker-compose.yml.
+    image: asonix/pictrs:0.5
+    profiles: [lemmy10]
+    environment:
+      PICTRS__SERVER__API_KEY: e2e-pictrs-key
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Every request lemmy10 sends the bridge goes through inbox-capture: its
+  # extra_hosts point tidepool and coves-users at inbox-capture's fixed
+  # address, and the proxy forwards to tidepool with Host, target and body
+  # unchanged, printing one JSON line per POST (e2e/inbox-capture/main.go).
+  # That is how the lane sees Lemmy 1.0's signature headers and exact bodies.
+  # Requests from the bridge to lemmy10 do not pass it.
+  lemmy10:
+    build: e2e/lemmy10
+    profiles: [lemmy10]
+    image: tidepool-e2e-lemmy10
+    environment:
+      RUST_LOG: "warn,lemmy_server=debug,lemmy_apub=debug,lemmy_federate=debug,activitypub_federation=debug"
+      RUST_BACKTRACE: "1"
+      LEMMY_CONFIG_LOCATION: /config/config.hjson
+      LEMMY_TEST_FAST_FEDERATION: "1"
+    volumes:
+      - ./e2e/lemmy10/lemmy10.hjson:/config/config.hjson:ro
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    extra_hosts:
+      - "tidepool:192.0.0.60"
+      - "coves-users:192.0.0.60"
+    depends_on:
+      lemmy10-postgres:
+        condition: service_healthy
+      pictrs10:
+        condition: service_healthy
+      inbox-capture:
+        condition: service_healthy
+    healthcheck:
+      # /api/v3/site (the v3 compat routes) answers once migrations and setup
+      # ran. A cold debug Lemmy 1.0 runs its whole migration history first.
+      test: ["CMD", "curl", "-sf", "http://localhost/api/v3/site"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+      start_period: 120s
+
+  # The fixed address is outside the network's dynamic ip_range
+  # (192.0.0.128/25), so no other container can take it first; extra_hosts
+  # needs an IP.
+  inbox-capture:
+    build: e2e/inbox-capture
+    profiles: [lemmy10]
+    environment:
+      UPSTREAM_URL: http://tidepool:80
+    networks:
+      tidepool-e2e-peers:
+        ipv4_address: 192.0.0.60
+    dns: [192.0.0.53]
+    depends_on:
+      tidepool:
+        condition: service_healthy
+    healthcheck:
+      # Through the proxy, so healthy means it reaches the bridge.
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost/healthz"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # ── PieFed peer (profile piefed) ───────────────────────────────────────
+  # The lane `PEER=piefed make e2e` selects: PieFed v1.8.8 built from source
+  # (e2e/piefed/Dockerfile). Like the other lanes' services, all three sit
+  # only on the internal tidepool-e2e-peers network with CoreDNS as their
+  # resolver and publish no ports. PieFed federates as https://piefed.test:
+  # handle-tls terminates that TLS (alias piefed.test on both networks) and
+  # proxies to piefed:5000; the host reaches the API at 127.0.0.1:8544.
+  piefed-postgres:
+    image: postgres:17
+    profiles: [piefed]
+    environment:
+      POSTGRES_DB: piefed
+      POSTGRES_USER: piefed
+      POSTGRES_PASSWORD: piefed
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U piefed -d piefed"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # 6.2 is upstream's pairing (piefed compose.yaml).
+  piefed-redis:
+    image: redis:6.2
+    profiles: [piefed]
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  piefed:
+    build: e2e/piefed
+    profiles: [piefed]
+    image: tidepool-e2e-piefed
+    environment:
+      FLASK_APP: pyfedi.py
+      # Debug mode is what the lane needs from PieFed: it turns off the block
+      # on fetching private addresses (piefed app/utils.py
+      # is_invalid_get_request_uri), sends federation inline instead of
+      # through celery (piefed app/activitypub/signature.py:85), and enables
+      # the alpha API (piefed app/api/alpha/routes.py:48). No celery worker
+      # runs.
+      FLASK_DEBUG: "1"
+      FLASK_ENV: development
+      SERVER_NAME: piefed.test
+      HTTP_PROTOCOL: https
+      SECRET_KEY: e2e-piefed-secret-key
+      DATABASE_URL: postgresql+psycopg2://piefed:piefed@piefed-postgres:5432/piefed
+      CACHE_TYPE: RedisCache
+      CACHE_REDIS_URL: redis://piefed-redis:6379/1
+      CELERY_BROKER_URL: redis://piefed-redis:6379/0
+      RESULT_BACKEND: redis://piefed-redis:6379/0
+      ENABLE_ALPHA_API: "true"
+      # The alpha API's own limits (community create 10/day, post create
+      # 3/minute: piefed app/api/alpha/routes.py:270, :658) would throttle
+      # the suite.
+      RATELIMIT_ENABLED: "false"
+      # PieFed writes its outcome of each incoming activity (success, failure
+      # or ignored, and why) to the activity_pub_log table only with this set
+      # (piefed config.py:84, app/activitypub/util.py:4012-4026); the
+      # PieFed-only scenarios read refusals there (e2e_piefed.py activity-log).
+      LOG_ACTIVITYPUB_TO_DB: "1"
+      # PieFed trusts handle-tls's local CA (fixtures.test, coves-appview.test
+      # and the bridge's https hosts): e2e/piefed/entrypoint.sh writes this
+      # bundle (system roots plus the handle-tls root) before the app is
+      # imported; SSL_CERT_FILE is read by Python's ssl defaults and HTTPX,
+      # REQUESTS_CA_BUNDLE by requests.
+      PIEFED_CA_BUNDLE: /home/python/handle-tls-ca-bundle.crt
+      SSL_CERT_FILE: /home/python/handle-tls-ca-bundle.crt
+      REQUESTS_CA_BUNDLE: /home/python/handle-tls-ca-bundle.crt
+    volumes:
+      - handle-tls-ca:/handle-tls-ca:ro
+    # Upstream's entrypoint.sh runs `flask populate_community_search`, which
+    # fetches a community list from the internet (piefed entrypoint.sh:8), so
+    # this command replaces it. `flask init-db` drops every table first
+    # (piefed app/cli.py:134), so it runs only when `e2e_piefed.py
+    # initialized` exits 3 (no Site row): a restarted container keeps its
+    # data, and any other failure of that check stops the container. init-db
+    # can return early having created nothing (piefed app/cli.py:111-128), so
+    # the check runs again after it and must pass. init-db creates no admin
+    # without a prompt, so e2e_piefed.py adds the lane's admin (username
+    # e2eadmin, password piefed-e2e-admin-pass; see e2e/piefed/e2e_piefed.py).
+    # init-db's block-list downloads get NXDOMAIN from CoreDNS, and a bare
+    # except swallows the error (piefed app/utils.py:1678-1698), so they are
+    # skipped. --no-reload: nothing edits the
+    # source in the container, and the reloader would double the processes.
+    # --no-debugger: FLASK_DEBUG=1 would otherwise serve Werkzeug's
+    # interactive debugger on an unhandled error.
+    command:
+      - sh
+      - -ec
+      - |
+        flask db upgrade
+        status=0
+        python /app/e2e_piefed.py initialized || status=$$?
+        case "$$status" in
+          0)
+            echo 'PieFed database already initialised; skipping flask init-db'
+            ;;
+          3)
+            flask init-db --interactive no
+            if ! python /app/e2e_piefed.py initialized; then
+              echo 'flask init-db did not initialise the PieFed database' >&2
+              exit 1
+            fi
+            ;;
+          *)
+            echo "e2e_piefed.py initialized failed (exit $$status); not running flask init-db" >&2
+            exit 1
+            ;;
+        esac
+        python /app/e2e_piefed.py admin
+        exec flask run -h 0.0.0.0 -p 5000 --no-reload --no-debugger
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    depends_on:
+      piefed-postgres:
+        condition: service_healthy
+      piefed-redis:
+        condition: service_healthy
+      # The CA bundle needs handle-tls's root.
+      handle-tls:
+        condition: service_healthy
+    healthcheck:
+      # Flask answers only for its SERVER_NAME, so the probe sends that Host.
+      test: ["CMD", "curl", "-sf", "-o", "/dev/null", "-H", "Host: piefed.test", "http://localhost:5000/api/alpha/site"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+      start_period: 120s
+
+  # ── PyLova peer (profile pylova) ───────────────────────────────────────
+  # The lane `PEER=pylova make e2e` selects: PyLova v0.3.0 (a fork of PieFed
+  # 1.7) built from source (e2e/pylova/Dockerfile). Like the other lanes'
+  # services, all three sit only on the internal tidepool-e2e-peers network
+  # with CoreDNS as their resolver and publish no ports. PyLova federates as
+  # https://pylova.test: handle-tls terminates that TLS (alias pylova.test on
+  # both networks) and proxies to pylova:5000; the host reaches the API at
+  # 127.0.0.1:8545.
+  # Upstream keeps the database in a ./pgdata bind mount (pylova
+  # compose.yaml:44); the lane keeps it in the named volume pylova-pgdata.
+  pylova-postgres:
+    image: postgres:17
+    profiles: [pylova]
+    environment:
+      POSTGRES_DB: pylova
+      POSTGRES_USER: pylova
+      POSTGRES_PASSWORD: pylova
+    volumes:
+      - pylova-pgdata:/var/lib/postgresql/data
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U pylova -d pylova"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # 6.2 is upstream's pairing (pylova compose.yaml).
+  pylova-redis:
+    image: redis:6.2
+    profiles: [pylova]
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  pylova:
+    # The context is e2e/ so the image copies the piefed lane's seeder script
+    # and entrypoint unchanged (see e2e/pylova/Dockerfile).
+    build:
+      context: e2e
+      dockerfile: pylova/Dockerfile
+    profiles: [pylova]
+    image: tidepool-e2e-pylova
+    environment:
+      FLASK_APP: pyfedi.py
+      # Debug mode, as on the piefed lane: Flask sets app.debug from
+      # FLASK_DEBUG alone (Flask 3 make_config), under gunicorn too, which
+      # turns off the block on fetching private addresses, sends federation
+      # inline instead of through celery and enables the alpha API. No celery
+      # worker runs. No FLASK_ENV: gunicorn serves the app, not the Flask
+      # development server.
+      FLASK_DEBUG: "1"
+      SERVER_NAME: pylova.test
+      HTTP_PROTOCOL: https
+      SECRET_KEY: e2e-pylova-secret-key
+      DATABASE_URL: postgresql+psycopg2://pylova:pylova@pylova-postgres:5432/pylova
+      CACHE_TYPE: RedisCache
+      CACHE_REDIS_URL: redis://pylova-redis:6379/1
+      CELERY_BROKER_URL: redis://pylova-redis:6379/0
+      RESULT_BACKEND: redis://pylova-redis:6379/0
+      ENABLE_ALPHA_API: "true"
+      # No RATELIMIT_ENABLED: PyLova has no such setting (pylova config.py).
+      # The served module e2e_wsgi.py switches its Flask-Limiter off instead.
+      # PyLova writes its outcome of each incoming activity to the
+      # activity_pub_log table only with this set (pylova config.py:78); the
+      # PyLova-only scenarios read it (e2e_piefed.py activity-log).
+      LOG_ACTIVITYPUB_TO_DB: "1"
+      # PyLova trusts handle-tls's local CA, as on the piefed lane:
+      # e2e/piefed/entrypoint.sh writes this bundle before the app is
+      # imported.
+      PIEFED_CA_BUNDLE: /home/python/handle-tls-ca-bundle.crt
+      SSL_CERT_FILE: /home/python/handle-tls-ca-bundle.crt
+      REQUESTS_CA_BUNDLE: /home/python/handle-tls-ca-bundle.crt
+    volumes:
+      - handle-tls-ca:/handle-tls-ca:ro
+    # Upstream's image starts through ENTRYPOINT ./entrypoint.sh, which
+    # ignores the command and runs `flask populate_community_search`, a fetch
+    # of a community list from the internet (pylova entrypoint.sh:9,
+    # app/cli.py:1066). The lane image's entrypoint is the e2e one already;
+    # it is set here as well so the service never depends on the image for
+    # that (guard: TestComposeNetwork_PiefedFamilySkipsCommunitySearchPopulation).
+    # The command is the piefed lane's database setup (see the piefed
+    # service): init-db only when `e2e_piefed.py initialized` exits 3, the
+    # check again after it, then the lane's admin (username e2eadmin,
+    # password piefed-e2e-admin-pass). init-db's two block-list downloads
+    # (pylova app/cli.py:158-169, app/utils.py:1448-1468) get NXDOMAIN from
+    # CoreDNS and a bare except swallows the error, so the block lists stay
+    # empty. gunicorn then serves e2e_wsgi:app
+    # with upstream's gunicorn.conf.py and --preload.
+    entrypoint: ["/sbin/tini", "--", "/app/e2e-entrypoint.sh"]
+    command:
+      - sh
+      - -ec
+      - |
+        flask db upgrade
+        status=0
+        python /app/e2e_piefed.py initialized || status=$$?
+        case "$$status" in
+          0)
+            echo 'PyLova database already initialised; skipping flask init-db'
+            ;;
+          3)
+            flask init-db --interactive no
+            if ! python /app/e2e_piefed.py initialized; then
+              echo 'flask init-db did not initialise the PyLova database' >&2
+              exit 1
+            fi
+            ;;
+          *)
+            echo "e2e_piefed.py initialized failed (exit $$status); not running flask init-db" >&2
+            exit 1
+            ;;
+        esac
+        python /app/e2e_piefed.py admin
+        exec gunicorn --config gunicorn.conf.py --preload e2e_wsgi:app
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    depends_on:
+      pylova-postgres:
+        condition: service_healthy
+      pylova-redis:
+        condition: service_healthy
+      # The CA bundle needs handle-tls's root.
+      handle-tls:
+        condition: service_healthy
+    healthcheck:
+      # Flask answers only for its SERVER_NAME, so the probe sends that Host.
+      test: ["CMD", "curl", "-sf", "-o", "/dev/null", "-H", "Host: pylova.test", "http://localhost:5000/api/alpha/site"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+      start_period: 120s
+
+  # ── Mbin peer (profile mbin, with the https bridge profile) ─────────────
+  # The lane `PEER=mbin make e2e` selects (COMPOSE_PROFILES=mbin,https,
+  # BRIDGE_E2E_SCHEME=https): Mbin 1.11.0 from the digest-pinned upstream
+  # image, its messenger workers, Postgres, Valkey, RabbitMQ and AMQProxy,
+  # upstream's own topology (mbin compose.yaml). Mbin accepts only https
+  # ActivityPub ids, so the bridge runs behind tidepool-tls (profile https).
+  # Every service sits only on the internal tidepool-e2e-peers network with
+  # CoreDNS as its upstream resolver and publishes no ports. Mbin federates as
+  # https://mbin.test: handle-tls terminates that TLS (alias mbin.test on both
+  # networks) and proxies to mbin:80 with Host mbin.test; the host reaches the
+  # API at 127.0.0.1:${MBIN_E2E_PORT:-8546}. Mbin's outbound HTTP client
+  # refuses private addresses (mbin src/Factory/WwwHttpClientFactory.php),
+  # which is why the peers network is 192.0.0.0/24 (see networks below).
+  # Upstream keeps the database in a ./storage/postgres bind mount (mbin
+  # compose.yaml); the lane keeps it in the named volume mbin-pgdata.
+  mbin-postgres:
+    image: postgres:18.1-trixie
+    profiles: [mbin]
+    environment:
+      POSTGRES_DB: mbin
+      POSTGRES_USER: mbin
+      POSTGRES_PASSWORD: mbin
+    # Postgres 18 keeps PGDATA under /var/lib/postgresql/18/docker, so the
+    # volume mounts the parent, as upstream's does.
+    volumes:
+      - mbin-pgdata:/var/lib/postgresql
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U mbin -d mbin"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Mbin's cache (actor, object and WebFinger lookups among it) and its
+  # session store, as upstream's valkey service.
+  mbin-valkey:
+    image: valkey/valkey:8.1-trixie
+    profiles: [mbin]
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Mbin's message broker: every federation step (inbox, outbox, deliver,
+  # resolve) is a messenger message on an AMQP transport (mbin
+  # config/packages/messenger.yaml).
+  mbin-rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    profiles: [mbin]
+    # A fixed node name: RabbitMQ names its node after the hostname.
+    hostname: mbin-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: mbin
+      RABBITMQ_DEFAULT_PASS: mbin
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 10s
+
+  # Upstream puts AMQProxy between Mbin and RabbitMQ (mbin compose.yaml) to
+  # pool the php workers' short-lived AMQP connections. Its image has no
+  # shell or client to probe with, so it has no healthcheck; mbin's own
+  # healthcheck goes through it only indirectly, and the messenger fails
+  # loudly if it cannot connect.
+  mbin-amqproxy:
+    image: cloudamqp/amqproxy:v3.0.1
+    profiles: [mbin]
+    command: ["amqp://mbin-rabbitmq:5672"]
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    depends_on:
+      mbin-rabbitmq:
+        condition: service_healthy
+
+  # Mbin's php app (FrankenPHP). Its image runs as root until upstream's
+  # docker-entrypoint clears the cache, migrates the database and drops to
+  # MBIN_USER with gosu. The lane's wrapper (e2e/mbin/entrypoint.sh) first
+  # installs handle-tls's root into the system trust store, which Mbin's curl
+  # HTTP client reads, then execs upstream's entrypoint with the command
+  # unchanged. Settings are environment variables, which take precedence over
+  # the image's compiled .env.local.php.
+  mbin:
+    image: ghcr.io/mbinorg/mbin@sha256:52d3f0ec16f631352d681c457705e7a78c447097da1357fd921b1cc8b3cbdcfc
+    profiles: [mbin]
+    entrypoint: ["sh", "/e2e-mbin/entrypoint.sh"]
+    command: ["frankenphp", "run", "--config", "/etc/caddy/Caddyfile"]
+    environment: &mbin-environment
+      APP_ENV: prod
+      APP_SECRET: e2e-mbin-app-secret-0123456789abcdef
+      MBIN_USER: "1000:1000"
+      # Plain http on :80 for any Host: handle-tls terminates TLS in front.
+      SERVER_NAME: ":80"
+      # handle-tls's address on the peers network (dynamic, inside
+      # 192.0.0.0/24): Symfony then takes the scheme from X-Forwarded-Proto,
+      # so ids minted in web requests are https://mbin.test (mbin
+      # config/packages/framework.yaml:7-14). The Host stays mbin.test because
+      # X-Forwarded-Host is not a trusted header there.
+      TRUSTED_PROXIES: 192.0.0.0/24
+      KBIN_DOMAIN: mbin.test
+      KBIN_TITLE: Mbin e2e
+      KBIN_DEFAULT_LANG: en
+      KBIN_FEDERATION_ENABLED: "true"
+      KBIN_CONTACT_EMAIL: contact@mbin.test
+      KBIN_SENDER_EMAIL: noreply@mbin.test
+      KBIN_JS_ENABLED: "true"
+      KBIN_REGISTRATIONS_ENABLED: "true"
+      KBIN_API_ITEMS_PER_PAGE: "25"
+      KBIN_STORAGE_URL: https://mbin.test/media
+      KBIN_META_TITLE: Mbin e2e
+      KBIN_META_DESCRIPTION: Tidepool e2e peer
+      KBIN_META_KEYWORDS: e2e
+      KBIN_HEADER_LOGO: "false"
+      KBIN_FEDERATION_PAGE_ENABLED: "true"
+      KBIN_CAPTCHA_ENABLED: "false"
+      # The suite creates its bots' OAuth clients without an admin token.
+      KBIN_ADMIN_ONLY_OAUTH_CLIENTS: "false"
+      MBIN_NEW_USERS_NEED_APPROVAL: "false"
+      MBIN_USE_FEDERATION_ALLOW_LIST: "false"
+      MBIN_DOWNVOTES_MODE: enabled
+      # Warnings flush Monolog's buffer too, so federation failures reach
+      # the log.
+      PHP_LOG_LEVEL: warning
+      DATABASE_URL: postgresql://mbin:mbin@mbin-postgres:5432/mbin?serverVersion=18&charset=utf8
+      REDIS_DNS: redis://mbin-valkey:6379
+      MESSENGER_TRANSPORT_DSN: amqp://mbin:mbin@mbin-amqproxy:5673/%2f/messages
+      MAILER_DSN: null://null
+      MERCURE_URL: http://mbin/.well-known/mercure
+      MERCURE_PUBLIC_URL: https://mbin.test/.well-known/mercure
+      MERCURE_JWT_SECRET: e2e-mbin-mercure-jwt-secret-0123456789abcdef
+      MERCURE_PUBLISHER_JWT_KEY: e2e-mbin-mercure-jwt-secret-0123456789abcdef
+      MERCURE_SUBSCRIBER_JWT_KEY: e2e-mbin-mercure-jwt-secret-0123456789abcdef
+      # The image's FrankenPHP Mercure module refuses upstream's Caddyfile
+      # (publisher_jwt and subscriber_jwt keys) unless compatibility mode is
+      # named: without this the php app exits at startup.
+      MERCURE_EXTRA_DIRECTIVES: protocol_version_compatibility 8
+      CORS_ALLOW_ORIGIN: ^https?://(mbin\.test|127\.0\.0\.1)(:[0-9]+)?$$
+      LOCK_DSN: flock
+      # The unencrypted test key pair the image ships for Mbin's own test
+      # suite (mbin .env.test): the lane's tokens need no secrecy.
+      OAUTH_PRIVATE_KEY: "%kernel.project_dir%/config/oauth2/tests/private.pem"
+      OAUTH_PUBLIC_KEY: "%kernel.project_dir%/config/oauth2/tests/public.pem"
+      OAUTH_PASSPHRASE: e2e-mbin-oauth-passphrase
+      OAUTH_ENCRYPTION_KEY: MF3Sks6dIHhMvk1SALv68e8LydunZopLennBuF9jALk=
+    volumes: &mbin-volumes
+      - handle-tls-ca:/handle-tls-ca:ro
+      - ./e2e/mbin:/e2e-mbin:ro
+      # The lane's rate limits (why: the top of the file).
+      - ./e2e/mbin/rate_limiter.yaml:/app/config/packages/rate_limiter.yaml:ro
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    depends_on:
+      mbin-postgres:
+        condition: service_healthy
+      mbin-valkey:
+        condition: service_healthy
+      mbin-amqproxy:
+        condition: service_started
+      # The trust store needs handle-tls's root.
+      handle-tls:
+        condition: service_healthy
+    healthcheck:
+      # Healthy once migrated and serving (mbin's nodeinfo answers JSON).
+      # Mbin refuses any Host but KBIN_DOMAIN (mbin
+      # src/EventSubscriber/RouterContextHostSubscriber.php:55-70).
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "-H", "Host: mbin.test", "-H", "Accept: application/json", "http://localhost/nodeinfo/2.1"]
+      interval: 2s
+      timeout: 5s
+      retries: 90
+      start_period: 60s
+
+  # Mbin's messenger workers: one consumer over every transport, upstream's
+  # command (mbin compose.yaml:35) without the hourly time limit. It runs
+  # upstream's entrypoint too (cache clear and migrations), so it waits for
+  # mbin to be healthy rather than racing its migrations.
+  mbin-messenger:
+    image: ghcr.io/mbinorg/mbin@sha256:52d3f0ec16f631352d681c457705e7a78c447097da1357fd921b1cc8b3cbdcfc
+    profiles: [mbin]
+    entrypoint: ["sh", "/e2e-mbin/entrypoint.sh"]
+    command: ["bin/console", "messenger:consume", "scheduler_default", "old", "async", "async_slow", "outbox", "deliver", "inbox", "resolve", "receive", "failed"]
+    environment: *mbin-environment
+    volumes: *mbin-volumes
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    depends_on:
+      mbin:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "ps aux | grep -q 'messenger[:]consume'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
 
 networks:
   tidepool-e2e:
@@ -1119,10 +1845,43 @@ networks:
       config:
         - subnet: 10.231.53.0/24
           ip_range: 10.231.53.128/25
+  # The peers' network: internal, so its containers get no default route and
+  # cannot reach the public internet. Only tidepool, handle-tls, dns and relay
+  # (whose namespace serves the Coves AppView image proxy) span both networks.
+  #
+  # Subnet choice: Mbin fetches through symfony/http-client's
+  # NoPrivateNetworkHttpClient (wrapped by its WwwHttpClientFactory), which
+  # refuses addresses in symfony/http-foundation v8.1.8
+  # IpUtils::PRIVATE_SUBNETS. Read from vendor/ in
+  # ghcr.io/mbinorg/mbin@sha256:52d3f0ec16f631352d681c457705e7a78c447097da1357fd921b1cc8b3cbdcfc
+  # (the v1.11.0 image, labelled 9597a5d; docs/E2E.md) via docker create +
+  # docker cp, never executed. Its IPv4
+  # entries: 127/8, 10/8, 192.168/16, 192.0.2/24, 198.51.100/24,
+  # 203.0.113/24, 172.16/12, 169.254/16, 198.18/15, 0/8, 240/4, 100.64/10.
+  # 192.0.0.0/24 is outside all of them, and IANA lists it special-purpose
+  # "not globally reachable", so a host route to it shadows nothing public.
+  # Dynamic addresses come only from .128/25, leaving .53 (dns) and the
+  # gateway .126 free.
+  tidepool-e2e-peers:
+    driver: bridge
+    name: tidepool-e2e-peers
+    internal: true
+    ipam:
+      config:
+        - subnet: 192.0.0.0/24
+          ip_range: 192.0.0.128/25
+          gateway: 192.0.0.126
 
 volumes:
-  # handle-tls's local CA root, shared read-only with the bridge.
+  # handle-tls's local CA root, shared read-only with the bridge, the relay,
+  # the reference PDS and coves-appview.
   handle-tls-ca:
+  # handle-tls's local CA (Caddy's pki directory), shared with tidepool-tls so
+  # both sign with one root. `make e2e` / `make e2e-down` remove it with -v
+  # only when the teardown runs with the same COMPOSE_PROFILES that started
+  # the stack (including `https`); otherwise tidepool-tls keeps running and
+  # holds the volume.
+  handle-tls-pki:
   # The reference PDS's repos, blobs and account database (why it must exist
   # at all: see the `pds` service's volumes). Named rather than anonymous so
   # the native account survives a `docker compose up` that recreates the
@@ -1136,3 +1895,10 @@ volumes:
   # read by coves-appview as MODERATION_ADMINS. Rewritten on every bootstrap
   # run, so a stale DID from an earlier stack never survives into this one.
   coves-admin:
+  # The pylova lane's database (PyLova's own compose bind-mounts ./pgdata
+  # instead). `make e2e` / `make e2e-down` remove it with -v.
+  pylova-pgdata:
+  # The mbin lane's database (Mbin's own compose bind-mounts
+  # ./storage/postgres instead). `make e2e` / `make e2e-down` remove it with
+  # -v.
+  mbin-pgdata:

@@ -104,6 +104,9 @@ func awaitMintRefusalBefore(t *testing.T, db *sql.DB, activityID string, deadlin
 // pauses the rename and an unrelated mint together, because both spend the
 // one PLC write budget. Both finish after the pause.
 func TestPLCBudget_RateLimitPausesMintsAndRenames(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	// An absent fixture fails here, before any stack setup.
 	_, err := readPLCFixturePosts()
 	require.NoError(t, err)
@@ -118,9 +121,9 @@ func TestPLCBudget_RateLimitPausesMintsAndRenames(t *testing.T) {
 	var dids []string
 	for range 2 {
 		username := h.uniqueName(t, "pbusr")
-		user := h.registerUser(t, username)
-		user.createPost(t, community.ID, "PLC budget "+username, "mint user repo")
-		handle := bridgedHandle(username)
+		user := h.peer.RegisterUser(t, username)
+		user.CreatePost(t, community.ID, "PLC budget "+username, "mint user repo")
+		handle := h.peer.BridgedHandle(username)
 		var did string
 		require.Eventually(t, func() bool {
 			result, err := h.bridgeXRPC("/xrpc/com.atproto.identity.resolveHandle", url.Values{"handle": {handle}})
@@ -143,7 +146,7 @@ func TestPLCBudget_RateLimitPausesMintsAndRenames(t *testing.T) {
 		h.prepareOldFormatActor(t, actor.did)
 	}
 	newAuthorName := h.uniqueName(t, "pbnew")
-	newAuthor := h.registerUser(t, newAuthorName)
+	newAuthor := h.peer.RegisterUser(t, newAuthorName)
 
 	var lastInboxEvent int64
 	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT COALESCE(MAX(id), 0) FROM inbox_events`).Scan(&lastInboxEvent))
@@ -182,7 +185,7 @@ func TestPLCBudget_RateLimitPausesMintsAndRenames(t *testing.T) {
 	pauseEnd := limited.At.Add(plcBudgetPause)
 
 	title := "PLC budget new author " + newAuthorName
-	post := newAuthor.createPost(t, community.ID, title, "posted during the pause")
+	post := newAuthor.CreatePost(t, community.ID, title, "posted during the pause")
 	event := awaitInboxEventNaming(t, db, post.APID, lastInboxEvent)
 	// The fixture runs on this host, so the local clock can read its times.
 	awaitMintRefusalBefore(t, db, event.activityID, pauseEnd)

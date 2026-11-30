@@ -184,6 +184,34 @@ func mappingThreadRootATURI(collection string, record map[string]any, stored str
 	return "at://" + did + "/" + rootCollection + "/" + rkey
 }
 
+// mappingParentATURI is what a record being committed replies to, for its
+// mapping's parent_at_uri column (migration 076): a COMMENT's reply.parent,
+// read off the record actually committed. Posts have none.
+func mappingParentATURI(collection string, record map[string]any) string {
+	if collection != CollectionComment {
+		return ""
+	}
+	return ReplyParentATURI(record)
+}
+
+// ReplyParentATURI is a comment record's reply.parent strongRef uri, or ""
+// when the record names no well-formed at-uri parent.
+func ReplyParentATURI(record map[string]any) string {
+	reply, ok := record["reply"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	parent, ok := reply["parent"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	uri, _ := parent["uri"].(string)
+	if !strings.HasPrefix(uri, "at://") {
+		return ""
+	}
+	return uri
+}
+
 // commentThreadCommunityDID recovers a comment's community from its thread
 // root. Which era the root belongs to decides how: a legacy root's repo IS the
 // community, a postv2 root only NAMES one, so the root's own record has to be

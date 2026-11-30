@@ -103,9 +103,9 @@ type unreachableHostCache struct {
 
 // WithUnreachableHostCache returns ctx carrying a fresh per-walk
 // unreachable-host cache. Object fetches (FetchObject, FetchActor,
-// FetchActorSameAuthorityReportingHostGone, FetchCollection and its pages)
-// made with the returned ctx, or one derived
-// from it, record connection-level host-gone verdicts (DNS, connect timeout,
+// FetchActorSameAuthorityReportingHostGone, FetchCollection,
+// FetchCollectionSameAuthority and their pages) made with the returned ctx,
+// or one derived from it, record connection-level host-gone verdicts (DNS, connect timeout,
 // refused, reset, no route, TLS) and answer later fetches to that host from
 // the cache, without network or rate-limiter work, with the same verdict
 // wrapping ErrCachedHostVerdict. Any successful response from the host
@@ -298,6 +298,24 @@ func (e AccessRefusedError) Error() string {
 
 // Unwrap returns the not-found error a refusal maps to.
 func (e AccessRefusedError) Unwrap() error { return errors.NewNotFoundError("ap_object", e.URL) }
+
+// GoneError is an object fetch the origin answered 410 Gone, whatever the
+// body. It unwraps to a tombstoned error, so errors.IsTombstoned holds for it
+// as it always has, and lets a caller tell a 410 from a 200 whose body is a
+// Tombstone (a plain TombstonedError): the vote origin verifier counts any
+// 410 as a missing vote activity but a 200 Tombstone body as an undone one.
+type GoneError struct {
+	URL string
+}
+
+// Error keeps the tombstoned error's text, which handle-migration logs
+// and their tests match on.
+func (e GoneError) Error() string {
+	return fmt.Sprintf("ap: GET %s: gone (status 410): %v", e.URL, e.Unwrap())
+}
+
+// Unwrap returns the tombstoned error a 410 maps to.
+func (e GoneError) Unwrap() error { return errors.NewTombstonedError("ap_object", e.URL) }
 
 // httpErrorBodyLimit bounds how much of the body Error() shows, so a peer's
 // HTML error page does not flood the logs.
@@ -539,10 +557,12 @@ func guardedTransport(base http.RoundTripper, guard *egressGuard) http.RoundTrip
 //   - 404 (and 401/403, which secure-mode instances return for objects we
 //     cannot see) → errors.IsNotFound; a 401/403 is an AccessRefusedError
 //     carrying its status;
-//   - 410 Gone → errors.IsTombstoned — the object was deleted upstream, the
-//     caller must treat it as a tombstone, never re-fetch;
+//   - 410 Gone → errors.IsTombstoned, as a GoneError — the object was
+//     deleted upstream, the caller must treat it as a tombstone, never
+//     re-fetch;
 //   - a 200 whose body is a Tombstone object → errors.IsTombstoned (Lemmy
-//     serves Tombstones with 410, Mastodon with 404, others with 200);
+//     serves Tombstones with 410, Mastodon with 404, others with 200), not
+//     a GoneError;
 //   - the IRI's own host unreachable → errors.IsHostGone, with
 //     errors.HostGoneReason naming the class: NXDOMAIN on the first hop
 //     (dns_not_found, not retried; temporary DNS failures and NXDOMAIN of a
@@ -559,8 +579,9 @@ func guardedTransport(base http.RoundTripper, guard *egressGuard) http.RoundTrip
 //     errors.IsValidation (deterministic, so terminal: never re-fetch);
 //   - the IsHostGone cases apply to FetchObject, FetchActor,
 //     FetchActorSameAuthorityReportingHostGone (every case but
-//     parked_redirect, whose off-host hop it refuses) and FetchCollection
-//     (its pages go through FetchObject) only, not to the other
+//     parked_redirect, whose off-host hop it refuses), FetchCollection
+//     (its pages go through FetchObject) and FetchCollectionSameAuthority
+//     (as FetchActorSameAuthorityReportingHostGone) only, not to the other
 //     pinned-authority fetches or WebFinger. They are not IsNotFound. Backfill
 //     decides whether a gone host is a skip, and the inbox queue defers the
 //     event's content;
@@ -574,6 +595,14 @@ func (c *Client) FetchObject(ctx context.Context, iri string) (*Object, error) {
 // fetchObject is FetchObject parameterized by fetch mode (status mapping and
 // redirect policy — see fetchMode).
 func (c *Client) fetchObject(ctx context.Context, iri string, mode fetchMode) (*Object, error) {
+	obj, _, err := c.fetchObjectWithBody(ctx, iri, mode)
+	return obj, err
+}
+
+// fetchObjectWithBody is fetchObject that also returns the raw response body,
+// for callers that must decide on what was on the wire rather than on the
+// decoded Object (FetchCollection's empty-document check).
+func (c *Client) fetchObjectWithBody(ctx context.Context, iri string, mode fetchMode) (*Object, []byte, error) {
 	var cache *unreachableHostCache
 	if mode.reportsHostGone() && iriOnDefaultPort(iri) {
 		// A verdict is about the host's default port: a fetch on another
@@ -582,23 +611,23 @@ func (c *Client) fetchObject(ctx context.Context, iri string, mode fetchMode) (*
 	}
 	if host, ok := HostKey(iri); ok {
 		if verdict, cached := cache.lookup(host); cached {
-			return nil, fmt.Errorf("ap: GET %s: %w: %w", iri, verdict, ErrCachedHostVerdict)
+			return nil, nil, fmt.Errorf("ap: GET %s: %w: %w", iri, verdict, ErrCachedHostVerdict)
 		}
 	}
 	body, err := c.getDedupedMode(ctx, iri, mode)
 	if err != nil {
 		cache.record(err)
-		return nil, err
+		return nil, nil, err
 	}
 	cache.drop(iri)
 	obj, err := ParseObject(body)
 	if err != nil {
-		return nil, fmt.Errorf("ap: fetch %s: %w", iri, err)
+		return nil, nil, fmt.Errorf("ap: fetch %s: %w", iri, err)
 	}
 	if obj.IsTombstone() {
-		return nil, errors.NewTombstonedError("ap_object", iri)
+		return nil, nil, errors.NewTombstonedError("ap_object", iri)
 	}
-	return obj, nil
+	return obj, body, nil
 }
 
 // FetchObjectSameAuthority is FetchObject with the redirect authority pinned
@@ -678,9 +707,46 @@ func (c *Client) fetchActor(ctx context.Context, iri string, mode fetchMode) (*O
 // pages, when next is absent, or when visit returns an error (ErrStop stops
 // silently; anything else propagates).
 func (c *Client) FetchCollection(ctx context.Context, iri string, visit func(*Object) error) error {
-	coll, err := c.FetchObject(ctx, iri)
+	return c.fetchCollection(ctx, iri, fetchModeObject, visit)
+}
+
+// FetchCollectionSameAuthority is FetchCollection bound to iri's authority,
+// for a collection whose items are an authorization statement by that origin
+// (the materializer's read of a Group's moderators collection). Every request
+// (the collection, a first page named by IRI, each next page) uses the
+// pinned-authority redirect policy, a first or next page IRI off iri's
+// scheme+host fails the walk before it is requested, and the collection
+// document must name iri as its id. Each of these refusals is
+// errors.IsValidation. Host-gone failures on iri's host are classified and
+// cached as in FetchActorSameAuthorityReportingHostGone.
+func (c *Client) FetchCollectionSameAuthority(ctx context.Context, iri string, visit func(*Object) error) error {
+	return c.fetchCollection(ctx, iri, fetchModeActorPinnedAuthority, visit)
+}
+
+// fetchCollection is FetchCollection parameterized by fetch mode. A mode that
+// pins the authority also binds the collection id and every page IRI to iri.
+func (c *Client) fetchCollection(ctx context.Context, iri string, mode fetchMode, visit func(*Object) error) error {
+	coll, body, err := c.fetchObjectWithBody(ctx, iri, mode)
 	if err != nil {
 		return err
+	}
+	if mode.pinsAuthority() && coll.ID != iri {
+		return errors.NewValidationError("collection",
+			fmt.Sprintf("collection document at %s names another id %q", iri, coll.ID))
+	}
+	// An entirely empty document is an empty collection: Mbin's magazine
+	// outbox always answers `{}` (MagazineOutboxController.php:15-18). This is
+	// decided on the wire, not on the decoded Object: only a JSON object with
+	// no key at all qualifies. A typeless document with any key, including
+	// ones that decode to the zero Object (`{"totalItems":0}`, or keys Object
+	// does not model such as a JSON error `{"error":"..."}` served with 200),
+	// still fails the collection-type check below.
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(body, &keys); err != nil {
+		return fmt.Errorf("ap: fetch %s: decode collection keys: %w", iri, err)
+	}
+	if len(keys) == 0 {
+		return nil
 	}
 	if !coll.IsCollection() {
 		return errors.NewValidationError("collection",
@@ -735,8 +801,12 @@ func (c *Client) FetchCollection(ctx context.Context, iri string, visit func(*Ob
 			return &CollectionTruncatedError{Pages: pageCount, Next: nextIRI}
 		}
 		seen[nextIRI] = true
+		if mode.pinsAuthority() && !sameAuthority(nextIRI, iri) {
+			return errors.NewValidationError("collection",
+				fmt.Sprintf("collection page %s is not on the authority of %s", nextIRI, iri))
+		}
 
-		page, err = c.FetchObject(ctx, nextIRI)
+		page, err = c.fetchObject(ctx, nextIRI, mode)
 		if err != nil {
 			return fmt.Errorf("ap: fetch collection page %s: %w", nextIRI, err)
 		}
@@ -900,11 +970,11 @@ func (c *Client) SendActivity(ctx context.Context, inboxURL string, activity any
 //
 // Unlike SendActivity, this is a SINGLE POST with no internal retry loop: the
 // task-15 Worker owns retry, backoff and the poison/attempt-cap policy, and it
-// needs to see each response to classify it (Lemmy's duplicate-activity 400 is
-// a SUCCESS, a 404 triggers inbox re-resolution). A non-2xx response is
+// needs to see each response to classify it (Lemmy's activity-dedupe 400 can
+// be a SUCCESS, a 404 triggers inbox re-resolution). A non-2xx response is
 // returned as an HTTPError carrying the status AND a bounded body excerpt, so
-// the worker can read Lemmy's "already received" body; a transport failure is
-// any other error.
+// the worker can read Lemmy's dedupe body; a transport failure is any other
+// error.
 func (c *Client) SendActivityAs(ctx context.Context, signer *Signer, inboxURL string, activity any) error {
 	if signer == nil {
 		return errors.NewValidationError("signer", "SendActivityAs requires a per-actor Signer")
@@ -1194,7 +1264,8 @@ const (
 	fetchModeObjectPinnedAuthority
 	// fetchModeActorPinnedAuthority is fetchModeObjectPinnedAuthority that
 	// also classifies host-gone failures and uses the unreachable-host cache
-	// like fetchModeObject (see FetchActorSameAuthorityReportingHostGone).
+	// like fetchModeObject (see FetchActorSameAuthorityReportingHostGone and
+	// FetchCollectionSameAuthority).
 	fetchModeActorPinnedAuthority
 )
 
@@ -1409,7 +1480,7 @@ func (c *Client) getOnce(ctx context.Context, iri string, mode fetchMode) (body 
 			// 410 Gone is how Lemmy serves deleted objects (with a Tombstone
 			// body). Surface tombstone semantics so the materializer maps it
 			// to "drop, never re-fetch".
-			return nil, false, errors.NewTombstonedError("ap_object", iri)
+			return nil, false, GoneError{URL: iri}
 		case resp.StatusCode == http.StatusNotFound:
 			return nil, false, errors.NewNotFoundError("ap_object", iri)
 		case resp.StatusCode == http.StatusUnauthorized,

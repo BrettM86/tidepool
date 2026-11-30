@@ -383,9 +383,9 @@ func (history *bridgedBanHistory) apply(event *store.InboxEvent, recorded *recor
 		// Whether this Undo is stale depends on the ban nobody can read.
 		return
 	}
-	if standing := history.standing; standing != nil && banInForce(standing.expiresAt, event.ReceivedAt) &&
-		(standing.expiresAt == nil || standing.expiresAt.After(*expiresAt)) {
-		return // stale: the standing ban outlives the one this Undo reverses
+	if standing := history.standing; standing != nil &&
+		staleBanUndo(*expiresAt, standing.expiresAt, standing.createdAt, event.ReceivedAt) {
+		return // stale: the standing ban is not the one this Undo reverses
 	}
 	history.standing = nil
 }

@@ -1,0 +1,25 @@
+{
+  "actor": "https://lemmy019.test/c/tech",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000042",
+    "type": "Like",
+    "actor": "https://mbin.test/u/alice",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://mbin.test/u/alice/followers",
+      "https://lemmy019.test/c/tech"
+    ],
+    "object": "https://lemmy019.test/post/1",
+    "audience": "https://lemmy019.test/c/tech"
+  },
+  "cc": [
+    "https://lemmy019.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy019.test/activities/announce/like/5b0e1c2e-0000-4000-8000-000000000104"
+}

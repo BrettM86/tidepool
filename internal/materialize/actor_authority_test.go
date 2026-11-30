@@ -39,6 +39,10 @@ func (f *pinnedActorFetcher) FetchMedia(context.Context, string, int64) ([]byte,
 	return nil, "", stderrors.New("FetchMedia is not part of this test")
 }
 
+func (f *pinnedActorFetcher) FetchCollectionSameAuthority(context.Context, string, func(*ap.Object) error) error {
+	return stderrors.New("FetchCollectionSameAuthority is not part of this test")
+}
+
 // TestActorDocFetchesWithPinnedAuthority: the actor document the materializer
 // stores is fetched with the redirect authority pinned to the actor IRI, and
 // the permissive FetchActor is never consulted. A redirect off the actor's

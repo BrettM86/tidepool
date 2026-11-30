@@ -5,6 +5,7 @@ import (
 	"expvar"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"tidepool/internal/ap"
@@ -56,6 +57,9 @@ type Materializer interface {
 	// EnsureCommunityWithDocument is EnsureCommunity with a Group document the
 	// caller fetched itself by groupIRI.
 	EnsureCommunityWithDocument(ctx context.Context, groupIRI string, group *ap.Object) (*store.Community, error)
+	// CommunityModerators fetches the Group at groupIRI fresh and returns the
+	// actor IRIs of its moderators collection.
+	CommunityModerators(ctx context.Context, groupIRI string) ([]string, error)
 }
 
 // Fetcher is the slice of *ap.Client the dispatcher uses to re-fetch
@@ -107,6 +111,10 @@ type HandlerOptions struct {
 	Records      RecordGetter
 	Votes        VoteAggregator
 	Backfill     Backfiller
+	// Instances is the stored nodeinfo discovery per host. The handler reads a
+	// community host's software name from it (never runs discovery) to decide
+	// whether a summary-less Undo{Delete} lifts a moderator removal.
+	Instances store.InstanceDiscovery
 	// Bans is the community-ban store an announced Block is recorded in (task
 	// 17c-3). Optional in the same wiring sense as Moderation: nil takes the ban
 	// view of Communities, which the postgres communities store provides.
@@ -140,6 +148,7 @@ type Handler struct {
 	records     RecordGetter
 	votes       VoteAggregator
 	backfill    Backfiller
+	instances   store.InstanceDiscovery
 	moderation  store.ObjectModeration
 	bans        store.CommunityBans
 	authorMod   AuthorModerator
@@ -183,6 +192,9 @@ func NewHandler(opts HandlerOptions) (*Handler, error) {
 	}
 	if opts.Votes == nil {
 		return nil, errors.NewValidationError("votes", "must not be nil")
+	}
+	if opts.Instances == nil {
+		return nil, errors.NewValidationError("instances", "must not be nil")
 	}
 	// REQUIRED, exactly as votes.NewAggregator requires its voter probe. The
 	// same guard cannot be mandatory on one path and optional on another: a
@@ -244,6 +256,7 @@ func NewHandler(opts HandlerOptions) (*Handler, error) {
 		records:         opts.Records,
 		votes:           opts.Votes,
 		backfill:        opts.Backfill,
+		instances:       opts.Instances,
 		moderation:      moderation,
 		bans:            bans,
 		authorMod:       authorMod,
@@ -383,10 +396,12 @@ func (h *Handler) dropBareContent(activity, obj *ap.Object, signer, reason strin
 // Delete|Undo|Like|Dislike|...} from a community we follow. receivedAt is when
 // the inbox received it, the ban time of a Block that carries no `published`.
 func (h *Handler) handleAnnounce(ctx context.Context, announce *ap.Object, signer string, receivedAt time.Time) error {
-	// Only communities the bridge subscribed to may push content. pending is
-	// accepted too: Lemmy can start announcing before we processed its
-	// Accept (both arrive on the same ordering key, but a re-delivered
-	// Announce may overtake).
+	// Only communities the bridge subscribed to may push content. pending and
+	// gave_up are admitted too, and the Announce itself accepts their Follow
+	// (see below): a Lemmy 1.0 Unlisted community records our Follow as
+	// Accepted and never sends an Accept (lemmy-1.0
+	// crates/apub/activities/src/following/follow.rs:124-136), so its first
+	// Announce is the only acceptance that arrives.
 	community, err := h.communities.GetByAPGroupID(ctx, signer)
 	if errors.IsNotFound(err) {
 		return skip(announce.ID, "announce from actor we do not follow: "+signer)
@@ -394,13 +409,39 @@ func (h *Handler) handleAnnounce(ctx context.Context, announce *ap.Object, signe
 	if err != nil {
 		return fmt.Errorf("ingest: look up announcing community %s: %w", signer, err)
 	}
-	if community.FollowState == store.FollowStateNone {
+	// A rejected community refused our Follow, so it is unfollowed too. A
+	// gave_up one still has its final Follow outstanding (a late Accept
+	// recovers it), so it is gated like pending.
+	if community.FollowState == store.FollowStateNone || community.FollowState == store.FollowStateRejected {
 		return skip(announce.ID, "announce from unfollowed community "+signer)
 	}
 
 	inner := announce.Object
 	if inner == nil || (inner.ID == "" && inner.Type == "") {
 		return errors.NewValidationError("announce", "announce carries no object")
+	}
+	// The community was looked up by the verified signer, so this keys on the
+	// Group that delivered the Announce, never on the inner content's
+	// audience. It runs before echo suppression and materializing: the Group
+	// announcing anything at all is the acceptance, whatever the content.
+	// A community that manually approves followers (a Lemmy 1.0 Private one)
+	// Announces before a moderator approves our Follow, so the store refuses
+	// it, as it refuses an Announce received before the Follow was sent.
+	if community.FollowState == store.FollowStatePending || community.FollowState == store.FollowStateGaveUp {
+		accepted, err := h.communities.AcceptFollowByAnnounce(ctx, signer, receivedAt)
+		if err != nil {
+			return fmt.Errorf("ingest: mark follow accepted by announce for %s: %w", signer, err)
+		}
+		if accepted {
+			h.logger.Info("community follow accepted", "community", signer, "via", "announce", "activity", announce.ID)
+			if h.backfill != nil {
+				community.FollowState = store.FollowStateAccepted
+				h.backfill.TriggerAsync(community, false)
+			}
+		} else {
+			h.logger.Debug("announce did not accept community follow",
+				"community", signer, "state", community.FollowState, "activity", announce.ID)
+		}
 	}
 	// Echo suppression on the RAW envelope, BEFORE anything is dereferenced.
 	// The community fans our own activities straight back at us, and a bare
@@ -611,6 +652,7 @@ func (h *Handler) materializeContent(ctx context.Context, obj *ap.Object, signer
 			"announced object names community %s but was announced by %s", objCommunity, announcer))
 	}
 
+	markRoot := false
 	switch obj.Type {
 	case ap.TypePage, ap.TypeArticle:
 		if isUpdate {
@@ -623,6 +665,7 @@ func (h *Handler) materializeContent(ctx context.Context, obj *ap.Object, signer
 			_, err = h.mat.HandleUpdate(ctx, obj, announcer)
 		} else {
 			_, err = h.mat.MaterializeComment(ctx, obj, announcer)
+			markRoot = err == nil
 		}
 	default:
 		return skip(obj.ID, "unsupported content type "+obj.Type)
@@ -632,11 +675,63 @@ func (h *Handler) materializeContent(ctx context.Context, obj *ap.Object, signer
 	}
 	// Only the community's own Announce makes an object count toward the
 	// delegation bar. The mark goes on after the object is mapped and on the
-	// announced object alone, never its fetched ancestors. An object first
-	// mapped as a fetched ancestor is re-materialized here as a no-op when its
-	// community announces it, and gets the mark then.
+	// announced object, not its fetched ancestors. An object first mapped as
+	// a fetched ancestor is re-materialized here as a no-op when its
+	// community announces it, and gets the mark then. The one exception is
+	// markMbinThreadRoot below.
 	if err := h.objects.MarkCommunityAnnounced(ctx, obj.ID); err != nil {
 		return fmt.Errorf("ingest: mark %s community announced: %w", obj.ID, err)
+	}
+	if markRoot {
+		return markMbinThreadRoot(ctx, h.objects, h.instances, obj.ID, announcer)
+	}
+	return nil
+}
+
+// markMbinThreadRoot marks the thread root of a comment an Mbin magazine
+// relayed as community-announced when the root is a live native post on the
+// magazine's host. An Mbin magazine's native entry often reaches Tidepool
+// only through the ancestor walk: its Announce predates the follow and Mbin's
+// outbox is empty, so no Announce of the entry itself ever arrives. A
+// magazine relaying a comment in a thread rooted on its own host vouches for
+// that root the way its Announce would. The checks here are host and
+// software only; that the root is the magazine's own entry, not another
+// community's on the same host, rests on the materializer, which binds a
+// relayed comment's whole thread to the announcing community. It changes only
+// the arrival marker, and is a no-op when the announcer's host is not
+// recorded as Mbin, commentAPID is not a comment, the comment's row has no
+// thread root (rows mapped before thread roots were stored), or the root is
+// not mapped. The mark is idempotent, so it runs on every relayed comment:
+// that covers a retry after a failed mark and a root mapped before the relay.
+// Both the inbox and the deferred-item sweep run it on a relayed comment.
+func markMbinThreadRoot(ctx context.Context, objects store.APObjects, instances store.InstanceDiscovery, commentAPID, announcer string) error {
+	software, err := hostSoftwareName(ctx, instances, announcer)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(software, "mbin") {
+		return nil
+	}
+	leaf, err := objects.GetByAPID(ctx, commentAPID)
+	if err != nil {
+		return fmt.Errorf("ingest: load relayed comment %s: %w", commentAPID, err)
+	}
+	if leaf.Collection != materialize.CollectionComment || leaf.ThreadRootATURI == "" {
+		return nil
+	}
+	root, err := objects.GetByATURI(ctx, leaf.ThreadRootATURI)
+	if errors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("ingest: load thread root %s: %w", leaf.ThreadRootATURI, err)
+	}
+	isPost := root.Collection == materialize.CollectionPost || root.Collection == materialize.CollectionPostV2
+	if !isPost || root.IsDeleted() || root.Origin == store.OriginBridge || !ap.SameAuthority(root.APID, announcer) {
+		return nil
+	}
+	if err := objects.MarkCommunityAnnounced(ctx, root.APID); err != nil {
+		return fmt.Errorf("ingest: mark thread root %s community announced: %w", root.APID, err)
 	}
 	return nil
 }
@@ -725,16 +820,34 @@ func (h *Handler) handleAccept(ctx context.Context, accept *ap.Object, signer st
 		// hours. A late Accept must not silently re-subscribe us nor trigger a
 		// backfill.
 		return skip(accept.ID, "accept for a community we unfollowed: "+communityID)
+	case store.FollowStateRejected:
+		// The community refused our Follow. An Accept arriving after the
+		// Reject (redelivered, or reordered by a queueing peer) must not undo
+		// that refusal: only an operator's subscribe follows it again.
+		return skip(accept.ID, "accept for a community that rejected the follow: "+communityID)
 	}
-	// Only pending → accepted is a real transition (and the sole backfill
-	// trigger). It is a compare-and-set: a removal (or unsubscribe) that
-	// committed after the read above leaves the community unfollowed.
-	accepted, err := h.acceptPendingFollow(ctx, communityID)
+	// pending → accepted and gave_up → accepted are the real transitions (and
+	// the sole backfill triggers), and only for the Follow the row waits on. A
+	// gave_up row is accepted by an Accept of its recorded final Follow only (see
+	// store.Communities.AcceptFollow): PieFed and PyLova queue inbox POSTs, so
+	// that Accept can land after the retrier gave up: every target peer
+	// echoes our Follow id as the Accept's inner object id, and the Accept of
+	// a Follow an Undo{Follow} withdrew is for a membership the peer no longer
+	// holds. A row from before migration 074 carries
+	// store.UnrecordedFollowActivityID (its Follow was sent, its id never
+	// recorded) and takes any Accept while pending or gave_up, until the
+	// retrier's next claim records a real id. It is a compare-and-set: a removal (or unsubscribe)
+	// that committed after the read above leaves the community unfollowed.
+	followActivityID := ""
+	if accept.Object != nil {
+		followActivityID = accept.Object.ID
+	}
+	accepted, err := h.communities.AcceptFollow(ctx, communityID, followActivityID)
 	if err != nil {
 		return fmt.Errorf("ingest: mark follow accepted for %s: %w", communityID, err)
 	}
 	if !accepted {
-		return skip(accept.ID, "accept for a community no longer pending, or removed: "+communityID)
+		return skip(accept.ID, "accept for a community no longer pending, removed, or waiting on another Follow: "+communityID)
 	}
 	h.logger.Info("community follow accepted", "community", communityID)
 	if h.backfill != nil {
@@ -744,32 +857,53 @@ func (h *Handler) handleAccept(ctx context.Context, accept *ap.Object, signer st
 	return nil
 }
 
-// acceptPendingFollow records the Accept of a pending community and reports
-// whether it did. A communities store without removals (a test double) sets
-// the state unconditionally.
-func (h *Handler) acceptPendingFollow(ctx context.Context, communityID string) (bool, error) {
-	if removals, ok := h.communities.(store.CommunityRemovals); ok {
-		return removals.AcceptPendingFollow(ctx, communityID)
-	}
-	return true, h.communities.SetFollowState(ctx, communityID, store.FollowStateAccepted)
-}
-
-// handleReject clears a community's Follow (the remote refused or revoked
-// the subscription).
+// handleReject records that the community refused or revoked our Follow: it
+// moves to rejected, which no retrier, reconciler or late Accept follows
+// again until an operator subscribes. It keeps the follow bookkeeping for the
+// post-mortem.
 func (h *Handler) handleReject(ctx context.Context, reject *ap.Object, signer string) error {
 	communityID, err := h.followCommunity(ctx, reject, signer)
 	if err != nil {
 		return err
 	}
-	if _, err := h.communities.GetByAPGroupID(ctx, communityID); errors.IsNotFound(err) {
+	// A Reject must name the Follow it refuses, by id: one naming none, or
+	// refusing something other than a Follow, would otherwise match whatever
+	// Follow the row waits on. A bare id string (an object with no type) is a
+	// Follow id.
+	if reject.Object == nil || reject.Object.ID == "" {
+		return skip(reject.ID, "reject naming no Follow: "+communityID)
+	}
+	if reject.Object.Type != "" && reject.Object.Type != ap.TypeFollow {
+		return skip(reject.ID, "reject of a "+reject.Object.Type+", not a Follow: "+communityID)
+	}
+	community, err := h.communities.GetByAPGroupID(ctx, communityID)
+	if errors.IsNotFound(err) {
 		return skip(reject.ID, "reject for a community we never followed: "+communityID)
-	} else if err != nil {
+	}
+	if err != nil {
 		return fmt.Errorf("ingest: look up community %s: %w", communityID, err)
 	}
-	if err := h.communities.SetFollowState(ctx, communityID, store.FollowStateNone); err != nil {
+	switch community.FollowState {
+	case store.FollowStateNone:
+		// We unsubscribed (or a removal unfollowed us): there is no
+		// subscription left to refuse, and none must not become rejected.
+		return skip(reject.ID, "reject for a community we unfollowed: "+communityID)
+	case store.FollowStateRejected:
+		// Idempotent re-delivery: already rejected, no write.
+		return nil
+	}
+	// The same Follow id rule as handleAccept: a Reject of a Follow an
+	// Undo{Follow} withdrew answers a Follow the row no longer waits on. It is
+	// a compare-and-set, so an unsubscribe that committed after the read
+	// above leaves the community none.
+	rejected, err := h.communities.RejectFollow(ctx, communityID, reject.Object.ID)
+	if err != nil {
 		return fmt.Errorf("ingest: mark follow rejected for %s: %w", communityID, err)
 	}
-	h.logger.Warn("community follow rejected", "community", communityID)
+	if !rejected {
+		return skip(reject.ID, "reject for a community no longer followed or waiting on another Follow: "+communityID)
+	}
+	h.logger.Warn("community follow rejected", "community", communityID, "prior_state", string(community.FollowState))
 	return nil
 }
 

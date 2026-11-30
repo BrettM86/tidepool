@@ -1,0 +1,35 @@
+# Lemmy 1.0 config for the lemmy10 e2e lane (see e2e/lemmy10/Dockerfile for
+# why Lemmy is a debug build). Settings deny unknown fields
+# (lemmy-1.0 crates/utils/src/settings/structs.rs), so every key here is one
+# that file defines.
+{
+  # The compose service name: the authority of every AP id Lemmy emits
+  # (http://lemmy10/c/testing, http://lemmy10/u/alice, ...).
+  # Portless + tls_enabled:false + debug build = plain-HTTP federation.
+  hostname: "lemmy10"
+  bind: "0.0.0.0"
+  port: 80
+  tls_enabled: false
+  setup: {
+    # Auto-created on first boot (min 10 chars for the password).
+    admin_username: "admin"
+    admin_password: "lemmylemmy"
+    site_name: "tidepool-e2e-lemmy10"
+    # The default lists public instances (lemmy.ml, lemmy.world, ...) to
+    # fetch communities from on first start. An empty list does not stop
+    # that: a release build still prefetches two lemmy.ml communities
+    # (lemmy-1.0 crates/api/api_crud/src/user/create.rs:729-770). What keeps
+    # the lane off public hosts is the debug build, which skips the fetch
+    # (:731), and the internal peers network. The empty list only drops the
+    # list fetch.
+    bootstrap_instances: []
+  }
+  database: {
+    # 1.0 names this `connection` (0.19's `uri` is rejected).
+    connection: "postgres://lemmy:lemmy@lemmy10-postgres:5432/lemmy"
+  }
+  pictrs: {
+    url: "http://pictrs10:8080/"
+    api_key: "e2e-pictrs-key"
+  }
+}

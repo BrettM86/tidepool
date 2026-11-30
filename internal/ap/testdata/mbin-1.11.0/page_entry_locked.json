@@ -1,0 +1,38 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/m/tech/t/42",
+  "type": "Page",
+  "attributedTo": "https://mbin.test/u/alice",
+  "inReplyTo": null,
+  "to": [
+    "https://mbin.test/m/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://mbin.test/u/alice/followers"
+  ],
+  "name": "test",
+  "audience": "https://mbin.test/m/tech",
+  "content": null,
+  "summary": "test #tech",
+  "mediaType": "text/html",
+  "source": null,
+  "tag": [
+    {
+      "type": "Hashtag",
+      "href": "https://mbin.test/tag/tech",
+      "name": "#tech"
+    }
+  ],
+  "commentsEnabled": false,
+  "sensitive": false,
+  "stickied": false,
+  "published": "2026-09-20T10:00:00+00:00",
+  "contentMap": {
+    "en": null
+  }
+}

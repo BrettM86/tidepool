@@ -496,6 +496,25 @@ func (h *Handler) removeBannedAuthorComments(ctx context.Context, moderation sto
 // names is the guard (see store.CommunityBans.Lift), and it is a partial one —
 // an Undo of a PERMANENT ban carries nothing to compare.
 //
+// Lift's clause 4 reads PieFed's and PyLova's shape: their Undo{Block} names
+// the unban MOMENT as endTime/expires (piefed app/community/routes.py:1735-1736
+// and app/shared/tasks/blocks.py:114-131; pylova community/routes.py:1684-1685),
+// so a moment in the past and not before the ban now in force was recorded
+// (community_bans.banned_at, reset by every Block written) lifts it. Its
+// residuals: (a) an unban generated before Tidepool recorded the ban now in
+// force (delayed ban delivery, the same Block redelivered under a new activity
+// id after the unban, or a peer clock behind ours by more than the
+// ban-to-unban gap) is refused loudly via BlockUndoStaleRefused; (b) a Lemmy
+// Undo of a timed ban, replayed or delayed until after that ban's own expiry,
+// lifts a re-ban recorded before that expiry; (c) a peer clock ahead of ours by
+// more than delivery latency puts the moment in the future, refused loudly.
+// (d) The bridged path (liftBridgedBan) applies the same rule to the ban
+// record, whose createdAt every in-force Block rewrites, so both paths refuse a
+// delayed unban over a re-ban or a redelivered Block. They differ only in the
+// clock: createdAt is the Block's inbox receipt, banned_at the database's now()
+// when Ban() wrote the row (later, by processing latency or a retry), so the
+// native path also refuses an unban moment between the two.
+//
 // Content removed under removeData STAYS REMOVED. Lemmy models restoration as a
 // separate restore_data flag, so republishing here would reverse a decision
 // nobody reversed and push the author's posts back at the community that removed
@@ -531,20 +550,21 @@ func (h *Handler) liftBan(ctx context.Context, block *ap.Object, announcer *stor
 	if err != nil {
 		return fmt.Errorf("ingest: lift ban on %s in %s: %w", subjectDID, announcer.APGroupID, err)
 	}
-	if retained {
-		// A ban IS standing and it outlives the one this Undo reverses, so this
-		// Undo is not about it: an old unban, redriven or replayed after the
-		// moderators banned this author again. Lifting it would be irreversible
+	if retained != nil {
+		// A ban IS standing and, by Lift's rule, it is not the one this Undo
+		// reverses: an old unban, redriven, replayed or delayed past the
+		// moderators banning this author again. Lifting it would be irreversible
 		// (Lemmy sends no second Block), so it is refused — LOUDLY, because the
 		// other reading is that a community's genuine unban did not take effect,
 		// and only an operator can tell those apart.
 		BlockUndoStaleRefused.Add(1)
 		h.logger.Warn("announced Undo{Block} reverses a ban that is no longer the one in force",
 			"community", announcer.APGroupID, "subject_did", subjectDID,
-			"undone_expiry", undoneExpiry, "activity", block.ID)
+			"undone_expiry", undoneExpiry, "standing_expires_at", retained.ExpiresAt,
+			"standing_banned_at", retained.BannedAt, "now", retained.JudgedAt, "activity", block.ID)
 		return skip(block.ID, fmt.Sprintf(
-			"announced Undo{Block} for %s in %s undoes a ban expiring %s, but the ban standing "+
-				"there outlives it: the exclusion is KEPT, because an Undo replayed after a "+
+			"announced Undo{Block} for %s in %s undoes a ban named by %s, which is not the ban "+
+				"standing there: the exclusion is KEPT, because an Undo replayed after a "+
 				"re-ban would lift it permanently and Lemmy will send no second Block",
 			subjectDID, announcer.APGroupID, undoneExpiry))
 	}
@@ -701,7 +721,10 @@ func (h *Handler) commentRemovalPublisher() (CommentRemovalPublisher, error) {
 // so presence has to decide; here both readings converge on the same
 // non-destructive outcome (a removal that no longer stands), and requiring the
 // key would only create a way for a real restore to be dropped, leaving a
-// removal the moderators lifted standing forever.
+// removal the moderators lifted standing forever. (On a PieFed-family
+// community restoreNativeContent first drops an Undo whose actor is not a
+// listed moderator of the community, or is the content's author, before this
+// runs.)
 //
 // IT ALSO CLEARS THE LEGACY DELETE STATE, exactly as the post restore does, and
 // for exactly the reason RESTORE-1 exists. A native comment mapping CAN be

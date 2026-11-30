@@ -1,0 +1,55 @@
+{
+  "type": "Page",
+  "id": "https://pylova.test/c/gardening/p/42/slug",
+  "context": "https://pylova.test/post/42/context",
+  "attributedTo": "https://pylova.test/u/alice",
+  "to": [
+    "https://pylova.test/c/gardening",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "name": "Slug",
+  "cc": [],
+  "content": "<p>Beer traps <strong>work</strong>.</p>\n",
+  "mediaType": "text/html",
+  "source": {
+    "content": "Beer traps **work**.",
+    "mediaType": "text/markdown"
+  },
+  "attachment": [
+    {
+      "href": "https://fixtures.test/slug-traps",
+      "type": "Link"
+    }
+  ],
+  "commentsEnabled": true,
+  "sensitive": false,
+  "genAI": false,
+  "published": "2026-11-02T10:00:00.000001+00:00",
+  "stickied": false,
+  "audience": "https://pylova.test/c/gardening",
+  "tag": [],
+  "replies": "https://pylova.test/post/42/replies",
+  "language": {
+    "identifier": "en",
+    "name": "English"
+  },
+  "interactionPolicy": {
+    "canQuote": {
+      "automaticApproval": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ]
+    }
+  },
+  "contentMap": {
+    "en": "<p>Beer traps <strong>work</strong>.</p>\n"
+  },
+  "image": {
+    "url": "https://fixtures.test/slug-traps-thumbnail.png",
+    "type": "Image"
+  },
+  "searchableBy": "https://www.w3.org/ns/activitystreams#Public",
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

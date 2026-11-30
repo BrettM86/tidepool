@@ -28,11 +28,13 @@ import (
 // mapping row, so a re-pin would clear a lock); this separation is the other
 // one, and they are not the same argument.
 type ObjectModeration interface {
-	// SetLock records or clears a community's lock on an object. Locking an
+	// SetLock records a community's lock on an object, or its Undo. Locking an
 	// already-locked object preserves the ORIGINAL locked_at — a re-announced
-	// Lock is the same decision, not a new one. Unlocking is scoped to the
-	// community that holds the lock: clearing is a no-op for anyone else, and a
-	// no-op success for an object that was never locked.
+	// Lock is the same decision, not a new one. Both stamp the object's lock
+	// decision time (CommentLockAmong): an Undo writes an explicit unlocked
+	// row even for an object that was never locked itself, because it opens
+	// that object's subtree under a locked ancestor. Unlocking is scoped to
+	// the community that holds the row: it is a no-op for anyone else.
 	SetLock(ctx context.Context, object ModeratedObject, locked bool) error
 
 	// LockedAmong returns the first of the given at-uris that currently carries
@@ -43,6 +45,15 @@ type ObjectModeration interface {
 	// community has ever moderated simply has no row, which is the answer
 	// "open" rather than an error.
 	LockedAmong(ctx context.Context, atURIs ...string) (string, error)
+
+	// CommentLockAmong answers whether a comment chain is locked, chain being
+	// a comment's parent and its comment ancestors, nearest first. A comment
+	// lock and its Undo each overwrite the lock state of a comment's whole
+	// subtree on both peers, so the chain's effective state is the most
+	// recently decided one among its objects: it returns that object's at-uri
+	// when the decision is a lock, and "" when it is an unlock or nothing in
+	// the chain was ever decided. Empty at-uris are ignored.
+	CommentLockAmong(ctx context.Context, chain ...string) (string, error)
 
 	// SetRemoval records a community's removal of a COMMENT: when it happened,
 	// under which code, and with the moderator's own reason. Re-recording an
@@ -85,6 +96,16 @@ type ObjectModeration interface {
 	// It is never the refusal rule itself — a lock is per-object, and a
 	// community holding one says nothing about its other threads.
 	CommunityHoldsAnyLock(ctx context.Context, communityDID string) (bool, error)
+
+	// HoldsCommentLockInThread reports whether a community currently holds a
+	// lock on a COMMENT in the thread rooted at threadRootATURI. It answers
+	// the question left when a comment's walk up its parent chain stops short
+	// of the top: the thread root's own lock is asked directly, so the only
+	// lock such a walk can miss is one on a comment of the same thread. A
+	// bridged comment names its thread on its mapping (thread_root_at_uri), a
+	// native one in its outbound snapshot (rootAtUri); a locked comment whose
+	// thread is recorded in neither might be in this one and counts as held.
+	HoldsCommentLockInThread(ctx context.Context, communityDID, threadRootATURI string) (bool, error)
 }
 
 // APObjects maps AP object ids to the atproto records they materialized
@@ -144,6 +165,19 @@ type APObjects interface {
 	// afterID, ordered by id: one keyset page of a walk over bridged content.
 	ListLiveFediverseAfter(ctx context.Context, collections []string, afterID int64, limit int) ([]*APObjectMapping, error)
 
+	// ListCommentChildren returns every mapping, soft-deleted ones included,
+	// whose recorded parent edge (parent_at_uri, migration 076) is one of
+	// parentATURIs: one level of a walk down a comment subtree. Deleted rows
+	// are returned because a subtree is reached THROUGH a deleted comment.
+	ListCommentChildren(ctx context.Context, parentATURIs []string) ([]*APObjectMapping, error)
+
+	// ListThreadCommentsWithoutParent returns the mappings in the thread
+	// rooted at threadRootATURI that carry no recorded parent edge: comments
+	// mapped before migration 076, whose parent only their record names.
+	// Soft-deleted rows are returned too, as ListCommentChildren returns them,
+	// so a walk can pass through them or report that it cannot.
+	ListThreadCommentsWithoutParent(ctx context.Context, threadRootATURI string) ([]*APObjectMapping, error)
+
 	// SoftDelete marks the mapping for an AP object id as deleted, in one
 	// atomic statement. Deleting an already-deleted mapping is a no-op that
 	// preserves the original tombstone time; a missing mapping is an error
@@ -157,8 +191,12 @@ type APObjects interface {
 	// missing mapping is an error satisfying errors.IsNotFound.
 	Restore(ctx context.Context, apID string) error
 
-	// MarkCommunityAnnounced records that a followed community's own Announce
-	// carried the object. The mark is one-way: nothing clears it, and
+	// MarkCommunityAnnounced records that a followed community vouched for the
+	// object: its own Announce carried the object, or an Mbin magazine relayed
+	// a comment in a thread rooted on the magazine's own entry (the mark goes
+	// on that root). Deferred backfill sets the same marker directly when an
+	// inbox-sourced item lands (DeferredBackfillItems.DeleteLandedItem and
+	// MarkInboxContentAnnounced). The mark is one-way: nothing clears it, and
 	// PutMapping upserts leave it alone. A missing mapping is an error
 	// satisfying errors.IsNotFound.
 	MarkCommunityAnnounced(ctx context.Context, apID string) error
@@ -169,6 +207,13 @@ type APObjects interface {
 	// that record is deleted. Setting an already-bound or missing mapping is
 	// a no-op success.
 	SetCommunityDIDIfUnset(ctx context.Context, apID, communityDID string) error
+
+	// SetParentATURIIfUnset records parentATURI as the mapping's parent edge
+	// (migration 076) only when it has none: an edge already recorded is never
+	// overwritten. It is how an edge read from a record is kept before that
+	// record is deleted. Setting an already-set or missing mapping is a no-op
+	// success.
+	SetParentATURIIfUnset(ctx context.Context, apID, parentATURI string) error
 }
 
 // BridgedActors registers fediverse actors bridged into atproto and their
@@ -389,9 +434,11 @@ type CommunityBans interface {
 	// standing. Post and comment Deletes, other Undos, and an Undo whose vote
 	// this same ban cancels are cancelled with the rest.
 	//
-	// Re-banning preserves the original banned_at (a re-delivered Block is the
-	// same ban twice) while taking the expiry, reason and removeData from the
-	// new activity, which are the parts a moderator can genuinely re-issue.
+	// Re-banning resets banned_at to now (it is when the ban now in force was
+	// recorded, which Lift's unban-moment rule compares against) and takes the
+	// expiry, reason and removeData from the new activity, which are the parts
+	// a moderator can genuinely re-issue. A re-delivered Block resets it too:
+	// the row cannot tell it from a re-ban, and the reset fails closed.
 	//
 	// A ban whose expiry has ALREADY PASSED is still RECORDED — it is a faithful
 	// account of what the moderator sent, and a redelivery must find the same row
@@ -409,8 +456,9 @@ type CommunityBans interface {
 	Ban(ctx context.Context, ban CommunityBan) (cancelled int64, refused bool, err error)
 
 	// Lift removes the ban (Undo{Block}). lifted says a ban was removed;
-	// retained says one was there and was DELIBERATELY LEFT — the two are
-	// different answers and both are false only when there was nothing at all.
+	// retained, when non-nil, is the ban that was there and was DELIBERATELY
+	// LEFT, with the clock it was judged at — the two are different answers and
+	// lifted is false with retained nil only when there was nothing at all.
 	//
 	// It lifts ONLY the exclusion: content removed under removeData stays
 	// removed, because Lemmy models restoration as a separate restore_data flag.
@@ -419,10 +467,11 @@ type CommunityBans interface {
 	// and it is the replay guard: an Undo can be redriven under a new activity id
 	// after the ban it reversed has been replaced, and an unconditional delete
 	// then lifts the newer ban forever. An Undo of a ban ending at T therefore
-	// cannot remove a ban that outlives T. An Undo naming NO expiry still lifts
-	// unconditionally — nothing in the row can distinguish it from its own
-	// replay.
-	Lift(ctx context.Context, communityDID, subjectDID string, undoneExpiry *time.Time) (lifted, retained bool, err error)
+	// cannot remove a ban in force that outlives T, unless T is a PieFed/PyLova
+	// unban moment: not after now and not before the standing ban's banned_at.
+	// An Undo naming NO expiry still lifts unconditionally — nothing in the row
+	// can distinguish it from its own replay.
+	Lift(ctx context.Context, communityDID, subjectDID string, undoneExpiry *time.Time) (lifted bool, retained *RetainedBan, err error)
 
 	// Standing reports whether the author is CURRENTLY banned from the
 	// community — expiry included, because a lapsed ban must read exactly like
@@ -441,7 +490,7 @@ type CommunityBans interface {
 
 	// ListInForce returns every ban in force now (permanent, or expiring after
 	// now by the database clock), ordered by community and subject, with its
-	// reason, expiry and BannedAt.
+	// reason, expiry and BannedAt (when the ban now in force was recorded).
 	ListInForce(ctx context.Context) ([]CommunityBan, error)
 }
 
@@ -471,8 +520,87 @@ type Communities interface {
 	// activities (Accept, Reject, Undo) that arrive in whatever order the
 	// remote instance sends them. FollowedAt stamps only on the transition
 	// INTO accepted (a redelivered Accept does not re-stamp it) and clears
-	// on none.
+	// on none, rejected and gave_up.
 	SetFollowState(ctx context.Context, apGroupID string, state FollowState) error
+
+	// SetPostingPolicy records the community's posting policy: whether new
+	// posts are restricted to moderators, and the moderator actor IRIs.
+	SetPostingPolicy(ctx context.Context, apGroupID string, restricted bool, moderators []string) error
+
+	// SetManuallyApprovesFollowers records the Group document's
+	// manuallyApprovesFollowers flag. It returns NotFound when no community
+	// row exists for apGroupID.
+	SetManuallyApprovesFollowers(ctx context.Context, apGroupID string, manuallyApproves bool) error
+
+	// RevertPendingFollow is SetFollowState(none) applied only while the
+	// community is pending on followActivityID (non-empty). It reports whether
+	// the row changed; a missing community, or one in another state or waiting
+	// on another Follow or none, is false with a nil error. Subscribe uses it to
+	// revert its pending write after a failed first send without clobbering an
+	// Accept that landed during the send, or a removal's negation that
+	// restored the row with its Follow owed (RestoreFollowTx clears the id).
+	RevertPendingFollow(ctx context.Context, apGroupID, followActivityID string) (bool, error)
+
+	// SetFollowPendingIf moves the community to pending only while it is in
+	// state from, stamping follow_requested_at, restarting follow_attempts at
+	// 1 (the send the caller is about to make) and recording
+	// followActivityID as the Follow the subscription now waits on (empty
+	// records none outstanding). Recording both in one write lets an Accept
+	// that arrives during the Follow POST match it. It records provenance
+	// when from is none, rejected or gave_up, or none was recorded; a
+	// pending row keeps its own. It reports whether the row changed, and
+	// returns ErrCommunityRemoved, changing nothing, when the community is
+	// removed.
+	SetFollowPendingIf(ctx context.Context, apGroupID string, from FollowState, followActivityID string, provenance FollowProvenance) (bool, error)
+
+	// SetPendingFollowActivity records followActivityID (empty: none) as the
+	// Follow a pending subscription waits on. It applies only while the row
+	// is pending, leaves follow_attempts and follow_requested_at alone, and
+	// reports whether the row changed. A re-subscribe sets it before sending
+	// its Follow. The retrier uses SetClaimedFollowActivity instead.
+	SetPendingFollowActivity(ctx context.Context, apGroupID, followActivityID string) (bool, error)
+
+	// SetClaimedFollowActivity is SetPendingFollowActivity for a follow
+	// retrier claim (a row ClaimStalePendingFollows returned): it applies only
+	// while the row still carries the claim's follow_attempts and
+	// follow_requested_at, so it reports false for a claim that a later
+	// pending write (a re-subscribe, or another claim) superseded, and the
+	// retrier sends nothing for it.
+	SetClaimedFollowActivity(ctx context.Context, claim *Community, followActivityID string) (bool, error)
+
+	// AcceptFollow moves a pending subscription to accepted when
+	// followActivityID is the Follow it waits on, stamping FollowedAt. An
+	// empty followActivityID (an Accept naming no inner Follow id) matches
+	// any pending row. A gave_up subscription is accepted only by a
+	// non-empty followActivityID equal to its recorded final Follow (a late
+	// Accept). A pending or gave_up row carrying UnrecordedFollowActivityID
+	// (migration 074's mark on a pre-074 row that sent a Follow) is accepted
+	// by any followActivityID. It reports whether the row changed: false for a row neither
+	// pending nor gave_up, waiting on another Follow or none, with its
+	// Follow owed and not yet sent (no follow_requested_at), or removed. A
+	// removal that committed after the caller read the community pending
+	// leaves it unfollowed.
+	AcceptFollow(ctx context.Context, apGroupID, followActivityID string) (bool, error)
+
+	// AcceptFollowByAnnounce moves a pending or gave_up subscription to
+	// accepted on an Announce the Group itself signed: a Lemmy 1.0 Unlisted
+	// community accepts a Follow without sending an Accept. receivedAt is
+	// when the Announce was received; the Follow must have been sent
+	// (follow_requested_at) strictly before it. It reports whether the row
+	// changed: false for a row in any other state, with no recorded Follow,
+	// with its Follow owed and not yet sent or sent at or after receivedAt,
+	// whose Group manually approves followers (an explicit Accept is
+	// required there), or removed.
+	AcceptFollowByAnnounce(ctx context.Context, apGroupID string, receivedAt time.Time) (bool, error)
+
+	// RejectFollow moves a pending, accepted or gave_up subscription to
+	// rejected when followActivityID is the Follow it waits on (empty matches
+	// any), clearing FollowedAt and keeping the follow bookkeeping. An
+	// accepted row carrying UnrecordedFollowActivityID matches any
+	// followActivityID. It reports whether the row changed: false for a row
+	// in none or rejected,
+	// or waiting on another Follow or none.
+	RejectFollow(ctx context.Context, apGroupID, followActivityID string) (bool, error)
 
 	// SetLastBackfill records when an outbox backfill last completed.
 	SetLastBackfill(ctx context.Context, apGroupID string, backfilledAt time.Time) error
@@ -495,6 +623,23 @@ type Communities interface {
 	// claimed. The follow retrier's work query (Lemmy first-contact Accept
 	// race).
 	ClaimStalePendingFollows(ctx context.Context, requestedBefore time.Time, maxAttempts int) ([]*Community, error)
+
+	// GiveUpStalePendingFollows moves to gave_up every pending community whose
+	// final Follow (follow_attempts >= maxAttempts) went out before
+	// requestedBefore, or that has no follow_requested_at, and returns those
+	// rows. It does not exclude a removed community.
+	GiveUpStalePendingFollows(ctx context.Context, requestedBefore time.Time, maxAttempts int) ([]*Community, error)
+
+	// LockSubscription serializes one community's subscription lifecycle:
+	// the admin subscribe and unsubscribe and the follow retrier's
+	// record-then-send each hold it, so one's Undo{Follow} can never reach
+	// the peer after another's Follow was Accepted. It is a postgres
+	// advisory transaction lock, so it holds across processes, and it pins
+	// one pooled connection until release. Waiting for it honours ctx; once
+	// granted, a cancel of ctx does not release it. release ends the hold
+	// and is safe to call more than once. The Accept inbox path does not
+	// take it (AcceptFollow is a compare-and-set).
+	LockSubscription(ctx context.Context, apGroupID string) (release func() error, err error)
 }
 
 // ServiceKeys persists the bridge's own long-lived keys (today: the service
@@ -946,9 +1091,17 @@ type OutboundDeliveries interface {
 	// terminal, so the outcome was discarded without a clobber.
 	MarkDelivered(ctx context.Context, activityID, targetInbox string, lastStatusCode int, claimToken time.Time) (exists, applied bool, err error)
 
+	// MarkDeliveredByDedupe is MarkDelivered for a delivery the peer's
+	// activity-dedupe answer settled: same fence and (exists, applied) split,
+	// and it also records last_error_class DeliveryClassDuplicate and the
+	// peer's body as the excerpt.
+	MarkDeliveredByDedupe(ctx context.Context, activityID, targetInbox, excerpt string, lastStatusCode int, claimToken time.Time) (exists, applied bool, err error)
+
 	// Release records a transient failure and schedules the retry (error class,
 	// status and excerpt stored, lease cleared, next_attempt_at set), leaving
 	// the delivery pending. claimToken must equal the claim's ClaimedUntil.
+	// The outcome joins the POST history (UnansweredPosts for transport,
+	// timeout and 5xx classes; RejectedStatusCode for a definitive 4xx).
 	// Same (exists, applied) split as MarkDelivered.
 	Release(ctx context.Context, activityID, targetInbox, errorClass, excerpt string, lastStatusCode int, nextAttempt, claimToken time.Time) (exists, applied bool, err error)
 
@@ -966,9 +1119,21 @@ type OutboundDeliveries interface {
 
 	// MarkPoisoned permanently fails the delivery (state=poisoned, lease
 	// cleared, error class/status/excerpt stored). Poisoned rows are skipped by
-	// ClaimNext and stop blocking their ordering key. claimToken must equal the
-	// claim's ClaimedUntil. Same (exists, applied) split.
+	// ClaimNext and stop blocking their ordering key. The outcome joins the
+	// POST history as in Release. claimToken must equal the claim's
+	// ClaimedUntil. Same (exists, applied) split.
 	MarkPoisoned(ctx context.Context, activityID, targetInbox, errorClass, excerpt string, lastStatusCode int, claimToken time.Time) (exists, applied bool, err error)
+
+	// HoldForRefusalSettlement records a peer's terminal refusal on the
+	// delivery while the claim keeps it: last_error_class becomes
+	// DeliveryHeldForRefusalSettlement with the peer's status and excerpt, and
+	// the status joins the POST history as a rejection. The row stays pending
+	// and claimed, so the claim can finish the local write and poison it; if
+	// the claim is lost first, the next claim resumes at the hold without
+	// POSTing again, and a redelivery's dedupe answer reads as after a
+	// rejection. claimToken must equal the claim's ClaimedUntil. Same
+	// (exists, applied) split.
+	HoldForRefusalSettlement(ctx context.Context, activityID, targetInbox, excerpt string, lastStatusCode int, claimToken time.Time) (exists, applied bool, err error)
 
 	// CancelForActor moves every PENDING delivery of the actor's activities to
 	// cancelled (the consent/kill-switch withdrawal — a disabled or paused

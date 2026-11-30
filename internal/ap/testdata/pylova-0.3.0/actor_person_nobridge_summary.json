@@ -1,0 +1,30 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "type": "Person",
+  "id": "https://pylova.test/u/alice",
+  "preferredUsername": "alice",
+  "name": "Alice",
+  "inbox": "https://pylova.test/u/alice/inbox",
+  "outbox": "https://pylova.test/u/alice/outbox",
+  "discoverable": true,
+  "indexable": true,
+  "acceptPrivateMessages": true,
+  "manuallyApprovesFollowers": false,
+  "publicKey": {
+    "id": "https://pylova.test/u/alice#main-key",
+    "owner": "https://pylova.test/u/alice",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+  },
+  "endpoints": {
+    "sharedInbox": "https://pylova.test/inbox"
+  },
+  "published": "2026-09-15T08:00:00.000001+00:00",
+  "summary": "<p>I grow beans and garlic. #nobridge</p>\n",
+  "source": {
+    "content": "I grow beans and garlic.",
+    "mediaType": "text/markdown"
+  }
+}

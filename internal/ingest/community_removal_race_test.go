@@ -235,9 +235,12 @@ func TestCommunityRemoval_FollowRetrierRacingTheRemoval(t *testing.T) {
 			h := newHarness(t)
 			ctx := context.Background()
 			h.subscribeCommunityURL(removedGroupID, removedUsername)
+			// follow_attempts is reset so the claim is the first attempt, a
+			// Follow claim.
 			_, err := h.db.ExecContext(ctx, `
 				UPDATE communities
-				SET follow_state = 'pending', follow_requested_at = now() - interval '1 day'
+				SET follow_state = 'pending', follow_requested_at = now() - interval '1 day',
+				    follow_attempts = 0
 				WHERE ap_group_id = $1`, removedGroupID)
 			require.NoError(t, err)
 			communityDID := h.communityDID(removedGroupID)
@@ -330,7 +333,9 @@ func TestCommunityRemoval_UndoFollowIsSentAfterTheLabelCommits(t *testing.T) {
 // TestCommunityRemoval_SubscribeRacingTheRemovalTakesItsFollowBack: the label
 // on C commits while a manual subscribe's Follow is in flight (C is not yet
 // removed when subscribe checks). Subscribe answers 409 and takes the Follow
-// back: one Follow, one Undo{Follow}, C unfollowed.
+// back: one Follow and two Undo{Follow}s (subscribe records C pending before
+// the Follow goes out, so the removal sends its own while the Follow is in
+// flight, and subscribe's take-back follows the Follow), C unfollowed.
 func TestCommunityRemoval_SubscribeRacingTheRemovalTakesItsFollowBack(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -364,8 +369,82 @@ func TestCommunityRemoval_SubscribeRacingTheRemovalTakesItsFollowBack(t *testing
 	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
 	follows, undos := h.deliveredSince(mark)
 	assert.Equal(t, []string{removedGroupID}, follows, "subscribe's Follow")
-	assert.Equal(t, []string{removedGroupID}, undos, "subscribe takes its Follow back")
+	assert.Equal(t, []string{removedGroupID, removedGroupID}, undos, "the removal's Undo{Follow}, then subscribe takes its Follow back")
+	assert.Equal(t, ap.TypeUndo, h.lastDeliveredType(), "C's last activity takes the follow back")
 	assert.Equal(t, store.FollowStateNone, h.followStateOf(removedGroupID))
+}
+
+// TestCommunityRemoval_NegationDuringAFailedFirstFollowKeepsTheFollowOwed: a
+// first manual subscribe of C records it pending, and while its Follow POST is
+// open the label on C commits and its negation restores C, pending with the
+// Follow owed. The POST then fails. Subscribe answers 502 without reverting
+// the restored row: C stays pending, no Follow outstanding and none sent, and
+// the follow retrier sends the owed Follow.
+func TestCommunityRemoval_NegationDuringAFailedFirstFollowKeepsTheFollowOwed(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	h.serveCommunityGroup(removedGroupID, removedUsername)
+	committer := newCommunityLabelCommitter(t, h, h.admin)
+	var removalErr, negationErr error
+	client := &followFailingClient{FollowClient: h.client, beforeFailure: func() {
+		community, err := h.communities.GetByAPGroupID(ctx, removedGroupID)
+		if err != nil {
+			removalErr = err
+			return
+		}
+		removalErr = committer.attempt(t, community.DID, communityTakedown, false)
+		negationErr = committer.attempt(t, community.DID, communityTakedown, true)
+	}}
+	options := h.adminOptions()
+	options.Client = client
+	failing, err := NewAdmin(options)
+	require.NoError(t, err)
+	mark := h.deliveryCount()
+
+	_, subscribeErr := failing.subscribe(ctx, removedGroupID, store.FollowProvenanceManual, false)
+
+	require.NoError(t, removalErr)
+	require.NoError(t, negationErr)
+	var adminErr *adminError
+	require.ErrorAs(t, subscribeErr, &adminErr)
+	assert.Equal(t, http.StatusBadGateway, adminErr.status)
+	community, err := h.communities.GetByAPGroupID(ctx, removedGroupID)
+	require.NoError(t, err)
+	assert.Equal(t, store.FollowStatePending, community.FollowState, "the negation's restoration stands")
+	assert.Empty(t, community.FollowActivityID, "no Follow is outstanding")
+	assert.Nil(t, community.FollowRequestedAt, "the restored Follow is owed, not sent")
+	follows, _ := h.deliveredSince(mark)
+	assert.Empty(t, follows, "the failed Follow reached no one")
+
+	h.newTestFollowRetrier(h.client).Sweep(ctx)
+
+	follows, _ = h.deliveredSince(mark)
+	assert.Equal(t, []string{removedGroupID}, follows, "the retrier sends the owed Follow")
+	assert.Equal(t, store.FollowStatePending, h.followStateOf(removedGroupID))
+}
+
+// followFailingClient is Lemmy refusing every Follow. beforeFailure, when
+// set, runs once inside the first Follow POST before it fails; other
+// activities reach the wrapped client.
+type followFailingClient struct {
+	FollowClient
+	mu            sync.Mutex
+	beforeFailure func()
+}
+
+func (c *followFailingClient) SendActivity(ctx context.Context, inboxURL string, activity any) error {
+	object, ok := activity.(*ap.Object)
+	if !ok || object.Type != ap.TypeFollow {
+		return c.FollowClient.SendActivity(ctx, inboxURL, activity)
+	}
+	c.mu.Lock()
+	hook := c.beforeFailure
+	c.beforeFailure = nil
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return fmt.Errorf("test: Lemmy refuses the Follow")
 }
 
 // labelOnCollectFetcher commits a label once the backfill walk has collected

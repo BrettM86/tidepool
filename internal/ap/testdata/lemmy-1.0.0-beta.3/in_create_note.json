@@ -1,0 +1,51 @@
+{
+  "actor": "https://lemmy10.test/u/alice",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://lemmy10.test/u/alice"
+  ],
+  "tag": [
+    {
+      "href": "https://lemmy10.test/u/alice",
+      "type": "Mention",
+      "name": "@alice@lemmy10.test"
+    }
+  ],
+  "object": {
+    "type": "Note",
+    "id": "https://lemmy10.test/comment/1",
+    "attributedTo": "https://lemmy10.test/u/alice",
+    "to": [
+      "https://lemmy10.test/c/tech",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://lemmy10.test/u/alice"
+    ],
+    "content": "<p>hello</p>\n",
+    "mediaType": "text/html",
+    "source": {
+      "content": "hello",
+      "mediaType": "text/markdown"
+    },
+    "inReplyTo": "https://lemmy10.test/post/1",
+    "published": "2026-10-01T11:00:00.794920Z",
+    "tag": [
+      {
+        "href": "https://lemmy10.test/u/alice",
+        "type": "Mention",
+        "name": "@alice@lemmy10.test"
+      }
+    ],
+    "distinguished": false,
+    "audience": "https://lemmy10.test/c/tech",
+    "attachment": [],
+    "context": "https://lemmy10.test/comment/1/context"
+  },
+  "type": "Create",
+  "id": "https://lemmy10.test/activities/create/2ca23bb9bea996a22882169fb69ee74f48d45a3424fd3592e00754521c73a9f8",
+  "audience": "https://lemmy10.test/c/tech"
+}

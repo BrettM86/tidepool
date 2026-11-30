@@ -1,0 +1,102 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "type": "OrderedCollection",
+  "id": "https://piefed.test/c/tidetest/outbox",
+  "totalItems": 1,
+  "orderedItems": [
+    {
+      "actor": "https://piefed.test/c/tidetest",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "object": {
+        "id": "https://piefed.test/activities/create/Gl7aL3eR5yC9dX2",
+        "actor": "https://piefed.test/u/alice",
+        "to": [
+          "https://www.w3.org/ns/activitystreams#Public"
+        ],
+        "object": {
+          "type": "Page",
+          "id": "https://piefed.test/post/50",
+          "context": "https://piefed.test/post/50/context",
+          "attributedTo": "https://piefed.test/u/alice",
+          "to": [
+            "https://piefed.test/c/tidetest",
+            "https://www.w3.org/ns/activitystreams#Public"
+          ],
+          "name": "A gallery post from PieFed",
+          "cc": [],
+          "content": "<p>Three shots from the shore.</p>\n",
+          "mediaType": "text/html",
+          "source": {
+            "content": "Three shots from the shore.",
+            "mediaType": "text/markdown"
+          },
+          "attachment": [
+            {
+              "type": "Document",
+              "url": "https://piefed.test/static/media/posts/Ga/l1/Ga1lEry0neAbCdE.heic",
+              "name": "Tide pool at first light",
+              "width": 4,
+              "height": 3
+            },
+            {
+              "type": "Document",
+              "url": "https://piefed.test/static/media/posts/Ga/l2/Ga2lEryTw0FgHjK.svg",
+              "name": "Diagram of a kelp holdfast",
+              "width": 2,
+              "height": 5
+            },
+            {
+              "type": "Document",
+              "url": "https://piefed.test/static/media/posts/Ga/l3/Ga3lEryThr3eLmN",
+              "name": "Gulls over the harbour wall",
+              "width": 6,
+              "height": 1
+            },
+            {
+              "href": "https://piefed.test/post/50",
+              "type": "Link"
+            }
+          ],
+          "commentsEnabled": true,
+          "sensitive": false,
+          "genAI": false,
+          "published": "2026-11-02T13:00:00.000001+00:00",
+          "stickied": false,
+          "audience": "https://piefed.test/c/tidetest",
+          "tag": [],
+          "replies": "https://piefed.test/post/50/replies",
+          "language": {
+            "identifier": "en",
+            "name": "English"
+          },
+          "interactionPolicy": {
+            "canQuote": {
+              "automaticApproval": [
+                "https://www.w3.org/ns/activitystreams#Public"
+              ]
+            }
+          },
+          "contentMap": {
+            "en": "<p>Three shots from the shore.</p>\n"
+          },
+          "searchableBy": "https://www.w3.org/ns/activitystreams#Public"
+        },
+        "cc": [
+          "https://piefed.test/c/tidetest"
+        ],
+        "type": "Create",
+        "audience": "https://piefed.test/c/tidetest"
+      },
+      "cc": [
+        "https://piefed.test/c/tidetest/followers"
+      ],
+      "type": "Announce",
+      "id": "https://piefed.test/activities/announce/Gl7aN3nC5eE9dX2"
+    }
+  ]
+}

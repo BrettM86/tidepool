@@ -14,6 +14,7 @@ import (
 	"tidepool/internal/ap"
 	"tidepool/internal/echo"
 	"tidepool/internal/errors"
+	"tidepool/internal/store"
 )
 
 // THE DISPATCHER'S HALF OF THE FAIL-SAFE DIRECTION.
@@ -66,6 +67,7 @@ func (h *harness) swapClassifier(classifier EchoClassifier) {
 		Records:        h.manager,
 		Votes:          h.votes,
 		Backfill:       h.backfills,
+		Instances:      store.NewInstances(h.db),
 		Echo:           classifier,
 		ServiceActorID: h.service.ID,
 		Logger:         slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),

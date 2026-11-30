@@ -1,0 +1,73 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000043",
+  "type": "Announce",
+  "actor": "https://mbin.test/m/tech",
+  "object": {
+    "actor": "https://lemmy019.test/u/bob",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://mbin.test/m/tech",
+      "https://mbin.test/u/alice"
+    ],
+    "tag": [
+      {
+        "href": "https://mbin.test/u/alice",
+        "name": "@alice@mbin.test",
+        "type": "Mention"
+      }
+    ],
+    "object": {
+      "type": "Note",
+      "id": "https://lemmy019.test/comment/10",
+      "attributedTo": "https://lemmy019.test/u/bob",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://mbin.test/m/tech",
+        "https://mbin.test/u/alice"
+      ],
+      "content": "<p>A Lemmy 0.19 reply, as relayed.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "A Lemmy 0.19 reply, as relayed.",
+        "mediaType": "text/markdown"
+      },
+      "inReplyTo": "https://mbin.test/m/tech/t/42",
+      "published": "2026-11-03T09:00:00.000000Z",
+      "tag": [
+        {
+          "href": "https://mbin.test/u/alice",
+          "name": "@alice@mbin.test",
+          "type": "Mention"
+        }
+      ],
+      "distinguished": false,
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "audience": "https://mbin.test/m/tech",
+      "attachment": []
+    },
+    "type": "Create",
+    "id": "https://lemmy019.test/activities/create/5b0e1c2e-0000-4000-8000-000000000301",
+    "audience": "https://mbin.test/m/tech"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://mbin.test/m/tech/followers",
+    "https://mbin.test/u/alice"
+  ],
+  "published": "2026-11-03T09:00:01+00:00",
+  "audience": "https://mbin.test/m/tech"
+}

@@ -18,13 +18,14 @@ import (
 
 // longRunningServicesWithoutHealthcheck are the default-enabled services that
 // keep running but define no healthcheck: `dns` runs a scratch-based image
-// with no shell to run one in, and `pictrs` has none defined. Every other
-// default-enabled service without a healthcheck is treated as a one-shot, so
-// a new long-running service without a healthcheck must be added here; until
-// it is, the test fails for it, which is the safe direction.
+// with no shell to run one in. Services with profiles (pictrs among them,
+// behind lemmy019) are skipped before this map is consulted, so they never
+// need an entry. Every other default-enabled service without a healthcheck
+// is treated as a one-shot, so a new long-running service without a
+// healthcheck must be added here; until it is, the test fails for it, which
+// is the safe direction.
 var longRunningServicesWithoutHealthcheck = map[string]bool{
-	"dns":    true,
-	"pictrs": true,
+	"dns": true,
 }
 
 // knownOneShotServices are the e2e stack's services whose containers exit by
@@ -40,12 +41,21 @@ var knownOneShotServices = []string{
 // composeFile is the slice of a compose file this check reads.
 type composeFile struct {
 	Services map[string]composeService `yaml:"services"`
+	Networks map[string]composeNetwork `yaml:"networks"`
 	// Volumes are the top-level named volumes, checked only for presence.
 	Volumes map[string]yaml.Node `yaml:"volumes"`
 }
 
 type composeService struct {
 	Profiles []string `yaml:"profiles"`
+	// Image is the service's image reference, checked where a lane pins one.
+	Image string `yaml:"image"`
+	// Networks, DNS and Ports stay raw nodes: Compose accepts a list or a map
+	// for networks, a string or a list for dns, and short strings or long
+	// maps for ports. compose_network_test.go normalizes them.
+	Networks yaml.Node `yaml:"networks"`
+	DNS      yaml.Node `yaml:"dns"`
+	Ports    yaml.Node `yaml:"ports"`
 	// Healthcheck is only checked for presence, so it stays a raw node.
 	Healthcheck yaml.Node `yaml:"healthcheck"`
 	// DependsOn stays a raw node because Compose accepts two shapes: the
@@ -62,14 +72,17 @@ type composeService struct {
 	Command    yaml.Node `yaml:"command"`
 	// NetworkMode is the raw network_mode, e.g. "service:relay".
 	NetworkMode string `yaml:"network_mode"`
-	// Networks stays a raw node because Compose accepts a list of network
-	// names or a map of network name to settings (aliases, addresses).
-	Networks yaml.Node `yaml:"networks"`
+	// ExtraHosts stays a raw node because Compose accepts a list of
+	// "host:address" / "host=address" strings or a host-to-address map.
+	ExtraHosts yaml.Node `yaml:"extra_hosts"`
 }
 
 // composeDependency is one entry of the long depends_on form.
 type composeDependency struct {
 	Condition string `yaml:"condition"`
+	// Required is nil when the entry does not set it; Compose then treats
+	// the dependency as required.
+	Required *bool `yaml:"required"`
 }
 
 // composeDependencies normalizes a service's depends_on into the long form,

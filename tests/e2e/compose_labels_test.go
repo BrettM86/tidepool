@@ -65,7 +65,13 @@ func TestComposeLabels_TidepoolReachesTheStackLabeler(t *testing.T) {
 		if !slices.Contains(composeNetworkAliases(t, "handle-tls", handleTLS.Networks), host) {
 			t.Errorf("handle-tls has no network alias %q, so tidepool cannot reach https://%s", host, host)
 		}
-		caddyfile := composeCommandText(t, "handle-tls", handleTLS.Command)
+		// handle-tls mounts its Caddyfile from the repo (e2e/handle-tls).
+		caddyfilePath := filepath.Join("..", "..", "e2e", "handle-tls", "Caddyfile")
+		caddyfileRaw, err := os.ReadFile(caddyfilePath)
+		if err != nil {
+			t.Fatalf("read %s: %v", caddyfilePath, err)
+		}
+		caddyfile := string(caddyfileRaw)
 		if !caddySiteProxiesTo(caddyfile, host, covesAppViewInNetworkOrigin) {
 			t.Errorf("handle-tls's Caddyfile has no site block %q proxying to %s:\n%s", host, covesAppViewInNetworkOrigin, caddyfile)
 		}

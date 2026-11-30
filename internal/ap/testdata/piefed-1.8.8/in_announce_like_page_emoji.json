@@ -1,0 +1,23 @@
+{
+  "id": "https://piefed.test/activities/announce/Vt1aL2kE3eM4oJ5",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/like/Vt6lK7eE8mO9jI0",
+    "type": "Like",
+    "actor": "https://piefed.test/u/alice",
+    "object": "https://piefed.test/post/42",
+    "audience": "https://piefed.test/c/tidetest",
+    "content": "❤️"
+  },
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ]
+}

@@ -33,8 +33,15 @@ const (
 // verifier over an in-process fake origin, on one fake clock.
 func originWorld(t *testing.T, opts RecordWriterOptions, hostRPS, globalRPS float64, options ...recordsWorldOption) (*recordsWorld, *fakeOrigin, *fakeClock) {
 	t.Helper()
+	return originWorldOn(t, opts, nil, hostRPS, globalRPS, options...)
+}
+
+// originWorldOn is originWorld with each host's nodeinfo software named by
+// software (a host it does not name is unknown).
+func originWorldOn(t *testing.T, opts RecordWriterOptions, software map[string]string, hostRPS, globalRPS float64, options ...recordsWorldOption) (*recordsWorld, *fakeOrigin, *fakeClock) {
+	t.Helper()
 	origin, clock := newFakeOrigin(), newFakeClock()
-	verifier := newTestVerifier(t, origin, clock, hostRPS, globalRPS)
+	verifier := newTestVerifierOn(t, origin, softwareByHost{names: software}, clock, hostRPS, globalRPS)
 	w := newRecordsWorld(t, opts, append([]recordsWorldOption{withOrigin(verifier, clock)}, options...)...)
 	return w, origin, clock
 }
@@ -73,6 +80,16 @@ func readOriginCheck(t *testing.T, database *sql.DB, activity string) originChec
 }
 
 func verdict(v string) sql.NullString { return sql.NullString{String: v, Valid: true} }
+
+// readAnnouncedBy is a vote_events row's announced_by: the community whose
+// Announce delivered the vote (NULL when none was given).
+func readAnnouncedBy(t *testing.T, database *sql.DB, activity string) sql.NullString {
+	t.Helper()
+	var announcedBy sql.NullString
+	require.NoError(t, database.QueryRow(`
+		SELECT announced_by FROM vote_events WHERE activity_id = $1`, activity).Scan(&announcedBy))
+	return announcedBy
+}
 
 // setOriginCheck stores a verdict checked ago in the past.
 func setOriginCheck(t *testing.T, database *sql.DB, activity, verdict string, ago time.Duration) {
@@ -641,7 +658,7 @@ func TestSweepChecksFreshVotesBeforeRetryingUnavailableOnes(t *testing.T) {
 // meanwhile is not fetched and stays aggregate for the sweep.
 func TestLiveVerificationHoldsOneInlineFetch(t *testing.T) {
 	origin, clock := newFakeOrigin(), newFakeClock()
-	verifier, err := NewOriginVerifier(origin, OriginVerifierOptions{
+	verifier, err := NewOriginVerifier(origin, softwareByHost{}, OriginVerifierOptions{
 		HostRPS: 1, GlobalRPS: 5, Timeout: time.Minute, Now: clock.Now,
 	}, slog.Default())
 	require.NoError(t, err)
@@ -788,7 +805,7 @@ func TestSweepFetchDeadlineBoundsATarpitHost(t *testing.T) {
 	origin, clock := newFakeOrigin(), newFakeClock()
 	// A host gets one fetch per 1000s of the fake clock: the slow host is
 	// tried once in the sweep's budget.
-	verifier, err := NewOriginVerifier(origin, OriginVerifierOptions{
+	verifier, err := NewOriginVerifier(origin, softwareByHost{}, OriginVerifierOptions{
 		HostRPS: 0.001, GlobalRPS: 100, Timeout: time.Minute, Now: clock.Now,
 	}, slog.Default())
 	require.NoError(t, err)
@@ -824,4 +841,58 @@ func TestSweepFetchDeadlineBoundsATarpitHost(t *testing.T) {
 	assert.Equal(t, originCheck{}, readOriginCheck(t, w.db, slowID), "the slow vote stays unchecked")
 	assert.Equal(t, 1, origin.fetches(slowID))
 	assertServed(t, w.db, slowSubject, 1, 0)
+}
+
+// A PieFed-shaped vote the live path did not check (its voter had no repo
+// yet) is checked by the sweep with the announcer stored on its row: the Like
+// id answers 404, the voter serves its Person document and piefed.test runs
+// PieFed, so a vote that arrived in piefed.test's own community's Announce is
+// community_vouched and becomes a record. The same vote stored with no
+// announcer (announced_by NULL) stays not_found and aggregate.
+func TestSweepVouchesWithTheStoredAnnouncer(t *testing.T) {
+	tests := []struct {
+		name            string
+		communityIRI    string
+		wantAnnouncedBy sql.NullString
+		wantVerdict     string
+		wantRecord      bool
+	}{
+		{name: "announced by the voter's own PieFed community", communityIRI: piefedGroupID,
+			wantAnnouncedBy: sql.NullString{String: piefedGroupID, Valid: true},
+			wantVerdict:     "community_vouched", wantRecord: true},
+		{name: "no announcer stored", communityIRI: "",
+			wantAnnouncedBy: sql.NullString{},
+			wantVerdict:     "not_found", wantRecord: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w, origin, _ := originWorldOn(t, recordsBoth, map[string]string{"piefed.test": "piefed"}, 1, 5)
+			ctx := context.Background()
+			followCommunity(t, w.db, piefedGroupID, testDID)
+			// No repo yet: the live path does not check the vote.
+			w.bridgedVoter(t, piefedBobID, bobDID, store.ConsentStateOK, false)
+			origin.answer(piefedBobID, originAnswer{object: &ap.Object{ID: piefedBobID, Type: ap.TypePerson}})
+			id := "https://piefed.test/activities/like/Sw1eE2pV3oU4cH5"
+
+			require.NoError(t, w.agg.ApplyVote(ctx, like(id, piefedBobID, subjectPost), tc.communityIRI))
+			require.Equal(t, originCheck{}, readOriginCheck(t, w.db, id), "the live path left the check to the sweep")
+			w.giveRepo(t, bobDID)
+
+			require.NoError(t, w.writer.Sweep(ctx))
+
+			assert.Equal(t, verdict(tc.wantVerdict), readOriginCheck(t, w.db, id).verdict)
+			assert.Equal(t, tc.wantAnnouncedBy, readAnnouncedBy(t, w.db, id))
+			if tc.wantRecord {
+				records := w.voteRecords(t, bobDID)
+				require.Len(t, records, 1, "the vouched Like becomes a record")
+				assert.Equal(t, map[string]any{"uri": subjectATURI, "cid": testCID}, records[0].Value["subject"])
+				assert.Equal(t, written(), readVoteRow(t, w.db, id).recordState)
+				assertServed(t, w.db, subjectPost, 0, 0)
+				return
+			}
+			assert.Empty(t, w.voteRecords(t, bobDID))
+			assert.Equal(t, sql.NullString{}, readVoteRow(t, w.db, id).recordState, "an unvouched vote stays aggregate")
+			assertServed(t, w.db, subjectPost, 1, 0)
+		})
+	}
 }

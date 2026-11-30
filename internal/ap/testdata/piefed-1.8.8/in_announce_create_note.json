@@ -1,0 +1,58 @@
+{
+  "id": "https://piefed.test/activities/announce/Nt5eA8bC1dE4fG7",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/create/Rp2lY5zA8bC1dE4",
+    "type": "Create",
+    "actor": "https://piefed.test/u/alice",
+    "object": {
+      "id": "https://piefed.test/comment/7",
+      "url": "https://piefed.test/comment/7",
+      "type": "Note",
+      "attributedTo": "https://piefed.test/u/alice",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://piefed.test/c/tidetest"
+      ],
+      "tag": [],
+      "audience": "https://piefed.test/c/tidetest",
+      "content": "<p>Agreed, <em>good</em> find.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Agreed, *good* find.",
+        "mediaType": "text/markdown"
+      },
+      "inReplyTo": "https://piefed.test/post/42",
+      "published": "2026-11-02T12:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "contentMap": {
+        "en": "<p>Agreed, <em>good</em> find.</p>\n"
+      },
+      "distinguished": false,
+      "flair": ""
+    },
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://piefed.test/c/tidetest"
+    ],
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

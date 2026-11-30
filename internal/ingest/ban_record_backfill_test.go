@@ -486,6 +486,104 @@ func TestTheBanRecordBackfillLeavesABridgedBanWithANewerEventUndecided(t *testin
 	}
 }
 
+// TestTheBanRecordBackfillReadsAPieFedUnbanMomentAsALift is chunk 29's B8: the
+// back-fill's recorded-history replay applies the live path's clause 4. PieFed
+// (and PyLova) announce an unban as Announce{Undo{Block}} whose undone Block's
+// endTime and expires are the unban moment U (piefed
+// app/community/routes.py:1735-1736 expiry=utcnow(); app/shared/tasks/blocks.py:125-126).
+// Judged at the Undo's received_at, U not after that moment and not before the
+// standing ban's createdAt (its Block's received_at) lifts the standing ban,
+// even a permanent one.
+//
+// GIVEN person L's recorded permanent PieFed-shape Block (expires 2100-01-01)
+// received 2026-11-01, then its Undo naming U=2026-11-03T09:30:12Z received
+// 2026-11-03T09:31:00Z; and person S's Block received 2026-11-04 with the same
+// Undo (U before that ban) received 2026-11-05, WHEN the back-fill runs THEN
+// L's ban is lifted (no record) and S's ban stands (its record is published).
+// S is a guard: the stale order is refused before and after clause 4.
+func TestTheBanRecordBackfillReadsAPieFedUnbanMomentAsALift(t *testing.T) {
+	world := newUpstreamBanWorld(t)
+	h := world.h
+	community := world.communityC
+	lifted := mintBackfillPerson(world, "BrB8Lifted")
+	stale := mintBackfillPerson(world, "BrB8Stale")
+	// Activity ids on the community's host, as the file's other recorded histories;
+	// the PieFed shape is the undone Block's endTime and expires.
+	const act = "https://lemmy.world/activities/announce/"
+	permanent := map[string]any{"removeData": false, "summary": "piefed: spam",
+		"endTime": "2100-01-01T00:00:00Z", "expires": "2100-01-01T00:00:00Z"}
+	unbanMoment := map[string]any{"removeData": false, "summary": "Un-banned",
+		"endTime": "2026-11-03T09:30:12Z", "expires": "2026-11-03T09:30:12Z"}
+
+	enqueueProcessed(t, h, community, communityBlockAnnounce(community, act+"block/br-b8-lifted", lifted.id, permanent),
+		time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC))
+	enqueueProcessed(t, h, community, communityUndoBlockAnnounce(community, act+"undo/br-b8-lifted",
+		act+"block/br-b8-lifted-unban", lifted.id, unbanMoment),
+		time.Date(2026, 11, 3, 9, 31, 0, 0, time.UTC))
+
+	enqueueProcessed(t, h, community, communityBlockAnnounce(community, act+"block/br-b8-stale", stale.id, permanent),
+		time.Date(2026, 11, 4, 0, 0, 0, 0, time.UTC))
+	enqueueProcessed(t, h, community, communityUndoBlockAnnounce(community, act+"undo/br-b8-stale",
+		act+"block/br-b8-stale-unban", stale.id, unbanMoment),
+		time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC))
+
+	report := runBanBackfill(t, h, map[string]any{"dry_run": false})
+	assert.Equal(t, []banKey{{community: ubCommunityCDID, subject: stale.did}}, publishedOf(report),
+		"only the ban the stale-order Undo could not lift is published")
+	assert.Empty(t, report.Undecidable)
+	assert.Zero(t, report.Failed)
+
+	_, _, found := banRecord(t, h, ubCommunityCDID, lifted.did)
+	assert.False(t, found, "an unban moment after the ban's createdAt lifts the permanent ban: no record")
+	record, _, found := banRecord(t, h, ubCommunityCDID, stale.did)
+	if assert.True(t, found, "an unban moment before the ban's createdAt is stale: the ban stands") {
+		standingExpiry := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+		assertBanRecordFields(t, record, stale.did, "piefed: spam", &standingExpiry)
+	}
+}
+
+// TestTheBanRecordBackfillJudgesAnUnbanMomentAtTheUndosReceipt pins B8's
+// evaluation clock to the Undo's received_at, not the back-fill's own clock.
+// A Lemmy Undo of a timed ban names that ban's expiry U; received while U was
+// still ahead, the live path refused it as stale against a permanent ban.
+// Back-filled after U has passed, it must be refused the same way.
+//
+// GIVEN person P's recorded permanent Block received at T0, then an Undo
+// naming U received at T1, with T0 < T1 < U < now, WHEN the back-fill runs
+// THEN P's permanent ban stands (its record is published).
+func TestTheBanRecordBackfillJudgesAnUnbanMomentAtTheUndosReceipt(t *testing.T) {
+	world := newUpstreamBanWorld(t)
+	h := world.h
+	community := world.communityC
+	person := mintBackfillPerson(world, "BrB8Clock")
+	const act = "https://lemmy.world/activities/announce/"
+
+	now := time.Now().UTC().Truncate(time.Second)
+	day := 24 * time.Hour
+	blockReceived := now.Add(-30 * day)
+	undoReceived := now.Add(-20 * day)
+	undoneExpiry := now.Add(-10 * day)
+
+	enqueueProcessed(t, h, community, communityBlockAnnounce(community, act+"block/br-b8-clock", person.id,
+		map[string]any{"removeData": false, "summary": "lemmy: permanent"}),
+		blockReceived)
+	enqueueProcessed(t, h, community, communityUndoBlockAnnounce(community, act+"undo/br-b8-clock",
+		act+"block/br-b8-clock-timed", person.id,
+		map[string]any{"removeData": false, "expires": undoneExpiry.Format(time.RFC3339)}),
+		undoReceived)
+
+	report := runBanBackfill(t, h, map[string]any{"dry_run": false})
+	assert.Equal(t, []banKey{{community: ubCommunityCDID, subject: person.did}}, publishedOf(report),
+		"an Undo naming an expiry still ahead at its receipt is stale: the permanent ban is published")
+	assert.Empty(t, report.Undecidable)
+	assert.Zero(t, report.Failed)
+
+	record, _, found := banRecord(t, h, ubCommunityCDID, person.did)
+	if assert.True(t, found, "the permanent ban stands") {
+		assertBanRecordFields(t, record, person.did, "lemmy: permanent", nil)
+	}
+}
+
 // insertRecordedEvent writes an inbox row straight to the table, for a
 // payload the inbox would refuse to parse: poisoned at a minute after receipt.
 func insertRecordedEvent(t *testing.T, h *harness, actorID, activityID string, payload []byte, receivedAt time.Time) {

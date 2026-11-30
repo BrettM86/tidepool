@@ -218,8 +218,13 @@ func TestInboxTombstoneConfirmationRateLimited(t *testing.T) {
 }
 
 // TestFollowRetrierResendsStalePending: a subscription stuck in pending
-// past the threshold gets a fresh Follow (new activity id) and consumes one
-// attempt; an exhausted budget stops the retries.
+// past the threshold is re-followed across two claims, each consuming one
+// attempt: the first sends only Undo{Follow}, the next a fresh Follow (new
+// activity id). An exhausted budget stops the retries. The Undo is there
+// because PieFed and PyLova never re-Accept a Follow from a member they
+// already hold (piefed app/activitypub/routes.py:942-959); it goes out on its
+// own claim because those peers queue inbox POSTs (piefed routes.py:728-731),
+// and an Undo processed after the Follow would delete the new membership.
 func TestFollowRetrierResendsStalePending(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -254,36 +259,51 @@ func TestFollowRetrierResendsStalePending(t *testing.T) {
 
 	retrier.Sweep(ctx)
 	h.mu.Lock()
-	require.Len(t, h.inboxLog, deliveries+1, "the sweep must re-send exactly one Follow")
-	resent := h.inboxLog[len(h.inboxLog)-1]
+	resentLog := append([][]byte(nil), h.inboxLog[deliveries:]...)
 	h.mu.Unlock()
-	follow, err := ap.ParseObject(resent)
+	require.Equal(t, []string{"Undo"}, activityTypes(t, resentLog),
+		"the first claim only withdraws the old Follow")
+	community, err = h.communities.GetByAPGroupID(ctx, groupID)
 	require.NoError(t, err)
-	assert.Equal(t, ap.TypeFollow, follow.Type)
+	assert.Equal(t, 2, community.FollowAttempts)
+	assert.Equal(t, store.FollowStatePending, community.FollowState)
+
+	retrier.Sweep(ctx)
+	h.mu.Lock()
+	resentLog = append([][]byte(nil), h.inboxLog[deliveries:]...)
+	h.mu.Unlock()
+	require.Equal(t, []string{"Undo", "Follow"}, activityTypes(t, resentLog),
+		"the next claim sends a fresh Follow")
+	undo, err := ap.ParseObject(resentLog[0])
+	require.NoError(t, err)
+	require.NotNil(t, undo.Object)
+	assert.Equal(t, ap.TypeFollow, undo.Object.Type)
+	require.NotNil(t, undo.Object.Actor)
+	assert.Equal(t, h.service.ID, undo.Object.Actor.ID)
+	require.NotNil(t, undo.Object.Object)
+	assert.Equal(t, groupID, undo.Object.Object.ID)
+	follow, err := ap.ParseObject(resentLog[1])
+	require.NoError(t, err)
 	assert.Equal(t, groupID, follow.Object.ID)
 	prev, err := ap.ParseObject([]byte(firstFollow))
 	require.NoError(t, err)
 	assert.NotEqual(t, prev.ID, follow.ID,
 		"a re-sent Follow must mint a FRESH activity id (Lemmy dedupes by id)")
 
-	community, err = h.communities.GetByAPGroupID(ctx, groupID)
-	require.NoError(t, err)
-	assert.Equal(t, 2, community.FollowAttempts)
-
-	// One more sweep consumes the last attempt; after that the budget is
-	// exhausted and sweeps stop sending.
-	retrier.Sweep(ctx)
+	// The Follow claim consumed the last attempt; after that the budget is
+	// exhausted and sweeps stop sending. Every pending row is instantly stale
+	// here, so the unanswered final Follow is given up.
 	retrier.Sweep(ctx)
 	retrier.Sweep(ctx)
 	h.mu.Lock()
 	total := len(h.inboxLog)
 	h.mu.Unlock()
-	assert.Equal(t, deliveries+2, total, "retries stop at the attempt budget")
+	assert.Equal(t, deliveries+2, total, "retries stop at the attempt budget (an Undo claim, then a Follow claim)")
 	community, err = h.communities.GetByAPGroupID(ctx, groupID)
 	require.NoError(t, err)
 	assert.Equal(t, 3, community.FollowAttempts)
-	assert.Equal(t, store.FollowStatePending, community.FollowState,
-		"an exhausted budget leaves the state pending for the operator to see")
+	assert.Equal(t, store.FollowStateGaveUp, community.FollowState,
+		"an exhausted budget whose final Follow went unanswered reads gave_up for the operator to see")
 
 	// An accepted community is never touched.
 	require.NoError(t, h.communities.SetFollowState(ctx, groupID, store.FollowStateAccepted))
@@ -291,6 +311,22 @@ func TestFollowRetrierResendsStalePending(t *testing.T) {
 	h.mu.Lock()
 	assert.Len(t, h.inboxLog, total, "accepted subscriptions are not re-followed")
 	h.mu.Unlock()
+	community, err = h.communities.GetByAPGroupID(ctx, groupID)
+	require.NoError(t, err)
+	assert.Equal(t, store.FollowStateAccepted, community.FollowState,
+		"an accepted community at the attempt budget is not given up")
+}
+
+// activityTypes is the type of each captured activity, in order.
+func activityTypes(t *testing.T, log [][]byte) []string {
+	t.Helper()
+	types := make([]string, 0, len(log))
+	for _, raw := range log {
+		activity, err := ap.ParseObject(raw)
+		require.NoError(t, err)
+		types = append(types, activity.Type)
+	}
+	return types
 }
 
 // captureHandler is a minimal slog.Handler recording the level and message of
@@ -321,11 +357,10 @@ func (c *captureHandler) has(level slog.Level, substr string) bool {
 	return false
 }
 
-// TestFollowRetrierAcceptMidCycleNotClobbered pins the race the atomic claim
-// closes: an Accept that flips a subscription to accepted AFTER the retrier
-// claimed the row (but before it sends) must NOT be downgraded back to
-// pending. resend writes no follow_state at all — the claim is the only
-// state-touching step, and it only matches pending rows.
+// TestFollowRetrierAcceptMidCycleNotClobbered: an Accept that flips a
+// subscription to accepted AFTER the retrier claimed the row (but before it
+// sends) must NOT be downgraded back to pending, and the claim must send
+// nothing: an Undo would withdraw the membership that Accept confirmed.
 func TestFollowRetrierAcceptMidCycleNotClobbered(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -358,12 +393,11 @@ func TestFollowRetrierAcceptMidCycleNotClobbered(t *testing.T) {
 	before := len(h.inboxLog)
 	h.mu.Unlock()
 
-	// resend sends the (now redundant, harmless) Follow but must not touch
-	// state.
+	// resend's conditional write finds the row accepted, and nothing is sent.
 	retrier.resend(ctx, claimed[0])
 
 	h.mu.Lock()
-	assert.Len(t, h.inboxLog, before+1, "the claimed Follow is still delivered")
+	assert.Len(t, h.inboxLog, before, "nothing is sent for a row accepted since the claim")
 	h.mu.Unlock()
 	community, err := h.communities.GetByAPGroupID(ctx, groupID)
 	require.NoError(t, err)
@@ -372,9 +406,12 @@ func TestFollowRetrierAcceptMidCycleNotClobbered(t *testing.T) {
 }
 
 // TestFollowRetrierExhaustionLogsLoudly: the final budgeted send emits a loud
-// Error log — the subscription will stay pending forever (no later sweep can
-// claim it) and only an operator re-subscribe recovers it, so the old
-// misleading "will retry" must be gone.
+// Error log — no later sweep claims the row again (it reads gave_up once the
+// final Follow goes stale unanswered) and only the operator recovers it (a
+// re-subscribe sends a fresh Follow and restores the retry budget), so the old
+// misleading "will retry" must be gone. The retrier's threshold is an hour and
+// the subscribe's Follow is backdated past it: the final Follow the sweep sends
+// is fresh, so the row is still pending after it.
 func TestFollowRetrierExhaustionLogsLoudly(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -392,11 +429,12 @@ func TestFollowRetrierExhaustionLogsLoudly(t *testing.T) {
 		Client:      h.client,
 		Communities: h.communities,
 		Service:     h.service,
-		ResendAfter: time.Nanosecond,
+		ResendAfter: time.Hour,
 		MaxAttempts: 2, // subscribe already burned attempt 1; the next send is final
 		Logger:      slog.New(capture),
 	})
 	require.NoError(t, err)
+	h.backdateFollowRequest(t, groupID)
 
 	retrier.Sweep(ctx)
 

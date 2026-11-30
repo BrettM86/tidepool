@@ -404,3 +404,109 @@ func seedDeliveredVoteActivity(t *testing.T, database *sql.DB, activityID, actor
 		activityID, "https://lemmy.world/inbox", "https://lemmy.world/c/technology")
 	require.NoError(t, err)
 }
+
+// TestRecastDivergences_AVoteLemmyRefusedSupersedesTheEarlierDeliveredOne pins
+// the refusal exclusion over the two seeds of the worker's
+// TestWorker_VoteNotAllowedMarksTheVoteRefused. Lemmy 1.0's check_vote_settings
+// removes the person's earlier vote on the item before answering
+// vote_not_allowed, so after a refused later vote the peer holds no vote of
+// ours and the earlier delivered one is not a divergence. A later vote poisoned
+// with any other class proves nothing about the peer, and the earlier delivered
+// vote stays reported.
+func TestRecastDivergences_AVoteLemmyRefusedSupersedesTheEarlierDeliveredOne(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// seed writes the history and the ledger, and returns the activity ids
+		// the report must name.
+		seed func(t *testing.T, database *sql.DB, subject string) []string
+	}{
+		{
+			name: "re-cast on the same row",
+			seed: func(t *testing.T, database *sql.DB, subject string) []string {
+				likeA1 := "https://coves.social/ap/activity/dv-vna-recast-like"
+				dislikeA2 := "https://coves.social/ap/activity/dv-vna-recast-dislike"
+				seedDeliveredVoteActivity(t, database, likeA1, dvPersonaDID, subject, "Like")
+				seedPoisonedVoteActivity(t, database, dislikeA2, dvPersonaDID, subject, "Dislike", DeliveryClassVoteNotAllowed)
+				seedOutboundVoteRow(t, database, "3lzdvvnarecast", subject, "down", dislikeA2, "refused", "")
+				return nil
+			},
+		},
+		{
+			name: "replacement under a new record",
+			seed: func(t *testing.T, database *sql.DB, subject string) []string {
+				likeA := "https://coves.social/ap/activity/dv-vna-new-like-a"
+				undoA := "https://coves.social/ap/activity/dv-vna-new-undo-a"
+				likeB := "https://coves.social/ap/activity/dv-vna-new-like-b"
+				seedDeliveredVoteActivity(t, database, likeA, dvPersonaDID, subject, "Like")
+				seedPoisonedVoteActivity(t, database, undoA, dvPersonaDID, subject, "Undo", DeliveryClassTransport)
+				seedOutboundVoteRow(t, database, "3lzdvvnaoldaa", subject, "up", likeA, "undone", undoA)
+				seedPoisonedVoteActivity(t, database, likeB, dvPersonaDID, subject, "Like", DeliveryClassVoteNotAllowed)
+				seedOutboundVoteRow(t, database, "3lzdvvnanewbb", subject, "up", likeB, "refused", "")
+				return nil
+			},
+		},
+		{
+			name: "a later vote poisoned by an ordinary 4xx",
+			seed: func(t *testing.T, database *sql.DB, subject string) []string {
+				likeA1 := "https://coves.social/ap/activity/dv-vna-4xx-like"
+				dislikeA2 := "https://coves.social/ap/activity/dv-vna-4xx-dislike"
+				seedDeliveredVoteActivity(t, database, likeA1, dvPersonaDID, subject, "Like")
+				seedPoisonedVoteActivity(t, database, dislikeA2, dvPersonaDID, subject, "Dislike", DeliveryClass4xx)
+				seedOutboundVoteRow(t, database, "3lzdvvna4xx", subject, "down", dislikeA2, "pending", "")
+				return []string{likeA1}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := divergenceTestDB(t)
+			ctx := context.Background()
+			subject := "at://" + dvPersonaDID + "/social.coves.community.postv2/3lzdvvnapost"
+			want := tc.seed(t, database, subject)
+
+			divergences := NewDivergences(database)
+			found, err := divergences.RecastDivergences(ctx)
+			require.NoError(t, err)
+			got := make([]string, 0, len(found))
+			for _, entry := range found {
+				got = append(got, entry.DeliveredActivityID)
+			}
+			assert.ElementsMatch(t, want, got)
+
+			total, err := divergences.RecastDivergenceCount(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, len(want), total, "the count describes the same population as the list")
+		})
+	}
+}
+
+// seedPoisonedVoteActivity writes one activity whose only delivery poisoned
+// with class, one second after the delivered seeds so it is the
+// LATER activity for the pair.
+func seedPoisonedVoteActivity(t *testing.T, database *sql.DB, activityID, actorDID, subject, kind, class string) {
+	t.Helper()
+	ctx := context.Background()
+	_, err := database.ExecContext(ctx, `
+		INSERT INTO outbound_activities (activity_id, actor_did, kind, payload, parent_at_uri, created_at)
+		VALUES ($1, $2, $3, '{"type":"Like"}'::jsonb, $4, now() + interval '1 second')`,
+		activityID, actorDID, kind, subject)
+	require.NoError(t, err)
+	_, err = database.ExecContext(ctx, `
+		INSERT INTO outbound_deliveries (activity_id, target_inbox, ordering_key, state,
+		                                 attempts, last_status_code, last_error_class)
+		VALUES ($1, $2, $3, 'poisoned', 1, 400, $4)`,
+		activityID, "https://lemmy.world/inbox", "https://lemmy.world/c/technology", class)
+	require.NoError(t, err)
+}
+
+// seedOutboundVoteRow writes one ledger row for dvPersonaDID on subject.
+func seedOutboundVoteRow(t *testing.T, database *sql.DB, rkey, subject, direction, currentActivityID, deliveredState, retractionActivityID string) {
+	t.Helper()
+	_, err := database.ExecContext(context.Background(), `
+		INSERT INTO outbound_votes (vote_at_uri, actor_did, subject_at_uri, subject_ap_id, community_did,
+		                            direction, current_activity_id, delivered_state, retraction_activity_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''))`,
+		"at://"+dvPersonaDID+"/social.coves.feed.vote/"+rkey, dvPersonaDID, subject,
+		"https://lemmy.world/post/9004", dvCommunityDID, direction, currentActivityID, deliveredState,
+		retractionActivityID)
+	require.NoError(t, err)
+}

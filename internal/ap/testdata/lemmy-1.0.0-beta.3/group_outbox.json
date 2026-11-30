@@ -1,0 +1,93 @@
+{
+  "type": "OrderedCollection",
+  "id": "https://lemmy10.test/c/tech/outbox",
+  "totalItems": 2,
+  "orderedItems": [
+    {
+      "actor": "https://lemmy10.test/c/tech",
+      "to": [
+        "https://lemmy10.test/c/tech",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "object": {
+        "actor": "https://lemmy10.test/u/alice",
+        "to": [
+          "https://lemmy10.test/c/tech",
+          "https://www.w3.org/ns/activitystreams#Public"
+        ],
+        "object": {
+          "type": "Page",
+          "id": "https://lemmy10.test/post/5",
+          "attributedTo": "https://lemmy10.test/u/alice",
+          "to": [
+            "https://lemmy10.test/c/tech",
+            "https://www.w3.org/ns/activitystreams#Public"
+          ],
+          "cc": [],
+          "name": "another outbox test",
+          "mediaType": "text/html",
+          "attachment": [],
+          "sensitive": false,
+          "published": "2026-09-18T17:19:45.895163Z",
+          "audience": "https://lemmy10.test/c/tech",
+          "tag": [],
+          "context": "https://lemmy10.test/post/5/context"
+        },
+        "cc": [
+          "https://lemmy10.test/c/tech"
+        ],
+        "audience": "https://lemmy10.test/c/tech",
+        "type": "Create",
+        "id": "https://lemmy10.test/activities/create/65f7f67cd7a2cbab3ed910530ebb825696abc0cdce97507379884d344ea9c053"
+      },
+      "cc": [
+        "https://lemmy10.test/c/tech/followers"
+      ],
+      "type": "Announce",
+      "id": "https://lemmy10.test/activities/announce/create/57067f172d2f66fb79a89c6ab7f31da5428e02b3177d198feb5a76fe5197797a"
+    },
+    {
+      "actor": "https://lemmy10.test/c/tech",
+      "to": [
+        "https://lemmy10.test/c/tech",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "object": {
+        "actor": "https://lemmy10.test/u/alice",
+        "to": [
+          "https://lemmy10.test/c/tech",
+          "https://www.w3.org/ns/activitystreams#Public"
+        ],
+        "object": {
+          "type": "Page",
+          "id": "https://lemmy10.test/post/4",
+          "attributedTo": "https://lemmy10.test/u/alice",
+          "to": [
+            "https://lemmy10.test/c/tech",
+            "https://www.w3.org/ns/activitystreams#Public"
+          ],
+          "cc": [],
+          "name": "outbox test",
+          "mediaType": "text/html",
+          "attachment": [],
+          "sensitive": false,
+          "published": "2026-09-18T17:19:05.763109Z",
+          "audience": "https://lemmy10.test/c/tech",
+          "tag": [],
+          "context": "https://lemmy10.test/post/4/context"
+        },
+        "cc": [
+          "https://lemmy10.test/c/tech"
+        ],
+        "audience": "https://lemmy10.test/c/tech",
+        "type": "Create",
+        "id": "https://lemmy10.test/activities/create/66325bbb2da58f407020718c78539496e4a618c7f35b1c983b59340e7916116f"
+      },
+      "cc": [
+        "https://lemmy10.test/c/tech/followers"
+      ],
+      "type": "Announce",
+      "id": "https://lemmy10.test/activities/announce/create/4585218b7623ff7e7155d1932571f5e4c60a9c504edb1bf97e77f9a116b80850"
+    }
+  ]
+}

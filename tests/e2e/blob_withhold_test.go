@@ -21,18 +21,21 @@ import (
 // does not bring the bytes back; the operator's lift serves the original
 // bytes again with no further upstream change.
 func TestBlobWithhold_OperatorWithholdSurvivesEditAndLifts(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	community, _ := setupSubscribedCommunity(t, h, "withhold")
-	user := h.registerUser(t, h.uniqueName(t, "wanda"))
+	user := h.peer.RegisterUser(t, h.uniqueName(t, "wanda"))
 
 	// Bytes unique to this run: a withhold left behind by a failed run must
 	// not reach another test's (or another run's) image.
-	imageURL := user.uploadImage(t, "withhold.png", makeUniqueTestPNG(t, h.suffix+"/"+t.Name()))
+	imageURL := user.UploadImage(t, "withhold.png", makeUniqueTestPNG(t, h.suffix+"/"+t.Name()))
 
 	l := h.newListener(t, cursorNow(), colPostV2)
 	title := "Withheld image post " + h.suffix
-	post := user.createImagePost(t, community.ID, title, imageURL, "withheld e2e image", false)
+	post := user.CreateImagePost(t, community.ID, title, imageURL, "withheld e2e image", false)
 
 	createEv := l.await("image post create", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "title")
@@ -65,7 +68,7 @@ func TestBlobWithhold_OperatorWithholdSurvivesEditAndLifts(t *testing.T) {
 	}
 
 	const editedBody = "edited while the image is withheld"
-	user.editPost(t, post.ID, editedBody)
+	user.EditPost(t, post.ID, editedBody)
 	updateEv := l.await("withheld image post update", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "content")
 		return e.Commit.Collection == colPostV2 && e.Commit.Operation == opUpdate &&

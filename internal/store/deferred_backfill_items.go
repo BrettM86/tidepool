@@ -67,8 +67,9 @@ type DeferredBackfillItems interface {
 	// community-announced when item's row came from the inbox, keeping the
 	// row: content that landed while the row stays for its replies. A
 	// missing mapping is an error satisfying errors.IsNotFound. A row not
-	// from the inbox, or gone, changes nothing.
-	MarkInboxContentAnnounced(ctx context.Context, item DeferredItem, contentIRI string) error
+	// from the inbox, or gone, changes nothing. inbox reports whether the
+	// row came from the inbox.
+	MarkInboxContentAnnounced(ctx context.Context, item DeferredItem, contentIRI string) (inbox bool, err error)
 }
 
 type postgresDeferredBackfillItems struct {
@@ -221,32 +222,33 @@ func (r *postgresDeferredBackfillItems) DeleteLandedItem(ctx context.Context, it
 }
 
 // MarkInboxContentAnnounced marks contentIRI community-announced when item's
-// row came from the inbox, leaving the row in place.
-func (r *postgresDeferredBackfillItems) MarkInboxContentAnnounced(ctx context.Context, item DeferredItem, contentIRI string) error {
+// row came from the inbox, leaving the row in place, and reports whether it
+// did.
+func (r *postgresDeferredBackfillItems) MarkInboxContentAnnounced(ctx context.Context, item DeferredItem, contentIRI string) (bool, error) {
 	var source string
 	err := r.db.QueryRowContext(ctx, `
 		SELECT source FROM backfill_deferred_items WHERE object_iri = $1 AND community_ap_id = $2`,
 		item.ObjectIRI, item.CommunityAPID).Scan(&source)
 	switch {
 	case stderrors.Is(err, sql.ErrNoRows):
-		return nil
+		return false, nil
 	case err != nil:
-		return fmt.Errorf("read source of deferred item %q in %q: %w", item.ObjectIRI, item.CommunityAPID, err)
+		return false, fmt.Errorf("read source of deferred item %q in %q: %w", item.ObjectIRI, item.CommunityAPID, err)
 	}
 	if source != deferredSourceInbox {
-		return nil
+		return false, nil
 	}
 	result, err := r.db.ExecContext(ctx,
 		`UPDATE ap_objects SET arrival = 'community_announced' WHERE ap_id = $1`, contentIRI)
 	if err != nil {
-		return fmt.Errorf("mark landed inbox item %q community announced: %w", contentIRI, err)
+		return true, fmt.Errorf("mark landed inbox item %q community announced: %w", contentIRI, err)
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("mark landed inbox item %q community announced: rows affected: %w", contentIRI, err)
+		return true, fmt.Errorf("mark landed inbox item %q community announced: rows affected: %w", contentIRI, err)
 	}
 	if affected == 0 {
-		return errors.NewNotFoundError("ap_object", contentIRI)
+		return true, errors.NewNotFoundError("ap_object", contentIRI)
 	}
-	return nil
+	return true, nil
 }

@@ -319,8 +319,11 @@ Community takedowns:
 
 - A label on a bridged community's bare DID removes the community. Tidepool
   records the removal with the community's follow state and follow
-  provenance and sets the follow state to `none`; once the label is committed
-  it sends `Undo{Follow}`. The removal records the `Undo{Follow}` as owed; a
+  provenance. A `pending`, `accepted` or `gave_up` community (a `gave_up`
+  community's final Follow may have reached the peer) is set to `none`, and
+  once the label is committed it is sent `Undo{Follow}`; a `none` or
+  `rejected` one keeps its state and is sent nothing. The removal records the
+  `Undo{Follow}` as owed; a
   failed send stays owed and the follow retrier resends it at its start and
   every sweep. Records already bridged stay.
 - While the removal stands, nothing follows the community again: a follow

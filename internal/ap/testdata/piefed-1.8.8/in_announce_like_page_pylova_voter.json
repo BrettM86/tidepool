@@ -1,0 +1,22 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "actor": "https://piefed.test/c/tidetest",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "id": "https://pylova.test/activities/like/Pl1aB2cD3eF4gH5",
+    "type": "Like",
+    "actor": "https://pylova.test/u/alice",
+    "object": "https://piefed.test/post/42",
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "type": "Announce",
+  "id": "https://piefed.test/activities/announce/Py2aB3cD4eF5gH6"
+}

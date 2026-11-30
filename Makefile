@@ -124,6 +124,52 @@ test: test-db-up test-s3-up ## Run the test suite against real postgres and MinI
 
 ##@ End-to-end (real Lemmy + PLC + Jetstream)
 
+# PEER selects the e2e peer lane (default lemmy019). On e2e, e2e-up and
+# e2e-test it sets both the compose profiles and TIDEPOOL_E2E_PEER, overriding
+# any inherited values (PEER=mbin adds the https profile); e2e-logs and
+# e2e-down keep COMPOSE_PROFILES (default lemmy019; tear the mbin lane down
+# with COMPOSE_PROFILES=mbin,https). Exported so the suite's own `docker compose` calls see the same
+# profiles as the stack. Keep E2E_KNOWN_PEERS in step with knownPeers() in
+# tests/e2e/peer_selection.go.
+E2E_KNOWN_PEERS := lemmy019 lemmy10 piefed pylova mbin
+PEER ?= lemmy019
+ifneq ($(filter e2e e2e-up e2e-test,$(MAKECMDGOALS)),)
+ifneq ($(words $(PEER)) $(filter $(E2E_KNOWN_PEERS),$(PEER)),1 $(strip $(PEER)))
+$(error unknown PEER '$(PEER)'; known peers: $(E2E_KNOWN_PEERS))
+endif
+endif
+COMPOSE_PROFILES ?= lemmy019
+e2e-logs e2e-down: export COMPOSE_PROFILES := $(COMPOSE_PROFILES)
+e2e e2e-up e2e-test: export TIDEPOOL_E2E_PEER := $(PEER)
+# The Mbin lane runs the bridge over https behind tidepool-tls (profile https):
+# Mbin refuses http ActivityPub ids. Every other lane runs it on plain http.
+ifeq ($(PEER),mbin)
+e2e e2e-up e2e-test: export COMPOSE_PROFILES := mbin,https
+e2e e2e-up e2e-test: export BRIDGE_E2E_SCHEME := https
+else
+e2e e2e-up e2e-test: export COMPOSE_PROFILES := $(PEER)
+e2e e2e-up e2e-test: export BRIDGE_E2E_SCHEME := http
+endif
+# AP_USER_ORIGIN's host (docker-compose.e2e.yml), which the suite also reads
+# (apUserHost): PieFed rejects a comment ap_id whose host has no top-level
+# domain, so the piefed, pylova and mbin lanes name native authors' origin
+# coves-users.test.
+ifneq ($(filter piefed pylova mbin,$(PEER)),)
+e2e e2e-up e2e-test: export AP_USER_E2E_HOST := coves-users.test
+endif
+# The peer API ports e2e-up reports: each lane's handle-tls loopback ports.
+ifeq ($(PEER),lemmy10)
+E2E_PEER_PORTS = lemmy10 127.0.0.1:$(or $(LEMMY10_E2E_PORT),8543) (via handle-tls)
+else ifeq ($(PEER),piefed)
+E2E_PEER_PORTS = piefed 127.0.0.1:$(or $(PIEFED_E2E_PORT),8544) (via handle-tls, https, SNI and Host piefed.test)
+else ifeq ($(PEER),pylova)
+E2E_PEER_PORTS = pylova 127.0.0.1:$(or $(PYLOVA_E2E_PORT),8545) (via handle-tls, https, SNI and Host pylova.test)
+else ifeq ($(PEER),mbin)
+E2E_PEER_PORTS = mbin 127.0.0.1:$(or $(MBIN_E2E_PORT),8546) (via handle-tls, https, SNI and Host mbin.test), tidepool https://tidepool via tidepool-tls
+else
+E2E_PEER_PORTS = lemmy 127.0.0.1:$(or $(LEMMY_E2E_PORT),8541) and lemmy2 127.0.0.1:$(or $(LEMMY2_E2E_PORT),8542) (via handle-tls)
+endif
+
 e2e: ## Full e2e run: build + start the stack, run the suite, tear down (-v)
 	@echo "$(GREEN)Starting e2e stack (first run builds Lemmy from source — grab a coffee)...$(RESET)"
 	@up_status=0; $(E2E_COMPOSE) up -d --build --wait --wait-timeout 600 || up_status=$$?; \
@@ -146,7 +192,7 @@ e2e: ## Full e2e run: build + start the stack, run the suite, tear down (-v)
 
 e2e-up: ## Start the e2e stack and leave it running (for iterating on tests)
 	@$(E2E_COMPOSE) up -d --build --wait --wait-timeout 600
-	@echo "$(GREEN)✓ e2e stack up: tidepool 127.0.0.1:8092, DNS 127.0.0.1:$(or $(TIDEPOOL_E2E_DNS_PORT),5380) (UDP/TCP), lemmy 127.0.0.1:8541, lemmy2 127.0.0.1:$(or $(LEMMY2_E2E_PORT),8542), relay 127.0.0.1:2480, reference pds 127.0.0.1:3081, jetstream 127.0.0.1:6028, coves appview 127.0.0.1:$(or $(COVES_APPVIEW_E2E_PORT),8093) (instance admin coves-admin.pds.test)$(RESET)"
+	@echo "$(GREEN)✓ e2e stack up: tidepool 127.0.0.1:8092, DNS 127.0.0.1:$(or $(TIDEPOOL_E2E_DNS_PORT),5380) (UDP/TCP), $(E2E_PEER_PORTS), relay 127.0.0.1:2480, reference pds 127.0.0.1:3081, jetstream 127.0.0.1:6028, coves appview 127.0.0.1:$(or $(COVES_APPVIEW_E2E_PORT),8093) (instance admin coves-admin.pds.test)$(RESET)"
 
 e2e-test: ## Run the e2e suite against an already-running stack (make e2e-up)
 	@go test -tags e2e,nodynamic -count=1 -parallel 8 -v -timeout 30m ./tests/e2e/...

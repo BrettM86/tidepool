@@ -1,0 +1,22 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000001",
+  "type": "Accept",
+  "actor": "https://mbin.test/m/tech",
+  "object": {
+    "id": "https://bridge.test/activities/follow/REPLACED-BY-TEST",
+    "type": "Follow",
+    "actor": "https://bridge.test/actor",
+    "object": "https://mbin.test/m/tech",
+    "to": [
+      "https://mbin.test/m/tech"
+    ]
+  },
+  "to": [
+    "https://bridge.test/actor"
+  ]
+}

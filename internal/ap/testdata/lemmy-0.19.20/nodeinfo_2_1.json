@@ -1,0 +1,27 @@
+{
+  "version": "2.1",
+  "software": {
+    "name": "lemmy",
+    "version": "0.19.20",
+    "repository": "https://example.invalid/LemmyNet/lemmy",
+    "homepage": "https://example.invalid/"
+  },
+  "protocols": [
+    "activitypub"
+  ],
+  "usage": {
+    "users": {
+      "total": 3,
+      "activeHalfyear": 3,
+      "activeMonth": 2
+    },
+    "localPosts": 1,
+    "localComments": 0
+  },
+  "openRegistrations": true,
+  "services": {
+    "inbound": [],
+    "outbound": []
+  },
+  "metadata": {}
+}

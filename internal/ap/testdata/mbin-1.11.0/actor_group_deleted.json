@@ -1,0 +1,36 @@
+{
+  "type": "Group",
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/m/tech",
+  "name": "tech",
+  "preferredUsername": "tech",
+  "inbox": "https://mbin.test/m/tech/inbox",
+  "outbox": "https://mbin.test/m/tech/outbox",
+  "followers": "https://mbin.test/m/tech/followers",
+  "featured": "https://mbin.test/m/tech/pinned",
+  "url": "https://mbin.test/m/tech",
+  "publicKey": {
+    "id": "https://mbin.test/m/tech#main-key",
+    "owner": "https://mbin.test/m/tech",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+  },
+  "summary": "<p>Technology news and discussion.</p>\n",
+  "source": {
+    "content": "Technology news and discussion.",
+    "mediaType": "text/markdown"
+  },
+  "sensitive": false,
+  "attributedTo": "https://mbin.test/m/tech/moderators",
+  "postingRestrictedToMods": false,
+  "discoverable": true,
+  "indexable": true,
+  "endpoints": {
+    "sharedInbox": "https://mbin.test/f/inbox"
+  },
+  "published": "2026-09-20T10:00:00+00:00",
+  "updated": "2026-09-22T12:00:00+00:00"
+}

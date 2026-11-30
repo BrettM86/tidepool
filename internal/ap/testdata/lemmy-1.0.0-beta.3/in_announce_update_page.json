@@ -1,0 +1,52 @@
+{
+  "actor": "https://lemmy10.test/c/tech",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "actor": "https://lemmy10.test/u/alice",
+    "to": [
+      "https://lemmy10.test/c/tech",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "object": {
+      "type": "Page",
+      "id": "https://lemmy10.test/post/1",
+      "attributedTo": "https://lemmy10.test/u/alice",
+      "to": [
+        "https://lemmy10.test/c/tech",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "audience": "https://lemmy10.test/c/tech",
+      "name": "test post 1",
+      "content": "<p>test body</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "test body",
+        "mediaType": "text/markdown"
+      },
+      "attachment": [
+        {
+          "type": "Link",
+          "href": "https://lemmy10.test/pictrs/image/xl8W7FZfk9.jpg"
+        }
+      ],
+      "sensitive": false,
+      "published": "2026-10-01T10:00:00.123456Z",
+      "updated": "2026-10-01T10:05:00.654321Z",
+      "context": "https://lemmy10.test/post/1/context"
+    },
+    "cc": [
+      "https://lemmy10.test/c/tech"
+    ],
+    "audience": "https://lemmy10.test/c/tech",
+    "type": "Update",
+    "id": "https://lemmy10.test/activities/update/5a4ba4e939deb516e2eff084f45081b830b517a4810d1d1c0f5d4ee33cdbf1bb"
+  },
+  "cc": [
+    "https://lemmy10.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy10.test/activities/announce/update/7e1a0c2e-0000-4000-8000-000000000103"
+}

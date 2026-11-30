@@ -1,0 +1,34 @@
+{
+  "type": "Group",
+  "id": "https://lemmy10.test/c/tech",
+  "preferredUsername": "tech",
+  "inbox": "https://lemmy10.test/inbox",
+  "followers": "https://lemmy10.test/c/tech/followers",
+  "publicKey": {
+    "id": "https://lemmy10.test/c/tech#main-key",
+    "owner": "https://lemmy10.test/c/tech",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+  },
+  "name": "Tech",
+  "description": "A description of tech.",
+  "source": {
+    "content": "Tech news and discussion.",
+    "mediaType": "text/markdown"
+  },
+  "mediaType": "text/html",
+  "summary": "<p>Tech news and discussion.</p>\n",
+  "sensitive": false,
+  "attributedTo": "https://lemmy10.test/c/tech/moderators",
+  "postingRestrictedToMods": false,
+  "outbox": "https://lemmy10.test/c/tech/outbox",
+  "featured": "https://lemmy10.test/c/tech/featured",
+  "language": [],
+  "manuallyApprovesFollowers": false,
+  "published": "2026-09-01T09:00:00.000000Z",
+  "discoverable": false,
+  "tag": [],
+  "postUpvotes": "All",
+  "postDownvotes": "All",
+  "commentUpvotes": "All",
+  "commentDownvotes": "All"
+}

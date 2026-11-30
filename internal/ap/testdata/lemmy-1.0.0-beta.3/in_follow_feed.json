@@ -1,0 +1,9 @@
+{
+  "actor": "https://lemmy10.test/u/alice",
+  "object": "https://lemmy10.test/m/tech",
+  "to": [
+    "https://lemmy10.test/m/tech"
+  ],
+  "type": "Follow",
+  "id": "https://lemmy10.test/activities/follow/7e1a0c2e-0000-4000-8000-000000000004"
+}

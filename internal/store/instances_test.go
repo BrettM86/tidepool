@@ -2,6 +2,9 @@ package store
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +32,7 @@ func TestInstances_HostGoneStreak(t *testing.T) {
 		lateHost       = "late.example"
 	)
 	discoveredAt := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
-	require.NoError(t, repo.RecordSoftware(ctx, discoveredHost, "lemmy", discoveredAt))
+	require.NoError(t, repo.RecordSoftware(ctx, discoveredHost, "lemmy", "lemmy", "", discoveredAt))
 
 	start := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 	steps := []struct {
@@ -134,4 +137,140 @@ func TestInstances_HostGoneStreak(t *testing.T) {
 	assert.Equal(t, "", created.SoftwareName, "a row created by a host-gone record has no software name")
 	assert.True(t, created.FetchedAt.IsZero(),
 		"a row created by a host-gone record has no discovery time, so nodeinfo treats it as stale: got %v", created.FetchedAt)
+}
+
+// migration081BackfillStatement returns migration 081's platform backfill
+// UPDATE from the Up section. testutil.DB has already applied 081, so a row
+// inserted here is never backfilled by the migration itself; the statement
+// is read from the file rather than copied so the test tracks the migration.
+func migration081BackfillStatement(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Clean("../db/migrations/081_instance_platform.sql"))
+	require.NoError(t, err, "migration 081 must be readable; this test tracks the file, not a copy")
+	up := string(raw)
+	if down := strings.Index(up, "-- +goose Down"); down >= 0 {
+		up = up[:down]
+	}
+	start := strings.Index(up, "UPDATE instances")
+	require.GreaterOrEqual(t, start, 0, "migration 081 must backfill platform for legacy rows")
+	rest := up[start:]
+	end := strings.Index(rest, ";")
+	require.Greater(t, end, 0, "the backfill statement must terminate")
+	return rest[:end+1]
+}
+
+// TestInstances_Platform pins the stored origin platform label: a recorded
+// discovery stores it, a later failed discovery keeps both the software name
+// and the label, a failed discovery with no label recorded stores an empty
+// one, and migration 081 labels a legacy row with its software name except
+// a "piefed" one (possibly PyLova), which stays unrecorded.
+func TestInstances_Platform(t *testing.T) {
+	database := testutil.DB(t)
+	testutil.Truncate(t, database, "instances")
+	repo := NewInstances(database)
+	ctx := context.Background()
+	discoveredAt := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+
+	const host = "pylova.example"
+	require.NoError(t, repo.RecordSoftware(ctx, host, "piefed", "pylova", "", discoveredAt))
+	recorded, err := repo.Get(ctx, host)
+	require.NoError(t, err)
+	assert.Equal(t, "piefed", recorded.SoftwareName)
+	require.NotNil(t, recorded.Platform, "a recorded discovery stores its platform")
+	assert.Equal(t, "pylova", *recorded.Platform)
+
+	require.NoError(t, repo.RecordFetchFailure(ctx, host, discoveredAt.Add(25*time.Hour)))
+	failed, err := repo.Get(ctx, host)
+	require.NoError(t, err)
+	assert.Equal(t, "piefed", failed.SoftwareName, "a failed discovery keeps the software name")
+	require.NotNil(t, failed.Platform, "a failed discovery keeps the recorded platform")
+	assert.Equal(t, "pylova", *failed.Platform)
+
+	const legacyHost = "legacy.example"
+	const legacyPieFedHost = "legacy-piefed.example"
+	for legacy, name := range map[string]string{legacyHost: "lemmy", legacyPieFedHost: "piefed"} {
+		_, err = database.ExecContext(ctx,
+			`INSERT INTO instances (host, software_name, fetched_at) VALUES ($1, $2, $3)`,
+			legacy, name, discoveredAt)
+		require.NoError(t, err)
+	}
+	_, err = database.ExecContext(ctx, migration081BackfillStatement(t))
+	require.NoError(t, err)
+
+	legacy, err := repo.Get(ctx, legacyHost)
+	require.NoError(t, err)
+	assert.Equal(t, "lemmy", legacy.SoftwareName)
+	require.NotNil(t, legacy.Platform, "migration 081 labels a legacy row with its software name")
+	assert.Equal(t, "lemmy", *legacy.Platform)
+
+	require.NoError(t, repo.RecordFetchFailure(ctx, legacyHost, discoveredAt.Add(25*time.Hour)))
+	legacyFailed, err := repo.Get(ctx, legacyHost)
+	require.NoError(t, err)
+	assert.Equal(t, "lemmy", legacyFailed.SoftwareName, "a failed discovery keeps a legacy row's software name")
+	require.NotNil(t, legacyFailed.Platform, "a failed discovery keeps a backfilled platform")
+	assert.Equal(t, "lemmy", *legacyFailed.Platform)
+
+	legacyPieFed, err := repo.Get(ctx, legacyPieFedHost)
+	require.NoError(t, err)
+	assert.Equal(t, "piefed", legacyPieFed.SoftwareName)
+	assert.Nil(t, legacyPieFed.Platform,
+		"migration 081 leaves a legacy piefed row unlabelled: it may be PyLova, so it is rediscovered")
+
+	require.NoError(t, repo.RecordFetchFailure(ctx, legacyPieFedHost, discoveredAt.Add(25*time.Hour)))
+	legacyPieFedFailed, err := repo.Get(ctx, legacyPieFedHost)
+	require.NoError(t, err)
+	assert.Equal(t, "piefed", legacyPieFedFailed.SoftwareName)
+	require.NotNil(t, legacyPieFedFailed.Platform, "a failed discovery with no platform recorded stores an empty one, not none")
+	assert.Equal(t, "", *legacyPieFedFailed.Platform)
+
+	const newHost = "new.example"
+	require.NoError(t, repo.RecordFetchFailure(ctx, newHost, discoveredAt))
+	created, err := repo.Get(ctx, newHost)
+	require.NoError(t, err)
+	assert.Equal(t, "", created.SoftwareName)
+	require.NotNil(t, created.Platform, "a failed first discovery stores an empty platform, not none")
+	assert.Equal(t, "", *created.Platform)
+}
+
+// TestInstances_SoftwareVersion pins the stored nodeinfo software.version
+// (migration 082): RecordSoftware stores it and Get returns it, a later
+// failed discovery keeps it, a later discovery replaces it, and a row that
+// never recorded one (created by RecordHostGone or a failed discovery)
+// reads "".
+func TestInstances_SoftwareVersion(t *testing.T) {
+	database := testutil.DB(t)
+	testutil.Truncate(t, database, "instances")
+	repo := NewInstances(database)
+	ctx := context.Background()
+	discoveredAt := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+
+	const host = "lemmy10.example"
+	require.NoError(t, repo.RecordSoftware(ctx, host, "lemmy", "lemmy", "1.0.0-beta.3", discoveredAt))
+	recorded, err := repo.Get(ctx, host)
+	require.NoError(t, err)
+	assert.Equal(t, "lemmy", recorded.SoftwareName)
+	assert.Equal(t, "1.0.0-beta.3", recorded.SoftwareVersion, "a recorded discovery stores its version")
+
+	require.NoError(t, repo.RecordFetchFailure(ctx, host, discoveredAt.Add(25*time.Hour)))
+	failed, err := repo.Get(ctx, host)
+	require.NoError(t, err)
+	assert.Equal(t, "1.0.0-beta.3", failed.SoftwareVersion, "a failed discovery keeps the version")
+
+	require.NoError(t, repo.RecordSoftware(ctx, host, "lemmy", "lemmy", "0.19.20", discoveredAt.Add(50*time.Hour)))
+	replaced, err := repo.Get(ctx, host)
+	require.NoError(t, err)
+	assert.Equal(t, "0.19.20", replaced.SoftwareVersion, "a later discovery replaces the version")
+
+	const goneHost = "gone.example"
+	_, err = repo.RecordHostGone(ctx, goneHost, discoveredAt)
+	require.NoError(t, err)
+	gone, err := repo.Get(ctx, goneHost)
+	require.NoError(t, err)
+	assert.Equal(t, "", gone.SoftwareVersion, "a host-gone row has no version")
+
+	const failedHost = "never-answered.example"
+	require.NoError(t, repo.RecordFetchFailure(ctx, failedHost, discoveredAt))
+	neverAnswered, err := repo.Get(ctx, failedHost)
+	require.NoError(t, err)
+	assert.Equal(t, "", neverAnswered.SoftwareVersion, "a row with only failed discoveries has no version")
 }

@@ -220,6 +220,7 @@ func (h *harness) useBackfiller(backfill Backfiller) {
 		Records:        h.manager,
 		Votes:          h.votes,
 		Backfill:       backfill,
+		Instances:      store.NewInstances(h.db),
 		Echo:           h.classifier,
 		ServiceActorID: h.service.ID,
 		Logger:         slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),

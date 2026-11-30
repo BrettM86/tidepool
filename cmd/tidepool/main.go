@@ -41,6 +41,7 @@ import (
 	"tidepool/internal/linkpreview"
 	"tidepool/internal/materialize"
 	"tidepool/internal/media"
+	"tidepool/internal/nodeinfo"
 	"tidepool/internal/optout"
 	"tidepool/internal/outbound"
 	"tidepool/internal/personas"
@@ -613,7 +614,18 @@ func run(logger *slog.Logger) error {
 		NoRedirects:           true,
 		AllowPrivateAddresses: cfg.AllowPrivateAddresses,
 	})
-	originVerifier, err := votes.NewOriginVerifier(originClient, votes.OriginVerifierOptions{
+	// The voter host's nodeinfo software name (the stored row, or a discovery
+	// when none is stored or it is stale) gates community-vouched votes
+	// (PieFed serves no Like for a vote in its own community).
+	originSoftwareFetcher, err := nodeinfo.NewFetcher(ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second), cfg.UserAgent)
+	if err != nil {
+		return fmt.Errorf("vote origin nodeinfo fetcher: %w", err)
+	}
+	originSoftware, err := nodeinfo.NewCache(nodeinfo.CacheOptions{Fetcher: originSoftwareFetcher, Store: instances, Logger: logger})
+	if err != nil {
+		return fmt.Errorf("vote origin nodeinfo cache: %w", err)
+	}
+	originVerifier, err := votes.NewOriginVerifier(originClient, originSoftware, votes.OriginVerifierOptions{
 		HostRPS:   cfg.BridgedVoteVerifyHostRPS,
 		GlobalRPS: cfg.BridgedVoteVerifyGlobalRPS,
 		Timeout:   votes.DefaultVerifyTimeout,
@@ -645,7 +657,15 @@ func run(logger *slog.Logger) error {
 	// community host's public API (AP alone cannot provide them).
 	var seeder ingest.CountSeeder
 	if cfg.SeedCountsFromAPI {
-		lemmySeeder, err := votes.NewLemmySeeder(voteAggregator,
+		seedFetcher, err := nodeinfo.NewFetcher(ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second), cfg.UserAgent)
+		if err != nil {
+			return err
+		}
+		seedSoftware, err := nodeinfo.NewCache(nodeinfo.CacheOptions{Fetcher: seedFetcher, Store: instances, Logger: logger})
+		if err != nil {
+			return err
+		}
+		lemmySeeder, err := votes.NewLemmySeeder(voteAggregator, seedSoftware,
 			ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second), cfg.UserAgent, logger)
 		if err != nil {
 			return err
@@ -673,6 +693,8 @@ func run(logger *slog.Logger) error {
 		Communities:  communities,
 		Tombstones:   tombstones,
 		Instances:    instances,
+		Objects:      objects,
+		Software:     instances,
 		Prober:       apClient,
 		Deferred:     store.NewDeferredBackfillItems(database),
 		Seeder:       seeder,
@@ -707,6 +729,7 @@ func run(logger *slog.Logger) error {
 		Records:      repoManager,
 		Votes:        voteAggregator,
 		Backfill:     backfill,
+		Instances:    instances,
 		Echo:         echoClassifier,
 		// Passed explicitly rather than left to NewHandler's default: this is the
 		// store every inbound moderation decision is RECORDED in, and production
@@ -842,11 +865,24 @@ func run(logger *slog.Logger) error {
 	// skips sweeps and keeps the last good switches rather than unfollowing
 	// anything.
 	if cfg.FollowListPath != "" {
+		// The lister picks each host's API (Lemmy v3 or v4, PieFed alpha,
+		// Mbin) from its stored nodeinfo software name and version. It has
+		// its own Cache, whatever SEED_COUNTS_FROM_API says; the rows are the
+		// shared instances table.
+		listerFetcher, err := nodeinfo.NewFetcher(ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second), cfg.UserAgent)
+		if err != nil {
+			return fmt.Errorf("follow list lister nodeinfo fetcher: %w", err)
+		}
+		listerSoftware, err := nodeinfo.NewCache(nodeinfo.CacheOptions{Fetcher: listerFetcher, Store: instances, Logger: logger})
+		if err != nil {
+			return fmt.Errorf("follow list lister nodeinfo cache: %w", err)
+		}
 		lister, err := ingest.NewLemmyLister(ingest.LemmyListerOptions{
 			Client:    ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second),
 			Scheme:    cfg.BridgeScheme,
 			UserAgent: cfg.UserAgent,
 			Logger:    logger,
+			Software:  listerSoftware,
 			Limiter:   apClient,
 		})
 		if err != nil {

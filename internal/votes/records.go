@@ -326,7 +326,9 @@ func recordATURI(did, activityID string, createdAt time.Time) (string, error) {
 // voter is eligible and the activity id is new. It never fetches under a lock
 // and never waits for a slot: at most one inline fetch runs at a time, for at
 // most inlineVerifyTimeout. "" means unchecked (the sweep picks it up).
-func (w *RecordWriter) verifyLive(ctx context.Context, activityID, voter, subject, direction string) (OriginVerdict, error) {
+// announcer is the community whose verified Announce delivered the vote ("" when
+// unknown).
+func (w *RecordWriter) verifyLive(ctx context.Context, activityID, voter, subject, direction, announcer string) (OriginVerdict, error) {
 	if !w.mode.allows(direction) {
 		return "", nil
 	}
@@ -355,7 +357,7 @@ func (w *RecordWriter) verifyLive(ctx context.Context, activityID, voter, subjec
 	defer func() { <-w.inlineSlot }()
 	verifyCtx, cancel := context.WithTimeout(ctx, inlineVerifyTimeout)
 	defer cancel()
-	verdict, deferred := w.verifier.Verify(verifyCtx, voteClaim(activityID, voter, subject, direction))
+	verdict, deferred := w.verifier.Verify(verifyCtx, voteClaim(activityID, voter, subject, direction, announcer))
 	if deferred {
 		voteVerifyVerdicts.Add("deferred", 1)
 		return "", nil
@@ -364,18 +366,28 @@ func (w *RecordWriter) verifyLive(ctx context.Context, activityID, voter, subjec
 }
 
 // voteClaim is the claim a stored vote makes.
-func voteClaim(activityID, voter, subject, direction string) VoteClaim {
+func voteClaim(activityID, voter, subject, direction, announcer string) VoteClaim {
 	voteType := ap.TypeLike
 	if direction == directionDown {
 		voteType = ap.TypeDislike
 	}
-	return VoteClaim{ActivityID: activityID, Actor: voter, Object: subject, Type: voteType}
+	return VoteClaim{ActivityID: activityID, Actor: voter, Object: subject, Type: voteType, Announcer: announcer}
+}
+
+// recordableOriginSQL is the SQL test for an origin verdict that lets a vote
+// become a record (see becomesRecord).
+const recordableOriginSQL = `origin_check IN ('verified', 'community_vouched')`
+
+// becomesRecord reports whether a vote with this origin verdict may become a
+// record: verified at its origin, or vouched for by its own community.
+func becomesRecord(verdict OriginVerdict) bool {
+	return verdict == OriginVerified || verdict == OriginCommunityVouched
 }
 
 // markIfEligible is phase 1's record decision for a just-inserted vote row,
 // inside the vote transaction. It stores verifyLive's verdict ("" stores
 // nothing; the caller counts the verdict once the transaction commits). The
-// row becomes pending only when the vote was verified, the voter is still
+// row becomes pending only when the vote was verified (or community-vouched), the voter is still
 // eligible and the mode allows the direction.
 func (w *RecordWriter) markIfEligible(ctx context.Context, tx *sql.Tx, eventID int64, voter, direction, activityID string, createdAt time.Time, verdict OriginVerdict) (bool, error) {
 	if verdict != "" {
@@ -385,7 +397,7 @@ func (w *RecordWriter) markIfEligible(ctx context.Context, tx *sql.Tx, eventID i
 			return false, fmt.Errorf("store origin check of vote %q: %w", activityID, err)
 		}
 	}
-	if verdict != OriginVerified || w.dryRun || !w.mode.allows(direction) {
+	if !becomesRecord(verdict) || w.dryRun || !w.mode.allows(direction) {
 		return false, nil
 	}
 	did, eligible, err := eligibleDID(ctx, tx, voter)
@@ -866,11 +878,11 @@ func (w *RecordWriter) runSweep(ctx context.Context) {
 // holding record rows who are no longer eligible, and opted-out or deleted
 // voters with a row still holding record state), each over up to Batch
 // voters, then — unless the mode is off — origin verification
-// (verifyOrigins) and conversion of up to Batch voters' verified live
-// unrecorded votes in an allowed direction on a live subject hosted here (a
-// verified vote at any age: verified is final).
+// (verifyOrigins) and conversion of up to Batch voters' verified or vouched
+// live unrecorded votes in an allowed direction on a live subject hosted here
+// (a verified or vouched vote at any age: both are final).
 // In dry-run it logs what it would do and touches nothing; it previews only
-// already-verified conversions.
+// conversions of votes already verified or vouched.
 func (w *RecordWriter) Sweep(ctx context.Context) error {
 	upOnly := w.mode == RecordsUp
 	// $1 limit, $2/$3 the voter window (sweepVoters), $4 upOnly.
@@ -899,7 +911,7 @@ func (w *RecordWriter) Sweep(ctx context.Context) error {
 		WHERE TRUE` + voterWindowSQL
 	convertQuery := `
 		SELECT DISTINCT e.voter_ap_id FROM vote_events e
-		WHERE NOT e.undone AND e.record_at_uri IS NULL AND e.origin_check = 'verified'
+		WHERE NOT e.undone AND e.record_at_uri IS NULL AND e.` + recordableOriginSQL + `
 		  AND (NOT $4 OR e.direction = 'up')
 		  AND ` + hostedSubjectSQL + `
 		  AND ` + eligibleVoterSQL + voterWindowSQL
@@ -1031,7 +1043,7 @@ func (w *RecordWriter) queryVoters(ctx context.Context, query string, limit int,
 }
 
 // convertVoter marks up to maxRecordOpsPerCommit of an eligible voter's
-// verified live unrecorded votes pending, under their aggregates' locks taken in subject
+// verified or vouched live unrecorded votes pending, under their aggregates' locks taken in subject
 // order (the scrub's discipline), and recomputes those aggregates.
 func (w *RecordWriter) convertVoter(ctx context.Context, voter string, upOnly bool) error {
 	did, eligible, err := eligibleDID(ctx, w.db, voter)
@@ -1066,10 +1078,11 @@ func (w *RecordWriter) convertVoter(ctx context.Context, voter string, upOnly bo
 				return err
 			}
 			// Guarded: a vote superseded since the read above stays as it is,
-			// and only a vote verified at its origin becomes a record.
+			// and only a vote verified at its origin (or vouched for by its
+			// community) becomes a record.
 			result, err := tx.ExecContext(ctx, `
 				UPDATE vote_events SET record_at_uri = $2, record_state = 'pending'
-				WHERE id = $1 AND NOT undone AND record_at_uri IS NULL AND origin_check = 'verified'`, c.id, atURI)
+				WHERE id = $1 AND NOT undone AND record_at_uri IS NULL AND `+recordableOriginSQL, c.id, atURI)
 			if err != nil {
 				return fmt.Errorf("mark vote %d pending: %w", c.id, err)
 			}
@@ -1100,12 +1113,12 @@ type convertCandidate struct {
 	createdAt  time.Time
 }
 
-// convertibleVotes reads up to maxRecordOpsPerCommit of the voter's verified
+// convertibleVotes reads up to maxRecordOpsPerCommit of the voter's verified or vouched
 // live unrecorded votes on live subjects, in subject order.
 func (w *RecordWriter) convertibleVotes(ctx context.Context, voter string, upOnly bool) ([]convertCandidate, error) {
 	rows, err := w.db.QueryContext(ctx, `
 		SELECT e.id, e.subject_ap_id, e.activity_id, e.created_at FROM vote_events e
-		WHERE e.voter_ap_id = $1 AND NOT e.undone AND e.record_at_uri IS NULL AND e.origin_check = 'verified'
+		WHERE e.voter_ap_id = $1 AND NOT e.undone AND e.record_at_uri IS NULL AND e.`+recordableOriginSQL+`
 		  AND (NOT $2 OR e.direction = 'up')
 		  AND `+hostedSubjectSQL+`
 		ORDER BY e.subject_ap_id, e.id
@@ -1137,8 +1150,8 @@ func (w *RecordWriter) convertibleVotes(ctx context.Context, voter string, upOnl
 // across hosts (each host's first, then each host's second, ...) up to $5, so
 // hosts with many old votes cannot fill the batch.
 const verifyCandidateSQL = `
-	SELECT id, activity_id, voter_ap_id, subject_ap_id, direction, host FROM (
-		SELECT e.id, e.activity_id, e.voter_ap_id, e.subject_ap_id, e.direction, e.created_at,
+	SELECT id, activity_id, voter_ap_id, subject_ap_id, direction, announced_by, host FROM (
+		SELECT e.id, e.activity_id, e.voter_ap_id, e.subject_ap_id, e.direction, COALESCE(e.announced_by, '') AS announced_by, e.created_at,
 			split_part(e.voter_ap_id, '/', 3) AS host,
 			row_number() OVER (PARTITION BY split_part(e.voter_ap_id, '/', 3) ORDER BY e.origin_check IS NOT NULL, e.created_at, e.id) AS n
 		FROM vote_events e
@@ -1237,11 +1250,11 @@ func (w *RecordWriter) verifyQueues(ctx context.Context, upOnly bool) ([][]verif
 	byHost := map[string]int{}
 	for rows.Next() {
 		var c verifyCandidate
-		var voter, subject, direction, host string
-		if err := rows.Scan(&c.id, &c.claim.ActivityID, &voter, &subject, &direction, &host); err != nil {
+		var voter, subject, direction, announcer, host string
+		if err := rows.Scan(&c.id, &c.claim.ActivityID, &voter, &subject, &direction, &announcer, &host); err != nil {
 			return nil, fmt.Errorf("votes: scan origin check candidate: %w", err)
 		}
-		c.claim = voteClaim(c.claim.ActivityID, voter, subject, direction)
+		c.claim = voteClaim(c.claim.ActivityID, voter, subject, direction, announcer)
 		i, ok := byHost[host]
 		if !ok {
 			i = len(queues)
@@ -1273,7 +1286,7 @@ func (w *RecordWriter) storeVerdict(ctx context.Context, c verifyCandidate, verd
 	if n == 1 {
 		voteVerifyVerdicts.Add(string(verdict), 1)
 	}
-	if verdict != OriginVerified {
+	if !becomesRecord(verdict) {
 		w.logger.Debug("vote not verified at its origin; it stays aggregate",
 			"activity", c.claim.ActivityID, "verdict", string(verdict))
 	}

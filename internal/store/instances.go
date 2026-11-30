@@ -18,21 +18,34 @@ const HostGoneStreakGap = 48 * time.Hour
 // Instance is one remote instance's nodeinfo discovery state (migration
 // 042). SoftwareName is "" when no discovery has succeeded yet. FetchedAt is
 // zero when no discovery has been attempted: a row created by RecordHostGone
-// alone (migration 051) has none.
+// alone (migration 051) has none. Platform (migration 081) is the display
+// label; SoftwareName stays the raw name the gates read.
 type Instance struct {
 	Host         string
 	SoftwareName string
-	FetchedAt    time.Time
+	// Platform is the origin platform label: nil when never recorded (a
+	// row from before migration 081 whose software name is "piefed" or
+	// NULL, since 078 backfilled every other software name as its label;
+	// NULL covers hosts whose discovery never succeeded and rows created by
+	// RecordHostGone alone), "" when no label has ever been recorded and
+	// the last discovery failed.
+	Platform  *string
+	FetchedAt time.Time
+	// SoftwareVersion is the nodeinfo software.version (migration 082), ""
+	// when never recorded or unknown.
+	SoftwareVersion string
 }
 
 // InstanceDiscovery stores per-host nodeinfo discovery results.
 type InstanceDiscovery interface {
 	// Get returns host's row, or a NotFound error when there is none.
 	Get(ctx context.Context, host string) (*Instance, error)
-	// RecordSoftware stores a successful discovery: name and fetchedAt.
-	RecordSoftware(ctx context.Context, host, name string, fetchedAt time.Time) error
+	// RecordSoftware stores a successful discovery: name, platform (both
+	// non-empty), version ("" when unknown) and fetchedAt.
+	RecordSoftware(ctx context.Context, host, name, platform, version string, fetchedAt time.Time) error
 	// RecordFetchFailure stores a failed discovery: fetchedAt advances and
-	// any stored name is kept (a new row stores no name).
+	// any stored name, platform and version are kept; a platform never recorded
+	// (and a new row's) becomes "".
 	RecordFetchFailure(ctx context.Context, host string, fetchedAt time.Time) error
 }
 
@@ -71,11 +84,13 @@ func (r *postgresInstances) Get(ctx context.Context, host string) (*Instance, er
 	var (
 		instance  Instance
 		name      sql.NullString
+		platform  sql.NullString
+		version   sql.NullString
 		fetchedAt sql.NullTime
 	)
 	err := r.db.QueryRowContext(ctx,
-		`SELECT host, software_name, fetched_at FROM instances WHERE host = $1`, host).
-		Scan(&instance.Host, &name, &fetchedAt)
+		`SELECT host, software_name, platform, software_version, fetched_at FROM instances WHERE host = $1`, host).
+		Scan(&instance.Host, &name, &platform, &version, &fetchedAt)
 	if err != nil {
 		if stderrors.Is(err, sql.ErrNoRows) {
 			return nil, errors.NewNotFoundError("instance", host)
@@ -83,25 +98,32 @@ func (r *postgresInstances) Get(ctx context.Context, host string) (*Instance, er
 		return nil, fmt.Errorf("get instance %q: %w", host, err)
 	}
 	instance.SoftwareName = name.String
+	if platform.Valid {
+		instance.Platform = &platform.String
+	}
+	instance.SoftwareVersion = version.String
 	instance.FetchedAt = fetchedAt.Time
 	return &instance, nil
 }
 
-func (r *postgresInstances) RecordSoftware(ctx context.Context, host, name string, fetchedAt time.Time) error {
+func (r *postgresInstances) RecordSoftware(ctx context.Context, host, name, platform, version string, fetchedAt time.Time) error {
 	switch {
 	case host == "":
 		return errors.NewValidationError("host", "must not be empty")
 	case name == "":
 		return errors.NewValidationError("software_name", "must not be empty")
+	case platform == "":
+		return errors.NewValidationError("platform", "must not be empty")
 	case fetchedAt.IsZero():
 		return errors.NewValidationError("fetched_at", "must be set")
 	}
 	_, err := r.db.ExecContext(ctx, `
-		INSERT INTO instances (host, software_name, fetched_at)
-		VALUES ($1, $2, $3)
+		INSERT INTO instances (host, software_name, platform, software_version, fetched_at)
+		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (host) DO UPDATE
-		SET software_name = EXCLUDED.software_name, fetched_at = EXCLUDED.fetched_at`,
-		host, name, fetchedAt)
+		SET software_name = EXCLUDED.software_name, platform = EXCLUDED.platform,
+			software_version = EXCLUDED.software_version, fetched_at = EXCLUDED.fetched_at`,
+		host, name, platform, version, fetchedAt)
 	if err != nil {
 		return fmt.Errorf("record instance software for %q: %w", host, err)
 	}
@@ -116,10 +138,10 @@ func (r *postgresInstances) RecordFetchFailure(ctx context.Context, host string,
 		return errors.NewValidationError("fetched_at", "must be set")
 	}
 	_, err := r.db.ExecContext(ctx, `
-		INSERT INTO instances (host, software_name, fetched_at)
-		VALUES ($1, NULL, $2)
+		INSERT INTO instances (host, software_name, platform, fetched_at)
+		VALUES ($1, NULL, '', $2)
 		ON CONFLICT (host) DO UPDATE
-		SET fetched_at = EXCLUDED.fetched_at`,
+		SET platform = COALESCE(instances.platform, ''), fetched_at = EXCLUDED.fetched_at`,
 		host, fetchedAt)
 	if err != nil {
 		return fmt.Errorf("record instance fetch failure for %q: %w", host, err)

@@ -1,0 +1,73 @@
+{
+  "id": "https://pylova.test/activities/announce/Pa3dE6gH9jK2mN5",
+  "type": "Announce",
+  "actor": "https://pylova.test/c/gardening",
+  "object": {
+    "id": "https://pylova.test/activities/create/Pc8sT1uV4wX7yZ0",
+    "type": "Create",
+    "actor": "https://pylova.test/u/alice",
+    "object": {
+      "id": "https://pylova.test/c/gardening/p/42/slug",
+      "type": "Page",
+      "attributedTo": "https://pylova.test/u/alice",
+      "to": [
+        "https://pylova.test/c/gardening",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [],
+      "tag": [],
+      "audience": "https://pylova.test/c/gardening",
+      "content": "<p>Beer traps <strong>work</strong>.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Beer traps **work**.",
+        "mediaType": "text/markdown"
+      },
+      "published": "2026-11-02T10:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "name": "Slug",
+      "attachment": [
+        {
+          "href": "https://fixtures.test/slug-traps",
+          "type": "Link"
+        }
+      ],
+      "commentsEnabled": true,
+      "sensitive": false,
+      "nsfl": false,
+      "genAI": false,
+      "stickied": false,
+      "interactionPolicy": {
+        "canQuote": {
+          "automaticApproval": [
+            "https://www.w3.org/ns/activitystreams#Public"
+          ]
+        }
+      },
+      "image": {
+        "type": "Image",
+        "url": "https://fixtures.test/slug-traps-thumbnail.png"
+      }
+    },
+    "to": [
+      "https://pylova.test/c/gardening",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [],
+    "audience": "https://pylova.test/c/gardening"
+  },
+  "to": [
+    "https://pylova.test/c/gardening",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://pylova.test/c/gardening/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

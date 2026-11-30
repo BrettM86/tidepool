@@ -1,0 +1,23 @@
+{
+  "communities": [
+    {
+      "community": {"id": 1, "name": "gardening", "title": "Gardening", "banned": false, "nsfw": true, "restricted_to_mods": true, "question_answer": false, "ai_generated": false, "published": "2026-01-10T08:00:00.000000Z", "updated": "2026-01-10T08:00:00.000000Z", "deleted": false, "removed": false, "actor_id": "https://pylova.test/c/gardening", "local": true, "hidden": false, "instance_id": 1, "ap_domain": "pylova.test", "description": "Growing things.", "posting_warning": null},
+      "subscribed": "NotSubscribed", "blocked": false, "activity_alert": false,
+      "counts": {"id": 1, "subscriptions_count": 3, "total_subscriptions_count": 3, "post_count": 2, "post_reply_count": 1, "active_daily": 0, "active_weekly": 1, "active_monthly": 1, "active_6monthly": 1, "average_rating": null, "published": "2026-01-10T08:00:00.000000Z"},
+      "flair_list": []
+    },
+    {
+      "community": {"id": 2, "name": "SeedSwap", "title": "Seed Swap", "banned": false, "nsfw": false, "restricted_to_mods": false, "question_answer": false, "ai_generated": false, "published": "2026-02-01T12:30:00.000000Z", "updated": "2026-02-01T12:30:00.000000Z", "deleted": false, "removed": false, "actor_id": "https://pylova.test/c/SeedSwap", "local": true, "hidden": false, "instance_id": 1, "ap_domain": "pylova.test", "posting_warning": null},
+      "subscribed": "NotSubscribed", "blocked": false, "activity_alert": false,
+      "counts": {"id": 2, "subscriptions_count": 1, "total_subscriptions_count": 1, "post_count": 1, "post_reply_count": 0, "active_daily": 0, "active_weekly": 0, "active_monthly": 1, "active_6monthly": 1, "average_rating": null, "published": "2026-02-01T12:30:00.000000Z"},
+      "flair_list": []
+    },
+    {
+      "community": {"id": 3, "name": "meta", "title": "Meta", "banned": false, "nsfw": false, "restricted_to_mods": false, "question_answer": false, "ai_generated": false, "published": "2026-03-15T00:00:00.000000Z", "updated": "2026-03-15T00:00:00.000000Z", "deleted": false, "removed": false, "actor_id": "https://pylova.test/c/meta", "local": true, "hidden": false, "instance_id": 1, "ap_domain": "pylova.test", "posting_warning": null},
+      "subscribed": "NotSubscribed", "blocked": false, "activity_alert": false,
+      "counts": {"id": 3, "subscriptions_count": 0, "total_subscriptions_count": 0, "post_count": 1, "post_reply_count": 0, "active_daily": 0, "active_weekly": 0, "active_monthly": 0, "active_6monthly": 0, "average_rating": null, "published": "2026-03-15T00:00:00.000000Z"},
+      "flair_list": []
+    }
+  ],
+  "next_page": null
+}

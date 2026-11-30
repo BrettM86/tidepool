@@ -34,22 +34,42 @@ type SeedStore interface {
 // score it likes for its own post. The community IRI a caller passes must be
 // the community the post is stored under: the seeder trusts that host for
 // the post's counts and does not verify the binding, so callers must.
-// Comment counts are deliberately not seeded in v1 (one API call per comment
-// would triple backfill egress for garnish); comments accumulate live votes
-// only.
+// Only Lemmy's /api/v3 is spoken: a community host whose nodeinfo software is
+// known and not "lemmy" (PieFed and PyLova report "piefed") is never sent a
+// Lemmy /api/v3 request (the software lookup may run nodeinfo discovery
+// against it). Unknown software ("": discovery failed, timed out, or ctx was
+// cancelled) is not skipped: the host is asked as before, so a Lemmy host
+// whose discovery failed is still seeded, and a non-Lemmy one yields an
+// error the caller logs. Comment counts are deliberately not seeded in v1
+// (one API call per comment would triple backfill egress for garnish);
+// comments accumulate live votes only.
 type LemmySeeder struct {
 	store     SeedStore
+	software  SoftwareLookup
 	client    *http.Client
 	userAgent string
 	logger    *slog.Logger
 }
 
+// SoftwareLookup answers a host's nodeinfo software name ("" when the host
+// is unknown or its name could not be read). The seeder asks it for the
+// community host before any /api/v3 request and skips only a known
+// non-"lemmy" answer; the origin verifier asks it for the voter host as the
+// community_vouched gate.
+type SoftwareLookup interface {
+	Software(ctx context.Context, scheme, host string) string
+}
+
 // NewLemmySeeder builds a seeder. client must be an SSRF-guarded HTTP
 // client (ap.NewGuardedHTTPClient) — the API URL is derived from remote
-// objects' self-asserted AP ids.
-func NewLemmySeeder(store SeedStore, client *http.Client, userAgent string, logger *slog.Logger) (*LemmySeeder, error) {
+// objects' self-asserted AP ids. software gates seeding to Lemmy community
+// hosts and must not be nil.
+func NewLemmySeeder(store SeedStore, software SoftwareLookup, client *http.Client, userAgent string, logger *slog.Logger) (*LemmySeeder, error) {
 	if store == nil {
 		return nil, errors.NewValidationError("store", "must not be nil")
+	}
+	if software == nil {
+		return nil, errors.NewValidationError("software", "must not be nil")
 	}
 	if client == nil {
 		return nil, errors.NewValidationError("client", "must not be nil")
@@ -57,7 +77,7 @@ func NewLemmySeeder(store SeedStore, client *http.Client, userAgent string, logg
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &LemmySeeder{store: store, client: client, userAgent: userAgent, logger: logger}, nil
+	return &LemmySeeder{store: store, software: software, client: client, userAgent: userAgent, logger: logger}, nil
 }
 
 // lemmyCounts is the counts object both Lemmy responses carry. Every level
@@ -118,9 +138,14 @@ func (r *lemmyResolveResponse) counts() *lemmyCounts {
 
 func (r *lemmyResolveResponse) countsPath() string { return "post.counts" }
 
-// isMiss reports Lemmy 0.19's resolve_object miss: 400
-// {"error":"couldnt_find_object"}. Any other non-200, a 404 included, is a
-// host not answering as Lemmy and therefore a failure.
+// isMiss reports Lemmy's resolve_object miss: 400
+// {"error":"couldnt_find_object"} (0.19) or {"error":"resolve_object_failed"}
+// (1.0). 1.0 reports every failed anonymous local lookup (not found, URL
+// parse failure, database error) as resolve_object_failed, and all are
+// treated as misses: a host with a failing database is a quiet miss, which
+// best-effort seeding accepts. (That holds for release builds; a debug-build
+// Lemmy also does remote lookups for anonymous callers.) Any other non-200,
+// a 404 included, is a host not answering as Lemmy and therefore a failure.
 func (r *lemmyResolveResponse) isMiss(status int, body io.Reader) bool {
 	if status != http.StatusBadRequest {
 		return false
@@ -128,22 +153,28 @@ func (r *lemmyResolveResponse) isMiss(status int, body io.Reader) bool {
 	var lemmyError struct {
 		Error string `json:"error"`
 	}
-	return json.NewDecoder(body).Decode(&lemmyError) == nil && lemmyError.Error == "couldnt_find_object"
+	return json.NewDecoder(body).Decode(&lemmyError) == nil &&
+		(lemmyError.Error == "couldnt_find_object" || lemmyError.Error == "resolve_object_failed")
 }
 
 // SeedPostCounts fetches the post's current score from the community's host
 // and stores it as the subject's seeded baseline. communityIRI must be the
 // community the post is stored under: the seeder trusts that host for the
-// post's counts and does not verify the binding, so callers must. Every
-// request goes to the community's host. When the post and the community
-// share a host that is GET /api/v3/post?id=N; otherwise it is the community
-// host's anonymous resolve_object, which answers only from its local copy,
-// and Lemmy's miss there (400 {"error":"couldnt_find_object"}: the host does
-// not know the post) is a quiet no-op. The post's own host is never asked
-// about a cross-host post. Non-Lemmy-shaped AP ids (only Lemmy's URL scheme
-// is recognized in v1) are silent no-ops. An unusable communityIRI, and
-// fetch and decode failures, return an error the caller logs — seeding is
-// best-effort garnish on backfill, never fatal.
+// post's counts and does not verify the binding, so callers must. A
+// community host whose nodeinfo software is known and not "lemmy" is a quiet
+// no-op (Debug log) and is never sent a Lemmy /api/v3 request (the software
+// lookup may run nodeinfo discovery against it). Unknown software ("") is
+// not skipped: the host is asked as below, and a non-Lemmy answer is an
+// error. Every request goes to the community's host. When the post and the
+// community share a host that is GET /api/v3/post?id=N; otherwise it is the
+// community host's anonymous resolve_object, which answers only from its
+// local copy, and Lemmy's miss there (400 couldnt_find_object, or 1.0's
+// resolve_object_failed, which reports every failed local lookup, database
+// errors included; all are treated as misses) is a quiet no-op. The post's
+// own host is never asked about a cross-host post. Non-Lemmy-shaped AP ids
+// (only Lemmy's URL scheme is recognized in v1) are silent no-ops. An
+// unusable communityIRI, and fetch and decode failures, return an error the
+// caller logs — seeding is best-effort garnish on backfill, never fatal.
 func (s *LemmySeeder) SeedPostCounts(ctx context.Context, postAPID, communityIRI string) error {
 	post, postID, ok := lemmyPostRef(postAPID)
 	if !ok {
@@ -152,6 +183,14 @@ func (s *LemmySeeder) SeedPostCounts(ctx context.Context, postAPID, communityIRI
 	community, err := url.Parse(communityIRI)
 	if err != nil || community.Host == "" || (community.Scheme != "http" && community.Scheme != "https") {
 		return fmt.Errorf("votes: unusable community IRI %q for %s", communityIRI, postAPID)
+	}
+	host := strings.TrimSuffix(strings.ToLower(community.Host), ".")
+	// Unknown software ("": discovery failed or ctx ended) is not a confirmed
+	// non-Lemmy host and takes the /api/v3 path below.
+	if software := s.software.Software(ctx, community.Scheme, host); software != "" && !strings.EqualFold(software, "lemmy") {
+		s.logger.Debug("vote counts not seeded: community host runs other software, not Lemmy",
+			"post", postAPID, "community", communityIRI, "software", software)
+		return nil
 	}
 
 	// Both request URLs are built from the community's scheme and host; the

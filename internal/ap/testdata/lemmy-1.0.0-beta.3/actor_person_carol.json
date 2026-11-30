@@ -1,0 +1,14 @@
+{
+  "id": "https://lemmy10b.test/u/carol",
+  "type": "Person",
+  "preferredUsername": "carol",
+  "name": "Carol",
+  "inbox": "https://lemmy10b.test/u/carol/inbox",
+  "outbox": "https://lemmy10b.test/u/carol/outbox",
+  "published": "2026-09-01T09:00:00.000000Z",
+  "publicKey": {
+    "id": "https://lemmy10b.test/u/carol#main-key",
+    "owner": "https://lemmy10b.test/u/carol",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+  }
+}

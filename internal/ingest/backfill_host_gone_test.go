@@ -315,6 +315,11 @@ func (f *fakeInnerFetcher) FetchActor(_ context.Context, iri string) (*ap.Object
 	return f.obj, f.err
 }
 
+func (f *fakeInnerFetcher) FetchCollectionSameAuthority(_ context.Context, iri string, _ func(*ap.Object) error) error {
+	f.calls = append(f.calls, "collection "+iri)
+	return f.err
+}
+
 func (f *fakeInnerFetcher) FetchActorSameAuthorityReportingHostGone(_ context.Context, iri string) (*ap.Object, error) {
 	f.calls = append(f.calls, "pinned actor "+iri)
 	return f.obj, f.err

@@ -1,0 +1,43 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "type": "Note",
+  "id": "https://piefed.test/comment/7",
+  "context": "https://piefed.test/post/88/context",
+  "attributedTo": "https://piefed.test/u/alice",
+  "inReplyTo": "https://lemmy019.test/post/1",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public",
+    "https://lemmy019.test/u/alice"
+  ],
+  "cc": [
+    "https://lemmy019.test/c/tech",
+    "https://piefed.test/u/alice/followers"
+  ],
+  "content": "<p>origin copy</p>\n",
+  "mediaType": "text/html",
+  "source": {
+    "content": "origin copy",
+    "mediaType": "text/markdown"
+  },
+  "published": "2026-11-02T12:00:00.000001+00:00",
+  "distinguished": false,
+  "audience": "https://lemmy019.test/c/tech",
+  "language": {
+    "identifier": "en",
+    "name": "English"
+  },
+  "flair": "",
+  "repliesEnabled": true,
+  "answer": false,
+  "interactionPolicy": {
+    "canQuote": {
+      "automaticApproval": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ]
+    }
+  },
+  "tag": []
+}

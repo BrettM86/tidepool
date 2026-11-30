@@ -911,3 +911,45 @@ func TestDeletedLegacyCommentKeepsItsCommunityForRestore(t *testing.T) {
 	require.NoError(t, err, "the comment's record is back")
 	assert.Equal(t, "a comment in C", record["content"])
 }
+
+// TestDeletedLegacyCommentKeepsItsParentEdge: a comment mapped before
+// migration 076 has no parent edge, and readers fall back to its record's
+// reply.parent. Its author's delete removes that record, so the delete
+// persists the edge on the mapping first — otherwise a walk up the thread
+// from the comment's live replies stops at it for good.
+func TestDeletedLegacyCommentKeepsItsParentEdge(t *testing.T) {
+	h := newHarness(t)
+	serveBindingWorld(h)
+	ensureCommunities(t, h, bindingCommunityC)
+	ctx := context.Background()
+
+	const (
+		postID    = "https://lemmy.zip/post/98201"
+		commentID = "https://lemmy.zip/comment/98202"
+	)
+	post := page(postID, bindingAuthor, bindingCommunityC, "a thread in C", "2026-10-01T17:00:00.000000Z")
+	h.serveObject("/post/98201", post)
+	_, err := h.m.MaterializePost(ctx, mustObject(t, post), bindingCommunityC)
+	require.NoError(t, err)
+	comment := noteIn(commentID, bindingReplier, postID, bindingCommunityC, "a comment in C",
+		"2026-10-01T17:01:00.000000Z")
+	h.serveObject("/comment/98202", comment)
+	_, err = h.m.MaterializeComment(ctx, mustObject(t, comment), bindingCommunityC)
+	require.NoError(t, err)
+	postMapping, err := h.objects.GetByAPID(ctx, postID)
+	require.NoError(t, err)
+	res, err := testutil.DB(t).Exec(`UPDATE ap_objects SET parent_at_uri = NULL WHERE ap_id = $1`, commentID)
+	require.NoError(t, err)
+	affected, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, affected, "precondition: the comment's edge is cleared")
+
+	require.NoError(t, h.m.HandleAuthorDeleteRecord(ctx, commentID))
+	deleted, err := h.objects.GetByAPID(ctx, commentID)
+	require.NoError(t, err)
+	require.True(t, deleted.IsDeleted(), "precondition: the delete soft-deleted the mapping")
+	_, _, err = h.manager.GetRecord(ctx, deleted.DID, deleted.Collection, deleted.RKey)
+	require.True(t, errors.IsNotFound(err), "precondition: the record is gone, got %v", err)
+	assert.Equal(t, postMapping.ATURI, deleted.ParentATURI,
+		"the delete persists the parent edge it read before the record is gone")
+}

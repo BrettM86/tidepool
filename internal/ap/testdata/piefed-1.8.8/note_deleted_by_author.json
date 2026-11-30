@@ -1,0 +1,43 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "type": "Note",
+  "id": "https://piefed.test/comment/11",
+  "context": "https://piefed.test/post/42/context",
+  "attributedTo": "https://piefed.test/u/alice",
+  "inReplyTo": "https://piefed.test/post/42",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public",
+    "https://piefed.test/u/alice"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest",
+    "https://piefed.test/u/alice/followers"
+  ],
+  "content": "<p>Deleted by author</p>",
+  "mediaType": "text/html",
+  "source": {
+    "content": "Deleted by author",
+    "mediaType": "text/markdown"
+  },
+  "published": "2026-11-02T12:30:00.000001+00:00",
+  "distinguished": false,
+  "audience": "https://piefed.test/c/tidetest",
+  "language": {
+    "identifier": "en",
+    "name": "English"
+  },
+  "flair": "",
+  "repliesEnabled": true,
+  "answer": false,
+  "interactionPolicy": {
+    "canQuote": {
+      "automaticApproval": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ]
+    }
+  },
+  "tag": []
+}

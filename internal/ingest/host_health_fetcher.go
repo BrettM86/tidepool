@@ -24,8 +24,8 @@ type hostHealthFetcher struct {
 // FetchActorSameAuthorityReportingHostGone clears the fetched IRI's host-gone
 // streak (keyed by ap.HostKey) and, when a streak was cleared, pulls that
 // host's deferred backfill items forward. Results and errors pass through
-// unchanged; a failing clear is logged, never returned. FetchMedia
-// passes through untouched.
+// unchanged; a failing clear is logged, never returned. FetchMedia and
+// FetchCollectionSameAuthority pass through untouched.
 func NewHostHealthFetcher(inner materialize.Fetcher, instances store.HostGoneStreaks, logger *slog.Logger) materialize.Fetcher {
 	return &hostHealthFetcher{Fetcher: inner, instances: instances, logger: logger}
 }

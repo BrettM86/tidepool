@@ -601,12 +601,17 @@ func TestReconcile_ClientDropDoesNotCancelTheSweep(t *testing.T) {
 	requireClosed(t, requestContext.Done(), "the server must see the client go")
 	held.release()
 
+	// subscribe writes pending before it sends the Follow, so the stored state
+	// alone does not mean the Follow went out: wait for the delivery itself.
 	awaitCondition(t, func() bool {
-		community, err := held.h.communities.GetByAPGroupID(context.Background(), heldCommunityID)
-		return err == nil && community.FollowState == store.FollowStatePending
-	}, "the add must complete in storage")
+		follows, _ := held.rig.deliveredSince(0)
+		return len(follows) > 0
+	}, "the add must send its Follow")
 	follows, _ := held.rig.deliveredSince(0)
 	assert.Equal(t, []string{heldCommunityID}, follows)
+	community, err := held.h.communities.GetByAPGroupID(context.Background(), heldCommunityID)
+	require.NoError(t, err)
+	assert.Equal(t, store.FollowStatePending, community.FollowState, "the add must complete in storage")
 }
 
 // TestSweep_LimitWarningWaitsForTheHostToMove: a read held by leftovers comes

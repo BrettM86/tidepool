@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"tidepool/internal/errors"
+	"tidepool/internal/testutil"
 )
 
 func TestCommunities_UpsertIsIdempotent(t *testing.T) {
@@ -141,6 +142,77 @@ func TestCommunities_FollowStateLifecycle(t *testing.T) {
 	assert.True(t, errors.IsNotFound(err), "expected IsNotFound, got %v", err)
 }
 
+// TestCommunities_AcceptFollowMatchesOutstandingFollow: an Accept counts only
+// for the Follow a pending row waits on (an empty id matches any pending row),
+// recording or clearing that Follow consumes no attempt, and none clears it.
+func TestCommunities_AcceptFollowMatchesOutstandingFollow(t *testing.T) {
+	repo := NewCommunities(testDB(t))
+	ctx := context.Background()
+	const firstFollow = "https://bridge.test/activities/follow/first"
+	const secondFollow = "https://bridge.test/activities/follow/second"
+
+	_, err := repo.UpsertCommunity(ctx, testCommunity())
+	require.NoError(t, err)
+
+	recorded, err := repo.SetFollowPendingIf(ctx, testAPGroupID, FollowStateAccepted, firstFollow, FollowProvenanceManual)
+	require.NoError(t, err)
+	assert.False(t, recorded, "the pending write applies only from the given state")
+	recorded, err = repo.SetFollowPendingIf(ctx, testAPGroupID, FollowStateNone, firstFollow, FollowProvenanceManual)
+	require.NoError(t, err)
+	require.True(t, recorded)
+	community, err := repo.GetByAPGroupID(ctx, testAPGroupID)
+	require.NoError(t, err)
+	assert.Equal(t, FollowStatePending, community.FollowState)
+	assert.Equal(t, firstFollow, community.FollowActivityID)
+	assert.Equal(t, 1, community.FollowAttempts)
+	requestedAt := community.FollowRequestedAt
+	require.NotNil(t, requestedAt)
+
+	recorded, err = repo.SetPendingFollowActivity(ctx, testAPGroupID, "")
+	require.NoError(t, err)
+	require.True(t, recorded)
+	accepted, err := repo.AcceptFollow(ctx, testAPGroupID, firstFollow)
+	require.NoError(t, err)
+	assert.False(t, accepted, "an Accept of a withdrawn Follow does not match")
+
+	recorded, err = repo.SetPendingFollowActivity(ctx, testAPGroupID, secondFollow)
+	require.NoError(t, err)
+	require.True(t, recorded)
+	community, err = repo.GetByAPGroupID(ctx, testAPGroupID)
+	require.NoError(t, err)
+	assert.Equal(t, secondFollow, community.FollowActivityID)
+	assert.Equal(t, 1, community.FollowAttempts, "recording the outstanding Follow consumes no attempt")
+	assert.True(t, community.FollowRequestedAt.Equal(*requestedAt), "nor re-stamps follow_requested_at")
+
+	accepted, err = repo.AcceptFollow(ctx, testAPGroupID, firstFollow)
+	require.NoError(t, err)
+	assert.False(t, accepted, "an Accept of another Follow does not match")
+	accepted, err = repo.AcceptFollow(ctx, testAPGroupID, secondFollow)
+	require.NoError(t, err)
+	require.True(t, accepted)
+	community, err = repo.GetByAPGroupID(ctx, testAPGroupID)
+	require.NoError(t, err)
+	assert.Equal(t, FollowStateAccepted, community.FollowState)
+	assert.NotNil(t, community.FollowedAt)
+
+	accepted, err = repo.AcceptFollow(ctx, testAPGroupID, "")
+	require.NoError(t, err)
+	assert.False(t, accepted, "only a pending row is accepted")
+	recorded, err = repo.SetPendingFollowActivity(ctx, testAPGroupID, firstFollow)
+	require.NoError(t, err)
+	assert.False(t, recorded, "the outstanding Follow is recorded only on a pending row")
+
+	require.NoError(t, repo.SetFollowState(ctx, testAPGroupID, FollowStateNone))
+	community, err = repo.GetByAPGroupID(ctx, testAPGroupID)
+	require.NoError(t, err)
+	assert.Empty(t, community.FollowActivityID, "none clears the outstanding Follow")
+
+	require.NoError(t, repo.SetFollowState(ctx, testAPGroupID, FollowStatePending))
+	accepted, err = repo.AcceptFollow(ctx, testAPGroupID, "")
+	require.NoError(t, err)
+	assert.True(t, accepted, "an Accept naming no Follow id accepts any pending row")
+}
+
 func TestCommunities_SetLastBackfill(t *testing.T) {
 	repo := NewCommunities(testDB(t))
 	ctx := context.Background()
@@ -233,4 +305,292 @@ func TestCommunities_DIDCollisionIsConflict(t *testing.T) {
 	collision.APGroupID = "https://lemmy.world/c/imposter"
 	_, err = repo.UpsertCommunity(ctx, collision)
 	assert.True(t, errors.IsAlreadyExists(err), "expected IsAlreadyExists, got %v", err)
+}
+
+func TestCommunities_LockSubscriptionSerializesACommunity(t *testing.T) {
+	repo := NewCommunities(testDB(t))
+	ctx := context.Background()
+
+	releaseFirst, err := repo.LockSubscription(ctx, testAPGroupID)
+	require.NoError(t, err)
+
+	// Another community's lock is independent.
+	releaseOther, err := repo.LockSubscription(ctx, testAPGroupID+"-other")
+	require.NoError(t, err)
+	require.NoError(t, releaseOther())
+
+	acquired := make(chan error, 1)
+	var releaseSecond func() error
+	go func() {
+		var lockErr error
+		releaseSecond, lockErr = repo.LockSubscription(ctx, testAPGroupID)
+		acquired <- lockErr
+	}()
+	select {
+	case err := <-acquired:
+		t.Fatalf("the second lock was granted while the first was held (err %v)", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	require.NoError(t, releaseFirst())
+	select {
+	case err := <-acquired:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second lock was not granted after the first was released")
+	}
+
+	// A waiter whose context is cancelled stops waiting with an error.
+	waitCtx, cancel := context.WithCancel(ctx)
+	waited := make(chan error, 1)
+	go func() {
+		_, lockErr := repo.LockSubscription(waitCtx, testAPGroupID)
+		waited <- lockErr
+	}()
+	select {
+	case err := <-waited:
+		t.Fatalf("the waiter was granted the held lock (err %v)", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-waited:
+		require.Error(t, err, "a cancelled wait fails")
+	case <-time.After(10 * time.Second):
+		t.Fatal("a cancelled wait did not stop")
+	}
+
+	require.NoError(t, releaseSecond())
+	releaseAgain, err := repo.LockSubscription(ctx, testAPGroupID)
+	require.NoError(t, err, "the lock is free once every holder released it")
+	require.NoError(t, releaseAgain())
+}
+
+// TestCommunities_SetClaimedFollowActivityRequiresCurrentClaim: the retrier's
+// record applies only while the row still carries the claim's follow_attempts
+// and follow_requested_at, so a claim superseded by a later pending write,
+// even one that lands on the same attempt count, records nothing.
+func TestCommunities_SetClaimedFollowActivityRequiresCurrentClaim(t *testing.T) {
+	database := testDB(t)
+	repo := NewCommunities(database)
+	ctx := context.Background()
+	const claimFollow = "https://bridge.test/activities/follow/claim"
+	const staleFollow = "https://bridge.test/activities/follow/stale"
+
+	_, err := repo.UpsertCommunity(ctx, testCommunity())
+	require.NoError(t, err)
+	recorded, err := repo.SetFollowPendingIf(ctx, testAPGroupID, FollowStateNone, "", FollowProvenanceManual)
+	require.NoError(t, err)
+	require.True(t, recorded)
+	claimed, err := repo.ClaimStalePendingFollows(ctx, time.Now().Add(time.Minute), 5)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	claim := claimed[0]
+	require.Equal(t, 2, claim.FollowAttempts)
+
+	recorded, err = repo.SetClaimedFollowActivity(ctx, claim, claimFollow)
+	require.NoError(t, err)
+	require.True(t, recorded, "the current claim records its Follow")
+
+	// A re-subscribe's pending write consumes the next attempt and re-stamps.
+	require.NoError(t, repo.SetFollowState(ctx, testAPGroupID, FollowStatePending))
+	recorded, err = repo.SetClaimedFollowActivity(ctx, claim, staleFollow)
+	require.NoError(t, err)
+	assert.False(t, recorded, "a superseded claim records nothing")
+	recorded, err = repo.SetClaimedFollowActivity(ctx, claim, "")
+	require.NoError(t, err)
+	assert.False(t, recorded, "nor clears the outstanding Follow")
+
+	// Back on the claim's attempt count, as after unsubscribe then subscribe
+	// and later claims, the re-stamped follow_requested_at still tells them apart.
+	_, err = database.ExecContext(ctx, `UPDATE communities SET follow_attempts = $2 WHERE ap_group_id = $1`,
+		testAPGroupID, claim.FollowAttempts)
+	require.NoError(t, err)
+	recorded, err = repo.SetClaimedFollowActivity(ctx, claim, staleFollow)
+	require.NoError(t, err)
+	assert.False(t, recorded, "a later write on the same attempt count still supersedes the claim")
+	community, err := repo.GetByAPGroupID(ctx, testAPGroupID)
+	require.NoError(t, err)
+	assert.Equal(t, claimFollow, community.FollowActivityID, "the superseded claim left the recorded Follow alone")
+
+	accepted, err := repo.AcceptFollow(ctx, testAPGroupID, claimFollow)
+	require.NoError(t, err)
+	require.True(t, accepted)
+	current, err := repo.GetByAPGroupID(ctx, testAPGroupID)
+	require.NoError(t, err)
+	recorded, err = repo.SetClaimedFollowActivity(ctx, current, staleFollow)
+	require.NoError(t, err)
+	assert.False(t, recorded, "only a pending row is recorded")
+}
+
+// TestCommunities_AcceptFollowByAnnounceRefusesPre074Row: a pending row from
+// before migration 074 whose Follow was sent carries
+// UnrecordedFollowActivityID, not the id of a Follow, so a Group's Announce is
+// no evidence it accepted that Follow: the row waits for an explicit Accept or
+// the retrier's next Follow. The recorded-id pending row the Announce does
+// accept is TestCommunities_AcceptFollowByAnnounce's "pending with its Follow
+// sent".
+func TestCommunities_AcceptFollowByAnnounceRefusesPre074Row(t *testing.T) {
+	database := testutil.DB(t)
+	repo := NewCommunities(database)
+	ctx := context.Background()
+	var iri string
+	seedPre074Communities(t, ctx, database, func() {
+		iri = seedFollowStateRow(t, ctx, database, "announce-pre074-pending",
+			"did:plc:announcepre070pending0000000", "pending", 1)
+	})
+	_, err := database.ExecContext(ctx,
+		`UPDATE communities SET manually_approves_followers = FALSE WHERE ap_group_id = $1`, iri)
+	require.NoError(t, err)
+	before, err := repo.GetByAPGroupID(ctx, iri)
+	require.NoError(t, err)
+	require.NotNil(t, before.FollowRequestedAt, "precondition: the pre-074 Follow was sent")
+	require.Equal(t, UnrecordedFollowActivityID, before.FollowActivityID, "precondition: migration 074 marked the row")
+
+	ok, err := repo.AcceptFollowByAnnounce(ctx, iri, before.FollowRequestedAt.Add(time.Minute))
+	require.NoError(t, err)
+	assert.False(t, ok, "an Announce does not accept a pre-074 row")
+
+	after, err := repo.GetByAPGroupID(ctx, iri)
+	require.NoError(t, err)
+	assert.Equal(t, FollowStatePending, after.FollowState)
+	assert.Nil(t, after.FollowedAt, "followed_at stays unset")
+}
+
+// TestCommunities_AcceptFollowByAnnounce: a Group's own Announce accepts our
+// Follow only while it is outstanding: pending or gave_up, its Follow id
+// recorded and its Follow sent (follow_requested_at) before the Announce was
+// received, the Group not manually approving followers, the community not
+// removed. Each row fails exactly one predicate and changes nothing; an
+// accepted row keeps its original followed_at.
+func TestCommunities_AcceptFollowByAnnounce(t *testing.T) {
+	ctx := context.Background()
+	const followID = "https://tidepool.example/activities/follow/outstanding"
+	originalFollowedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	requestedAt := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		// state, activityID, requested and manuallyApproves are written
+		// with direct SQL; activityID "" stores NULL, and requested stores
+		// requestedAt as follow_requested_at.
+		state            FollowState
+		activityID       string
+		requested        bool
+		manuallyApproves bool
+		// flagUnknown stores NULL as manually_approves_followers: no Group
+		// document has recorded the flag yet.
+		flagUnknown bool
+		// receivedBefore passes a receivedAt a minute before requestedAt;
+		// otherwise it is a minute after.
+		receivedBefore bool
+		removed        bool
+		// followedAt, when set, is the row's followed_at before the call.
+		followedAt *time.Time
+		wantOK     bool
+		wantState  FollowState
+	}{
+		{name: "pending with its Follow sent", state: FollowStatePending, activityID: followID, requested: true,
+			wantOK: true, wantState: FollowStateAccepted},
+		{name: "gave_up with its final Follow recorded", state: FollowStateGaveUp, activityID: followID, requested: true,
+			wantOK: true, wantState: FollowStateAccepted},
+		{name: "pending with no Follow id", state: FollowStatePending, requested: true,
+			wantOK: false, wantState: FollowStatePending},
+		{name: "gave_up with no Follow id", state: FollowStateGaveUp, requested: true,
+			wantOK: false, wantState: FollowStateGaveUp},
+		{name: "pending whose Group manually approves followers", state: FollowStatePending, activityID: followID,
+			requested: true, manuallyApproves: true, wantOK: false, wantState: FollowStatePending},
+		{name: "pending whose Group's flag is unknown", state: FollowStatePending, activityID: followID,
+			requested: true, flagUnknown: true, wantOK: false, wantState: FollowStatePending},
+		{name: "Announce received before the Follow was sent", state: FollowStatePending, activityID: followID,
+			requested: true, receivedBefore: true, wantOK: false, wantState: FollowStatePending},
+		{name: "pending with its Follow owed, not sent", state: FollowStatePending, activityID: followID,
+			wantOK: false, wantState: FollowStatePending},
+		{name: "pending but removed", state: FollowStatePending, activityID: followID, requested: true, removed: true,
+			wantOK: false, wantState: FollowStatePending},
+		{name: "rejected", state: FollowStateRejected, activityID: followID, requested: true,
+			wantOK: false, wantState: FollowStateRejected},
+		{name: "none", state: FollowStateNone, activityID: followID, requested: true,
+			wantOK: false, wantState: FollowStateNone},
+		{name: "accepted", state: FollowStateAccepted, activityID: followID, requested: true,
+			followedAt: &originalFollowedAt, wantOK: false, wantState: FollowStateAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := testDB(t)
+			testutil.Truncate(t, database, "community_removal_suppressions")
+			repo := NewCommunities(database)
+			_, err := repo.UpsertCommunity(ctx, testCommunity())
+			require.NoError(t, err)
+			_, err = database.ExecContext(ctx, `
+				UPDATE communities
+				SET follow_state = $2, follow_activity_id = NULLIF($3, ''),
+				    follow_requested_at = CASE WHEN $4 THEN $6::timestamptz END,
+				    followed_at = $5,
+				    manually_approves_followers = CASE WHEN $8 THEN NULL ELSE $7::boolean END
+				WHERE ap_group_id = $1`,
+				testAPGroupID, string(tc.state), tc.activityID, tc.requested, tc.followedAt,
+				requestedAt, tc.manuallyApproves, tc.flagUnknown)
+			require.NoError(t, err)
+			if tc.removed {
+				tx, err := database.BeginTx(ctx, nil)
+				require.NoError(t, err)
+				_, err = AddCommunityRemovalTx(ctx, tx, CommunityRemoval{
+					CommunityDID: testDID, LabelerDID: "did:web:coves.test", FollowStateAtRemoval: FollowStatePending,
+				})
+				require.NoError(t, err)
+				require.NoError(t, tx.Commit())
+				removed, err := repo.(CommunityRemovals).CommunityRemoved(ctx, testDID)
+				require.NoError(t, err)
+				require.True(t, removed, "precondition: the community reads as removed")
+			}
+			before, err := repo.GetByAPGroupID(ctx, testAPGroupID)
+			require.NoError(t, err)
+
+			receivedAt := requestedAt.Add(time.Minute)
+			if tc.receivedBefore {
+				receivedAt = requestedAt.Add(-time.Minute)
+			}
+			ok, err := repo.AcceptFollowByAnnounce(ctx, testAPGroupID, receivedAt)
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.wantOK, ok)
+			after, err := repo.GetByAPGroupID(ctx, testAPGroupID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantState, after.FollowState)
+			if tc.wantOK {
+				assert.NotNil(t, after.FollowedAt, "the acceptance stamps followed_at")
+			} else {
+				assert.Equal(t, before.FollowedAt, after.FollowedAt, "followed_at is unchanged")
+			}
+			assert.Equal(t, before.FollowActivityID, after.FollowActivityID, "the Follow id is kept")
+			assert.Equal(t, before.FollowRequestedAt, after.FollowRequestedAt, "follow_requested_at is kept")
+		})
+	}
+}
+
+// TestCommunities_SetManuallyApprovesFollowers: the Group document's
+// manuallyApprovesFollowers flag round-trips through the communities row,
+// both ways; a row no Group document has classified reads nil (unknown), and
+// an unknown Group is NotFound.
+func TestCommunities_SetManuallyApprovesFollowers(t *testing.T) {
+	ctx := context.Background()
+	database := testDB(t)
+	repo := NewCommunities(database)
+	created, err := repo.UpsertCommunity(ctx, testCommunity())
+	require.NoError(t, err)
+	assert.Nil(t, created.ManuallyApprovesFollowers, "a row no Group document has classified reads unknown")
+
+	require.NoError(t, repo.SetManuallyApprovesFollowers(ctx, testAPGroupID, true))
+	community, err := repo.GetByAPGroupID(ctx, testAPGroupID)
+	require.NoError(t, err)
+	require.NotNil(t, community.ManuallyApprovesFollowers, "true is stored")
+	assert.True(t, *community.ManuallyApprovesFollowers, "true is stored")
+
+	require.NoError(t, repo.SetManuallyApprovesFollowers(ctx, testAPGroupID, false))
+	community, err = repo.GetByAPGroupID(ctx, testAPGroupID)
+	require.NoError(t, err)
+	require.NotNil(t, community.ManuallyApprovesFollowers, "false is stored")
+	assert.False(t, *community.ManuallyApprovesFollowers, "false clears it")
+
+	err = repo.SetManuallyApprovesFollowers(ctx, "https://unknown.example/c/none", true)
+	assert.True(t, errors.IsNotFound(err), "expected IsNotFound, got %v", err)
 }

@@ -184,9 +184,12 @@ func NewAggregator(db *sql.DB, objects store.APObjects, communities store.Commun
 // (no activity id, voter, or subject) are dropped the same way — there is
 // nothing to retry and poisoning the ordering key over a vote helps nobody.
 //
-// communityIRI is the announcing community's AP id, and the vote counts only
-// if its subject belongs to that community. "" skips that binding: production
-// ingest never passes it (only tests do), and new callers must not.
+// communityIRI is the announcing community's AP id: ingest passes the
+// community whose signature verified the Announce. The vote counts only if
+// its subject belongs to that community, and it is stored as the vote's
+// announced_by, which the origin check reads (OriginCommunityVouched). ""
+// skips that binding and stores NULL: only tests pass it, and new callers
+// must not.
 func (a *Aggregator) ApplyVote(ctx context.Context, vote *ap.Object, communityIRI string) error {
 	if vote == nil {
 		return nil
@@ -242,7 +245,7 @@ func (a *Aggregator) ApplyVote(ctx context.Context, vote *ap.Object, communityIR
 	// outside the transaction: the check may fetch, and no lock is held then.
 	var originVerdict OriginVerdict
 	if a.writer != nil {
-		if originVerdict, err = a.writer.verifyLive(ctx, vote.ID, voter, subject, direction); err != nil {
+		if originVerdict, err = a.writer.verifyLive(ctx, vote.ID, voter, subject, direction, communityIRI); err != nil {
 			return err
 		}
 	}
@@ -282,11 +285,11 @@ func (a *Aggregator) ApplyVote(ctx context.Context, vote *ap.Object, communityIR
 		var eventID int64
 		var createdAt time.Time
 		err := tx.QueryRowContext(ctx, `
-			INSERT INTO vote_events (activity_id, voter_ap_id, subject_ap_id, direction)
-			VALUES ($1, $2, $3, $4)
+			INSERT INTO vote_events (activity_id, voter_ap_id, subject_ap_id, direction, announced_by)
+			VALUES ($1, $2, $3, $4, NULLIF($5, ''))
 			ON CONFLICT (activity_id) DO NOTHING
 			RETURNING id, created_at`,
-			vote.ID, voter, subject, direction).Scan(&eventID, &createdAt)
+			vote.ID, voter, subject, direction, communityIRI).Scan(&eventID, &createdAt)
 		if stderrors.Is(err, sql.ErrNoRows) {
 			a.logger.Debug("vote dropped: duplicate activity id", "activity", vote.ID)
 			return nil
@@ -403,9 +406,9 @@ func markUndone(ctx context.Context, tx *sql.Tx, query string, args ...any) (und
 // baseline), a replayed undo naming an already-superseded activity, and an
 // announced undo whose subject does not belong to the announcing community.
 //
-// communityIRI is the announcing community's AP id; "" skips the
-// subject-belongs-to-community binding. Production ingest never passes it
-// (only tests do), and new callers must not.
+// communityIRI is the announcing community's AP id (ingest passes the
+// Announce's verified signer); "" skips the subject-belongs-to-community
+// binding. Only tests pass "", and new callers must not.
 func (a *Aggregator) RetractVote(ctx context.Context, vote *ap.Object, communityIRI string) error {
 	if vote == nil {
 		return nil

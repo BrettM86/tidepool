@@ -30,8 +30,8 @@ func NewAPObjects(db *sql.DB) APObjects {
 
 const apObjectColumns = `
 	id, ap_id, ap_type, origin_instance, origin, did, author_did, community_did,
-	thread_root_at_uri, collection, rkey, at_uri, cid, ap_published_at, indexed_at,
-	deleted_at`
+	thread_root_at_uri, parent_at_uri, collection, rkey, at_uri, cid, ap_published_at,
+	indexed_at, deleted_at`
 
 func (r *postgresAPObjects) PutMapping(ctx context.Context, mapping APObjectMapping) (*APObjectMapping, error) {
 	return r.putMapping(ctx, r.db, mapping)
@@ -57,9 +57,9 @@ func (r *postgresAPObjects) putMapping(ctx context.Context, q queryRower, mappin
 	query := `
 		INSERT INTO ap_objects (
 			ap_id, ap_type, origin_instance, origin, did, author_did,
-			community_did, thread_root_at_uri, collection, rkey, at_uri, cid,
-			ap_published_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			community_did, thread_root_at_uri, parent_at_uri, collection, rkey,
+			at_uri, cid, ap_published_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		ON CONFLICT (ap_id) DO UPDATE SET
 			ap_type = EXCLUDED.ap_type,
 			origin = EXCLUDED.origin,
@@ -88,6 +88,9 @@ func (r *postgresAPObjects) putMapping(ctx context.Context, q queryRower, mappin
 			-- that does NOT know the thread (any non-materializer mapping write)
 			-- from blanking one that does.
 			thread_root_at_uri = COALESCE(EXCLUDED.thread_root_at_uri, ap_objects.thread_root_at_uri),
+			-- Same rule as the thread root: a write that does not know the
+			-- parent edge (migration 076) must not blank one that does.
+			parent_at_uri = COALESCE(EXCLUDED.parent_at_uri, ap_objects.parent_at_uri),
 			collection = EXCLUDED.collection,
 			rkey = EXCLUDED.rkey,
 			at_uri = EXCLUDED.at_uri,
@@ -106,7 +109,7 @@ func (r *postgresAPObjects) putMapping(ctx context.Context, q queryRower, mappin
 	row := q.QueryRowContext(ctx, query,
 		mapping.APID, mapping.APType, mapping.OriginInstance, string(mapping.Origin),
 		mapping.DID, nullIfEmpty(mapping.AuthorDID), nullIfEmpty(mapping.CommunityDID),
-		nullIfEmpty(mapping.ThreadRootATURI),
+		nullIfEmpty(mapping.ThreadRootATURI), nullIfEmpty(mapping.ParentATURI),
 		mapping.Collection, mapping.RKey, mapping.ATURI, mapping.CID, mapping.PublishedAt,
 	)
 	stored, err := scanAPObject(row)
@@ -245,6 +248,52 @@ func (r *postgresAPObjects) ListLiveFediverseAfter(ctx context.Context, collecti
 	return mappings, nil
 }
 
+func (r *postgresAPObjects) ListCommentChildren(ctx context.Context, parentATURIs []string) ([]*APObjectMapping, error) {
+	if len(parentATURIs) == 0 {
+		return nil, nil
+	}
+	rows, err := r.db.QueryContext(ctx, `SELECT`+apObjectColumns+`
+		FROM ap_objects
+		WHERE parent_at_uri = ANY($1::text[])
+		ORDER BY id`, pq.Array(parentATURIs))
+	if err != nil {
+		return nil, fmt.Errorf("list ap_object children: %w", err)
+	}
+	return scanAPObjects(rows, "list ap_object children")
+}
+
+func (r *postgresAPObjects) ListThreadCommentsWithoutParent(ctx context.Context, threadRootATURI string) ([]*APObjectMapping, error) {
+	if threadRootATURI == "" {
+		return nil, errors.NewValidationError("thread_root_at_uri", "must not be empty")
+	}
+	rows, err := r.db.QueryContext(ctx, `SELECT`+apObjectColumns+`
+		FROM ap_objects
+		WHERE thread_root_at_uri = $1 AND parent_at_uri IS NULL
+		ORDER BY id`, threadRootATURI)
+	if err != nil {
+		return nil, fmt.Errorf("list ap_objects without parent in thread %s: %w", threadRootATURI, err)
+	}
+	return scanAPObjects(rows, "list ap_objects without parent in thread "+threadRootATURI)
+}
+
+// scanAPObjects reads every mapping off rows and closes them; what names the
+// query in an error.
+func scanAPObjects(rows *sql.Rows, what string) ([]*APObjectMapping, error) {
+	defer func() { _ = rows.Close() }()
+	var mappings []*APObjectMapping
+	for rows.Next() {
+		mapping, err := scanAPObject(rows)
+		if err != nil {
+			return nil, fmt.Errorf("%s: scan: %w", what, err)
+		}
+		mappings = append(mappings, mapping)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	return mappings, nil
+}
+
 func (r *postgresAPObjects) SoftDelete(ctx context.Context, apID string) error {
 	// COALESCE keeps the original tombstone time on re-delete, making the
 	// whole operation a single atomic statement: affected == 0 can only
@@ -319,6 +368,22 @@ func (r *postgresAPObjects) SetCommunityDIDIfUnset(ctx context.Context, apID, co
 	return nil
 }
 
+func (r *postgresAPObjects) SetParentATURIIfUnset(ctx context.Context, apID, parentATURI string) error {
+	if _, err := syntax.ParseATURI(parentATURI); err != nil {
+		return errors.NewValidationError("parent_at_uri", err.Error())
+	}
+	// putMapping stores an unknown edge as NULL (nullIfEmpty); '' is matched
+	// too so a hand-written empty edge is filled the same way.
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE ap_objects SET parent_at_uri = $2
+		  WHERE ap_id = $1 AND (parent_at_uri IS NULL OR parent_at_uri = '')`,
+		apID, parentATURI)
+	if err != nil {
+		return fmt.Errorf("set parent_at_uri for ap_object %q: %w", apID, err)
+	}
+	return nil
+}
+
 // validateMapping checks the atproto identifiers with indigo's syntax
 // package, defaults Origin to fediverse, and derives ATURI from
 // (DID, Collection, RKey).
@@ -376,10 +441,10 @@ type rowScanner interface {
 func scanAPObject(row rowScanner) (*APObjectMapping, error) {
 	var mapping APObjectMapping
 	var origin string
-	var authorDID, communityDID, threadRootATURI sql.NullString
+	var authorDID, communityDID, threadRootATURI, parentATURI sql.NullString
 	err := row.Scan(
 		&mapping.ID, &mapping.APID, &mapping.APType, &mapping.OriginInstance,
-		&origin, &mapping.DID, &authorDID, &communityDID, &threadRootATURI,
+		&origin, &mapping.DID, &authorDID, &communityDID, &threadRootATURI, &parentATURI,
 		&mapping.Collection, &mapping.RKey, &mapping.ATURI, &mapping.CID,
 		&mapping.PublishedAt, &mapping.IndexedAt, &mapping.DeletedAt,
 	)
@@ -390,6 +455,7 @@ func scanAPObject(row rowScanner) (*APObjectMapping, error) {
 	mapping.AuthorDID = authorDID.String
 	mapping.CommunityDID = communityDID.String
 	mapping.ThreadRootATURI = threadRootATURI.String
+	mapping.ParentATURI = parentATURI.String
 	return &mapping, nil
 }
 

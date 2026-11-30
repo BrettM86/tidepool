@@ -1,0 +1,133 @@
+# handle-tls (docker-compose.e2e.yml). Every site is a reverse proxy to one
+# fixed upstream or a file server over a fixed directory; nothing here is a
+# forward proxy, so a peer on the internal network cannot use this Caddy to
+# reach anything else.
+{
+	skip_install_trust
+}
+
+# HTTPS well-known for the reference PDS's native handle, signed by Caddy's
+# local CA (the bridge's only trust store).
+native-alice.pds.test {
+	tls internal
+	reverse_proxy relay:3001
+}
+
+# The same for every other account the e2e suite creates on the reference
+# PDS (<name>.pds.test): one wildcard certificate from the local CA. The
+# in-stack CoreDNS answers *.pds.test with this container's fixed address on
+# tidepool-e2e (tests/e2e/dns/test.zone), so the bridge reaches it for handles
+# that have no compose alias. The PDS answers by the Host header, which
+# passes through unchanged.
+*.pds.test {
+	tls internal
+	reverse_proxy relay:3001
+}
+
+# The same for accounts in the native handle space (<label>.coves-users.test,
+# a second PDS_SERVICE_HANDLE_DOMAINS entry; the pylova lane's 8-character
+# persona). CoreDNS answers *.coves-users.test with this container's address
+# (tests/e2e/dns/test.zone). The apex coves-users.test is tidepool's alias,
+# not this site: a wildcard certificate does not cover the apex.
+*.coves-users.test {
+	tls internal
+	reverse_proxy relay:3001
+}
+
+# HTTPS for the Coves AppView's instance did:web host: Tidepool's label
+# consumer reads https://coves-appview.test/.well-known/did.json here.
+coves-appview.test {
+	tls internal
+	reverse_proxy relay:8081
+}
+
+# PieFed (profile piefed) federates as https://piefed.test: the bridge and
+# the peers fetch and deliver to it here. Host piefed.test passes through,
+# which Flask's SERVER_NAME needs.
+piefed.test {
+	tls internal
+	reverse_proxy piefed:5000
+}
+
+# PyLova (profile pylova) federates as https://pylova.test, as PieFed does
+# above.
+pylova.test {
+	tls internal
+	reverse_proxy pylova:5000
+}
+
+# Mbin (profile mbin) federates as https://mbin.test. Mbin serves plain http
+# on :80 (SERVER_NAME ":80") and trusts this proxy's X-Forwarded-Proto
+# (TRUSTED_PROXIES), so the ids it mints in a web request are https. The
+# Host is pinned to mbin.test: Mbin answers WebFinger only for its own
+# domain, and Tidepool's deliveries already send it.
+mbin.test {
+	tls internal
+	reverse_proxy mbin:80 {
+		header_up Host mbin.test
+	}
+}
+
+# Link and image fixtures for the non-Lemmy lanes (e2e/fixtures/, mounted at
+# /srv/fixtures): /p.png, and one OpenGraph page answered for /page and for
+# every path under /page/ (PieFed drops the query before it fetches a link
+# preview, so a scenario makes its fetch unique by path). Each request is
+# logged as one JSON line on stdout, so `docker compose logs handle-tls`
+# shows which fixture URLs a peer fetched (method, host, uri).
+fixtures.test {
+	tls internal
+	log {
+		output stdout
+		format json
+	}
+	root * /srv/fixtures
+	rewrite /page /page.html
+	rewrite /page/* /page.html
+	file_server
+}
+
+# Host access to the peers' HTTP APIs: one loopback port per peer, published
+# by handle-tls because services on an internal network cannot publish ports.
+# Later peer lanes add their own site here. The Host header passes through
+# unchanged, as it did when Lemmy published 8541 itself.
+http://:8541 {
+	reverse_proxy lemmy:80
+}
+
+http://:8542 {
+	reverse_proxy lemmy2:80
+}
+
+http://:8543 {
+	reverse_proxy lemmy10:80
+}
+
+# PieFed's API for the host, over https because its SERVER_NAME and
+# HTTP_PROTOCOL make every URL it hands out https://piefed.test. The host
+# client dials 127.0.0.1:8544 with SNI piefed.test and trusts this Caddy's
+# root (docker compose cp handle-tls:/handle-tls-ca/root.crt). The Host header
+# is set to piefed.test whatever the client sent, so Flask's SERVER_NAME
+# matches.
+https://piefed.test:8544 {
+	tls internal
+	reverse_proxy piefed:5000 {
+		header_up Host piefed.test
+	}
+}
+
+# PyLova's API for the host (PYLOVA_E2E_PORT), as PieFed's on 8544.
+https://pylova.test:8545 {
+	tls internal
+	reverse_proxy pylova:5000 {
+		header_up Host pylova.test
+	}
+}
+
+# Mbin's API for the host (MBIN_E2E_PORT), as PieFed's on 8544: SNI and Host
+# mbin.test, so the URLs Mbin returns are https://mbin.test.
+https://mbin.test:8546 {
+	tls internal
+	reverse_proxy mbin:80 {
+		header_up Host mbin.test
+	}
+}

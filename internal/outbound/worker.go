@@ -102,8 +102,8 @@ const (
 
 // Worker claims one delivery at a time and carries it to a terminal state. It
 // is the at-least-once engine: a crash between POST and MarkDelivered redelivers
-// (Lemmy dedupes on our stable activity id, and its duplicate-activity response
-// is classified DELIVERED, not poisoned).
+// (Lemmy dedupes on our stable activity id, and its dedupe answer after an
+// unanswered POST is classified DELIVERED, not poisoned: see dedupeVerdictFor).
 type Worker struct {
 	db               *sql.DB
 	activities       store.OutboundActivities
@@ -279,15 +279,31 @@ func (w *Worker) handle(ctx context.Context, delivery *store.OutboundDelivery) e
 	// to SEND: the kill switch, the causal wait and the consent recheck are all
 	// answers to "should this go out?", asked after it already has. Cancelling
 	// it here would strand the ledger it was held to settle.
+	//
+	// A row held after a dedupe answer read delivered carries that 400 and the
+	// peer's dedupe body (see duplicateDelivered), and resumes through the same
+	// dedupe mark so it ends labelled duplicate with the body kept. The verdict
+	// was already reached on the wire; it is not re-derived from the history.
 	if delivery.LastErrorClass == deliveryLedgerUnsettled {
-		return w.deliverSuccess(ctx, delivery, activity, statusOf(delivery))
+		status := statusOf(delivery)
+		if status == http.StatusBadRequest && isLemmyDedupeBody(delivery.ResponseExcerpt) {
+			return w.duplicateDelivered(ctx, delivery, activity,
+				ap.HTTPError{URL: delivery.TargetInbox, StatusCode: status, Body: delivery.ResponseExcerpt})
+		}
+		return w.deliverSuccess(ctx, delivery, activity, status)
 	}
 	// Likewise a vote Undo the peer already REFUSED terminally, held because
-	// the local row delete failed, resumes at that delete.
+	// the local row delete failed, resumes at that delete, and a Like/Dislike
+	// the peer refused (vote_not_allowed), held from the answer until its
+	// poison lands, resumes at the vote row's refused mark. A held Like must
+	// never reach rejectVoteUndo, whose voteCallback would flip it to
+	// delivered.
 	if delivery.LastErrorClass == store.DeliveryHeldForRefusalSettlement {
-		return w.rejectVoteUndo(ctx, delivery, activity, ap.HTTPError{
-			URL: delivery.TargetInbox, StatusCode: statusOf(delivery), Body: delivery.ResponseExcerpt,
-		})
+		he := ap.HTTPError{URL: delivery.TargetInbox, StatusCode: statusOf(delivery), Body: delivery.ResponseExcerpt}
+		if isVote(activity) {
+			return w.refuseVote(ctx, delivery, activity, he)
+		}
+		return w.rejectVoteUndo(ctx, delivery, activity, he)
 	}
 
 	// Kill switch (decision 19): an operator block PARKS the delivery — it stays
@@ -589,9 +605,37 @@ func (w *Worker) classify(ctx context.Context, delivery *store.OutboundDelivery,
 
 	var he ap.HTTPError
 	if stderrors.As(err, &he) {
-		switch {
-		case isDuplicate(he):
+		switch dedupeVerdictFor(he, delivery) {
+		case dedupeDelivered:
 			return w.duplicateDelivered(ctx, delivery, activity, he)
+		case dedupeAfterRejection:
+			// An earlier POST of this id was refused after the peer recorded
+			// it, so every retry meets the dedupe: terminal now, not after the
+			// whole budget. A vote Undo is retired by rejectVoteUndo, so the
+			// poison does not leave the withdrawn vote row counted. A
+			// Like/Dislike Lemmy refused with vote_not_allowed (an operator
+			// redrive re-POSTs it) keeps that class: the recast report reads
+			// it as proof the peer removed the actor's earlier vote.
+			if isVoteUndo(activity) {
+				return w.rejectVoteUndo(ctx, delivery, activity, he)
+			}
+			if isVote(activity) {
+				refused, excerpt, err := w.refusedVoteExcerpt(ctx, delivery, activity, he)
+				if err != nil {
+					// Nothing written: the claim lapses and the next one
+					// re-POSTs into the same dedupe, rather than poisoning a
+					// refusal as an ordinary 4xx.
+					return fmt.Errorf("classify dedupe of vote %s: %w", delivery.ActivityID, err)
+				}
+				if refused {
+					return w.poison(ctx, delivery, store.DeliveryClassVoteNotAllowed, excerpt, he.StatusCode)
+				}
+			}
+			return w.poison(ctx, delivery, store.DeliveryClass4xx, he.Body, he.StatusCode)
+		}
+		switch {
+		case isVote(activity) && isLemmyVoteNotAllowed(he):
+			return w.refuseVote(ctx, delivery, activity, he)
 		case isVoteUndo(activity) && he.StatusCode >= 400 && he.StatusCode < 500 &&
 			he.StatusCode != http.StatusNotFound &&
 			he.StatusCode != http.StatusGone &&
@@ -615,11 +659,11 @@ func (w *Worker) classify(ctx context.Context, delivery *store.OutboundDelivery,
 		default:
 			// Other 4xx: a genuine rejection. Retried on a small budget, then
 			// poisoned.
-			return w.releaseOrPoison(ctx, delivery, "4xx", he.Body, he.StatusCode)
+			return w.releaseOrPoison(ctx, delivery, store.DeliveryClass4xx, he.Body, he.StatusCode)
 		}
 	}
 	// Transport failure (dial/TLS/timeout): transient.
-	return w.releaseOrPoison(ctx, delivery, "transport", err.Error(), 0)
+	return w.releaseOrPoison(ctx, delivery, store.DeliveryClassTransport, err.Error(), 0)
 }
 
 // rejectVoteUndo makes a peer's refusal of a vote Undo terminal at once. Lemmy
@@ -643,24 +687,103 @@ func (w *Worker) rejectVoteUndo(ctx context.Context, delivery *store.OutboundDel
 		}
 		return nil
 	}
-	return w.poison(ctx, delivery, "4xx", he.Body, he.StatusCode)
+	return w.poison(ctx, delivery, store.DeliveryClass4xx, he.Body, he.StatusCode)
 }
 
-// duplicateDelivered records the received-activity dedupe as the success it is:
-// Lemmy already holds this activity under our stable id, which is exactly what a
-// redelivery after a crash is meant to discover.
-//
-// THE BODY IS LOGGED because this is the one branch that turns a 400 into a
-// delivered row, and the delivered path stores no excerpt — so if the match ever
-// fires on a rejection that merely resembles the dedupe, this line is the only
-// record of what the peer actually said. Debug level: on a healthy bridge it
-// fires only behind a crash-redelivery, and an operator chasing a wrong
-// `delivered` is already turning the level up.
+// refuseVote makes Lemmy 1.0's vote_not_allowed answer to a Like/Dislike
+// terminal at once: the community's vote settings refuse it, and Lemmy
+// recorded the activity id before refusing, so a retry would only meet the
+// dedupe. The refusal is written onto the delivery FIRST, under
+// DeliveryHeldForRefusalSettlement with the peer's status and body and the 400
+// in its POST history, while the claim keeps the row. Only then is the vote
+// row marked refused (Lemmy also removed any earlier vote of this person on
+// the item, so the store retires the retracting siblings as well), and the
+// delivery poisoned. A claim lost anywhere after the first write leaves the
+// hold behind, and the next claim resumes here without POSTing again; a
+// redelivery's dedupe answer would read as after a rejection, never as
+// delivered. If the local write fails, the hold is released with a backoff.
+// Like rejectVoteUndo, the hold has no attempt cap.
+func (w *Worker) refuseVote(ctx context.Context, delivery *store.OutboundDelivery, activity *store.OutboundActivity, he ap.HTTPError) error {
+	_, applied, err := w.deliveries.HoldForRefusalSettlement(ctx, delivery.ActivityID, delivery.TargetInbox,
+		he.Body, he.StatusCode, *delivery.ClaimedUntil)
+	if err != nil {
+		return fmt.Errorf("record refused vote %s: %w", delivery.ActivityID, err)
+	}
+	if !applied {
+		w.logger.Warn("vote refusal not recorded: claim lost or row terminal",
+			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox)
+		return nil
+	}
+	if err := w.markVoteRefused(ctx, activity); err != nil {
+		w.logger.Warn("vote refused by the peer but not marked refused locally; holding for the local write",
+			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox,
+			"attempts", delivery.Attempts, "error", err)
+		next := time.Now().Add(w.backoff(delivery.Attempts))
+		if _, _, releaseErr := w.deliveries.Release(ctx, delivery.ActivityID, delivery.TargetInbox,
+			store.DeliveryHeldForRefusalSettlement, he.Body, he.StatusCode, next, *delivery.ClaimedUntil); releaseErr != nil {
+			return fmt.Errorf("hold refused vote %s for the local write: %w", delivery.ActivityID, releaseErr)
+		}
+		return nil
+	}
+	w.logger.Info("vote refused by the peer",
+		"activity", delivery.ActivityID, "inbox", delivery.TargetInbox,
+		"class", store.DeliveryClassVoteNotAllowed)
+	return w.poison(ctx, delivery, store.DeliveryClassVoteNotAllowed, he.Body, he.StatusCode)
+}
+
+// refusedVoteExcerpt reports whether the Like/Dislike a dedupe answer follows
+// was refused with vote_not_allowed, and the excerpt to poison it with. The
+// delivery's own class is the first evidence, and RedrivePoisoned leaves it and
+// the refusal's body in place, so that body is kept. Failing that, a vote row
+// that reads refused is the evidence: a later attempt (a transport retry, say)
+// overwrote the delivery's class and body, so the original refusal body is
+// gone and the peer's current answer is kept instead of an invented one.
+func (w *Worker) refusedVoteExcerpt(ctx context.Context, delivery *store.OutboundDelivery, activity *store.OutboundActivity, he ap.HTTPError) (bool, string, error) {
+	if delivery.LastErrorClass == store.DeliveryClassVoteNotAllowed {
+		return true, delivery.ResponseExcerpt, nil
+	}
+	vote, err := w.votes.GetByActivityID(ctx, activity.ActivityID)
+	if errors.IsNotFound(err) {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", fmt.Errorf("resolve vote for %s: %w", activity.ActivityID, err)
+	}
+	return vote.DeliveredState == store.DeliveredStateRefused, he.Body, nil
+}
+
+// markVoteRefused marks the vote row a refused Like/Dislike names as refused.
+// A missing row is nothing to settle.
+func (w *Worker) markVoteRefused(ctx context.Context, activity *store.OutboundActivity) error {
+	vote, err := w.votes.GetByActivityID(ctx, activity.ActivityID)
+	if errors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("resolve vote for %s: %w", activity.ActivityID, err)
+	}
+	if err := w.votes.SetDeliveredState(ctx, vote.VoteATURI, store.DeliveredStateRefused); err != nil {
+		return fmt.Errorf("mark vote %s refused: %w", vote.VoteATURI, err)
+	}
+	return nil
+}
+
+// duplicateDelivered settles a dedupe answer that follows an unanswered POST as
+// the success it is: that POST reached the peer, which is exactly what a
+// redelivery after a crash or a lost answer is meant to discover. It runs the
+// ordinary success path (causal stamp, vote ledger) and marks the row with
+// class duplicate and the peer's body, the record of why a 400 reads delivered.
+// A settlement hold keeps that body as the held row's excerpt, and the resume
+// in handle comes back here with it, so the record survives the hold.
 func (w *Worker) duplicateDelivered(ctx context.Context, delivery *store.OutboundDelivery, activity *store.OutboundActivity, he ap.HTTPError) error {
-	w.logger.Debug("peer reports the activity was already received; classifying as delivered",
+	w.logger.Debug("peer dedupe answer after an unanswered POST; classifying as delivered",
 		"activity", delivery.ActivityID, "inbox", delivery.TargetInbox,
 		"status", he.StatusCode, "body", he.Body)
-	return w.deliverSuccess(ctx, delivery, activity, he.StatusCode)
+	return w.settleThenMark(ctx, delivery, activity, he.StatusCode, he.Body, func() (bool, error) {
+		_, applied, err := w.deliveries.MarkDeliveredByDedupe(ctx, delivery.ActivityID, delivery.TargetInbox,
+			he.Body, he.StatusCode, *delivery.ClaimedUntil)
+		return applied, err
+	})
 }
 
 // rotateInbox handles a 401/404/410: re-resolve the community's inbox ONCE
@@ -669,23 +792,23 @@ func (w *Worker) duplicateDelivered(ctx context.Context, delivery *store.Outboun
 func (w *Worker) rotateInbox(ctx context.Context, delivery *store.OutboundDelivery, activity *store.OutboundActivity, signer *ap.Signer, first ap.HTTPError) error {
 	fresh, ok := w.inboxes.(FreshInboxResolver)
 	if !ok {
-		return w.releaseOrPoison(ctx, delivery, "inbox_gone", first.Body, first.StatusCode)
+		return w.releaseOrPoison(ctx, delivery, store.DeliveryClassInboxGone, first.Body, first.StatusCode)
 	}
 	inbox, err := fresh.ResolveInboxFresh(ctx, delivery.OrderingKey)
 	if err != nil {
-		return w.releaseOrPoison(ctx, delivery, "inbox_resolve", err.Error(), first.StatusCode)
+		return w.releaseOrPoison(ctx, delivery, store.DeliveryClassInboxResolve, err.Error(), first.StatusCode)
 	}
 
 	err = w.sender.SendActivityAs(ctx, signer, inbox, json.RawMessage(activity.Payload))
 	if err == nil {
 		return w.deliverSuccess(ctx, delivery, activity, http.StatusAccepted)
 	}
-	var he ap.HTTPError
-	if stderrors.As(err, &he) && isDuplicate(he) {
-		return w.duplicateDelivered(ctx, delivery, activity, he)
-	}
-	// Still bad after the single re-resolve: the endpoint is genuinely gone.
+	// Still bad after the single re-resolve: the endpoint is genuinely gone. A
+	// dedupe answer here is never a delivery: the first POST of this claim got
+	// a definitive 404/410, which Lemmy 1.0 can send from receive after it
+	// recorded the id.
 	status := first.StatusCode
+	var he ap.HTTPError
 	isHTTP := stderrors.As(err, &he)
 	if isHTTP {
 		status = he.StatusCode
@@ -695,7 +818,7 @@ func (w *Worker) rotateInbox(ctx context.Context, delivery *store.OutboundDelive
 		// transient answer says nothing about whether the peer holds the vote,
 		// so it is retried with the row kept.
 		if !isHTTP {
-			return w.releaseOrPoison(ctx, delivery, "transport", err.Error(), 0)
+			return w.releaseOrPoison(ctx, delivery, store.DeliveryClassTransport, err.Error(), 0)
 		}
 		if he.StatusCode < 400 || he.StatusCode >= 500 ||
 			he.StatusCode == http.StatusUnauthorized ||
@@ -708,7 +831,12 @@ func (w *Worker) rotateInbox(ctx context.Context, delivery *store.OutboundDelive
 			URL: inbox, StatusCode: status, Body: "inbox still unreachable after re-resolution",
 		})
 	}
-	return w.poison(ctx, delivery, "inbox_gone", "inbox still unreachable after re-resolution", status)
+	// The fresh inbox answered: a vote_not_allowed there is a refusal of the
+	// vote, not a gone endpoint.
+	if isHTTP && isVote(activity) && isLemmyVoteNotAllowed(he) {
+		return w.refuseVote(ctx, delivery, activity, he)
+	}
+	return w.poison(ctx, delivery, store.DeliveryClassInboxGone, "inbox still unreachable after re-resolution", status)
 }
 
 // deliverSuccess settles everything a successful POST implies, and marks the
@@ -735,14 +863,25 @@ func (w *Worker) rotateInbox(ctx context.Context, delivery *store.OutboundDelive
 // already accepted; poisoning it would make the disagreement permanent, which
 // is the whole bug.
 func (w *Worker) deliverSuccess(ctx context.Context, delivery *store.OutboundDelivery, activity *store.OutboundActivity, status int) error {
+	return w.settleThenMark(ctx, delivery, activity, status, "", func() (bool, error) {
+		_, applied, err := w.deliveries.MarkDelivered(ctx, delivery.ActivityID, delivery.TargetInbox, status, *delivery.ClaimedUntil)
+		return applied, err
+	})
+}
+
+// settleThenMark runs deliverSuccess's settlements and then markDelivered, the
+// fenced terminal mark, which reports whether the fence accepted it.
+// peerBody is the peer's answer a hold must keep as its excerpt (the dedupe
+// body); empty means the hold records the local settlement error instead.
+func (w *Worker) settleThenMark(ctx context.Context, delivery *store.OutboundDelivery, activity *store.OutboundActivity, status int, peerBody string, markDelivered func() (bool, error)) error {
 	if err := w.stampAccepted(ctx, delivery, activity); err != nil {
-		return w.settleLater(ctx, delivery, status,
+		return w.settleLater(ctx, delivery, status, peerBody,
 			fmt.Errorf("stamp accepted for %s: %w", delivery.ActivityID, err))
 	}
 	if err := w.voteCallback(ctx, activity); err != nil {
-		return w.settleLater(ctx, delivery, status, err)
+		return w.settleLater(ctx, delivery, status, peerBody, err)
 	}
-	_, applied, err := w.deliveries.MarkDelivered(ctx, delivery.ActivityID, delivery.TargetInbox, status, *delivery.ClaimedUntil)
+	applied, err := markDelivered()
 	if err != nil {
 		return fmt.Errorf("mark delivered %s: %w", delivery.ActivityID, err)
 	}
@@ -768,13 +907,21 @@ func (w *Worker) deliverSuccess(ctx context.Context, delivery *store.OutboundDel
 // is a LOCAL write, so retrying is both safe and the only thing that can help.
 // The backoff still spaces the retries (production's base is 30s), so a
 // persistently broken local write does not spin the worker.
-func (w *Worker) settleLater(ctx context.Context, delivery *store.OutboundDelivery, status int, cause error) error {
+//
+// The held excerpt is peerBody when the caller has one — the dedupe body, which
+// the resume reads to finish the row as duplicate — and otherwise the cause.
+// The cause is logged either way.
+func (w *Worker) settleLater(ctx context.Context, delivery *store.OutboundDelivery, status int, peerBody string, cause error) error {
+	excerpt := peerBody
+	if excerpt == "" {
+		excerpt = cause.Error()
+	}
 	w.logger.Warn("delivery accepted by the peer but not yet settled locally; holding for settlement",
 		"activity", delivery.ActivityID, "inbox", delivery.TargetInbox,
 		"attempts", delivery.Attempts, "error", cause)
 	next := time.Now().Add(w.backoff(delivery.Attempts))
 	if _, _, err := w.deliveries.Release(ctx, delivery.ActivityID, delivery.TargetInbox,
-		deliveryLedgerUnsettled, cause.Error(), status, next, *delivery.ClaimedUntil); err != nil {
+		deliveryLedgerUnsettled, excerpt, status, next, *delivery.ClaimedUntil); err != nil {
 		return fmt.Errorf("hold %s for settlement: %w", delivery.ActivityID, err)
 	}
 	return nil
@@ -1408,37 +1555,105 @@ func (w *Worker) backoff(attempts int) time.Duration {
 // it — or the reverse.
 func isRetraction(kind string) bool { return slices.Contains(store.RetractionKinds, kind) }
 
-// duplicateActivityPhrase is the received-activity dedupe, and it is the WHOLE
-// phrase on purpose.
-//
-// This is the one classification that turns a rejection into a success, so it
-// has to name the single rejection that IS one. Lemmy answers 400 with a family
-// of slugs carrying the bare word "already" — banned_from_community,
-// already_invalid, duplicate_title, "you have already been blocked" — and
-// matching on that word alone read every one of them as a delivery:
-//
-//   - a Like the peer refused flipped outbound_votes.delivered_state, which is
-//     an input to the score users are served and which nothing reconciles;
-//   - stampAccepted opened the causal gate for an object that never landed, so
-//     every child behind it was delivered into a rejection of its own;
-//   - and the delivered path stores no excerpt, so the body that would have
-//     shown an operator what happened was discarded.
-//
-// The phrase is what the peer actually says — the fake Lemmy in the outer
-// acceptance test answers `{"error":"activity was already received"}`, which is
-// the shape worker_test.go pins — and matching is done on a body lowercased with
-// underscores folded to spaces, so a serialized enum (`already_received`) and
-// the prose sentence are the same string here while none of the slugs above come
-// near it.
-const duplicateActivityPhrase = "already received"
+// dedupeVerdict is what a peer's activity-dedupe answer means for a delivery.
+type dedupeVerdict int
 
-// isDuplicate reports whether an HTTPError is that dedupe response.
-func isDuplicate(he ap.HTTPError) bool {
+const (
+	// dedupeNone: not the dedupe, or the dedupe on a delivery no earlier POST
+	// could have reached unrefused (a first attempt, or only 401/429 so far).
+	// An ordinary 4xx rejection.
+	dedupeNone dedupeVerdict = iota
+	// dedupeDelivered: an earlier POST got no definitive answer, so the peer
+	// recorded the id from a POST it may well have processed. Delivered.
+	dedupeDelivered
+	// dedupeAfterRejection: an earlier POST was refused with a definitive 4xx
+	// after the peer may have recorded the id. Every retry meets the dedupe,
+	// so the delivery is terminal.
+	dedupeAfterRejection
+)
+
+// lemmyDedupeBodies are the 400 bodies Lemmy answers an activity id it already
+// recorded with, one per line, as decoded JSON objects.
+//
+//   - 0.19.20: ReceivedActivity::create's UniqueViolation carries an empty
+//     message (crates/db_schema/src/impls/activity.rs:54-62), so the
+//     LemmyErrorType::Unknown it becomes serializes with message "". Any real
+//     Postgres error carries its diesel message and does not match.
+//   - 1.0.0-beta.3: LemmyErrorType::CouldntCreate.into() (crates/db_schema/
+//     src/impls/activity.rs:45-61) serializes with cause = the variant's
+//     Display. couldnt_create raised through with_lemmy_type carries a diesel
+//     cause and does not match.
+var lemmyDedupeBodies = []map[string]string{
+	{"error": "unknown", "message": ""},
+	{"error": "couldnt_create", "cause": "CouldntCreate"},
+}
+
+// dedupeVerdictFor classifies he against the delivery's POST history.
+//
+// The body must be a 400 whose JSON object is exactly one of lemmyDedupeBodies:
+// the same keys, string values, no substring or case folding. Lemmy records the
+// id BEFORE it processes the activity (lemmy crates/apub/src/lib.rs:206-214,
+// lemmy-1.0 crates/apub/apub/src/http/mod.rs:64-96), so the answer proves only
+// that some earlier POST reached that point, and the history decides what it
+// means: a recorded rejection outranks an unanswered POST.
+func dedupeVerdictFor(he ap.HTTPError, delivery *store.OutboundDelivery) dedupeVerdict {
+	if he.StatusCode != http.StatusBadRequest || !isLemmyDedupeBody(he.Body) {
+		return dedupeNone
+	}
+	switch {
+	case delivery.RejectedStatusCode != nil:
+		return dedupeAfterRejection
+	case delivery.UnansweredPosts > 0:
+		return dedupeDelivered
+	default:
+		return dedupeNone
+	}
+}
+
+// lemmyVoteNotAllowedFields is Lemmy 1.0's answer to a vote the community's
+// vote settings refuse (lemmy-1.0 crates/utils/src/error.rs VoteNotAllowed,
+// raised from crates/api/api_utils/src/utils.rs check_vote_settings).
+var lemmyVoteNotAllowedFields = map[string]string{"error": "vote_not_allowed", "cause": "VoteNotAllowed"}
+
+// isLemmyVoteNotAllowed reports whether he is Lemmy 1.0's vote_not_allowed
+// refusal: a 400 whose JSON object is exactly lemmyVoteNotAllowedFields, under
+// the same exact-match rule as isLemmyDedupeBody.
+func isLemmyVoteNotAllowed(he ap.HTTPError) bool {
 	if he.StatusCode != http.StatusBadRequest {
 		return false
 	}
-	normalized := strings.ReplaceAll(strings.ToLower(he.Body), "_", " ")
-	return strings.Contains(normalized, duplicateActivityPhrase)
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(he.Body), &fields); err != nil {
+		return false
+	}
+	return sameStringFields(fields, lemmyVoteNotAllowedFields)
+}
+
+// isLemmyDedupeBody reports whether body decodes to exactly one of
+// lemmyDedupeBodies.
+func isLemmyDedupeBody(body string) bool {
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(body), &fields); err != nil {
+		return false
+	}
+	for _, want := range lemmyDedupeBodies {
+		if sameStringFields(fields, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameStringFields(got map[string]any, want map[string]string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for key, value := range want {
+		if s, ok := got[key].(string); !ok || s != value {
+			return false
+		}
+	}
+	return true
 }
 
 // classForStatus labels a retryable HTTP status for the retry taxonomy.
@@ -1447,11 +1662,11 @@ func classForStatus(status int) string {
 	case status == http.StatusUnauthorized:
 		return "unauthorized"
 	case status == http.StatusRequestTimeout:
-		return "timeout"
+		return store.DeliveryClassTimeout
 	case status == http.StatusTooManyRequests:
 		return "rate_limited"
 	case status >= 500:
-		return "5xx"
+		return store.DeliveryClass5xx
 	default:
 		return "transient"
 	}
@@ -1488,6 +1703,11 @@ func objectATURIFromPayload(payload []byte) string {
 		return ""
 	}
 	return "at://" + suffix
+}
+
+// isVote reports whether activity is a Like or Dislike.
+func isVote(activity *store.OutboundActivity) bool {
+	return activity.Kind == "Like" || activity.Kind == "Dislike"
 }
 
 // isVoteUndo reports whether the activity is an Undo of a Like or Dislike.

@@ -467,6 +467,11 @@ func TestAnUndoBlockOfABridgedPersonDeletesTheirBanRecordUnlessStale(t *testing.
 	lapsed := pastExpiry()
 	lapsedEarlier := lapsed.Add(-time.Hour)
 	at := func(when time.Time) map[string]any { return map[string]any{"expires": when.Format(time.RFC3339)} }
+	// piefedUnbanAt is the PieFed-shape undone Block: the unban moment as both
+	// endTime and expires.
+	piefedUnbanAt := func(unbanMoment string) map[string]any {
+		return map[string]any{"expires": unbanMoment, "endTime": unbanMoment}
+	}
 
 	for _, tc := range []struct {
 		name string
@@ -488,6 +493,19 @@ func TestAnUndoBlockOfABridgedPersonDeletesTheirBanRecordUnlessStale(t *testing.
 			standing: &earlier, undone: at(later)},
 		{name: "standing record already lapsed and an Undo naming an earlier expiry",
 			standing: &lapsed, undone: at(lapsedEarlier)},
+		// Clause 4 (chunk 29): PieFed and PyLova name the unban moment U as the
+		// undone Block's endTime/expires (piefed app/community/routes.py:1735-1736
+		// community_unban_user passes expiry=utcnow() to unban_from_community,
+		// app/shared/tasks/blocks.py:125-126 endTime and expires = ap_datetime(expiry)). U in the past and not before the standing record's
+		// createdAt (seedBanRecord: 2026-08-01T00:00:00.000Z) is a live unban
+		// of the ban that record holds, whatever its expiry; U before createdAt
+		// is a stale replay over a later ban and stays refused.
+		{name: "permanent standing record and a past unban moment after its createdAt lifts",
+			standing: nil, undone: piefedUnbanAt("2026-11-03T09:30:12Z")},
+		{name: "timed standing record and a past unban moment after its createdAt lifts",
+			standing: &later, undone: piefedUnbanAt("2026-11-03T09:30:12Z")},
+		{name: "permanent standing record and an unban moment before its createdAt is stale",
+			standing: nil, undone: piefedUnbanAt("2026-07-15T00:00:00Z"), wantStays: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			subject := bridgedBanSubject(t)

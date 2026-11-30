@@ -542,11 +542,22 @@ is left with the Group-actor AP surface and the admission-policy wiring.
       instance could forge votes into a bridged voter's repo. Rule: a vote
       becomes a record only after `GET <activity id>` at the voter's own
       instance (signed, SSRF-guarded, no redirects followed) returns
-      the same id, type, actor and object. The id path must be exactly
+      the same id, type, actor and object, or, as the one exception, when it
+      is `community_vouched` (below): its Announce is signed by a community
+      on the voter's own host, which could serve a forged Like to the fetch
+      anyway, so the vouch adds no forgery power. The id path must be exactly
       `/activities/like/<segment>` or `/activities/dislike/<segment>`: one
       non-empty final segment, no `.`/`..` segment, no `%` escape, no query
       or fragment. The verdict is stored on
-      `vote_events.origin_check`: `verified` (converted), `mismatch` (an id
+      `vote_events.origin_check`: `verified` (converted),
+      `community_vouched` (converted; a Like that answered 404/410, not a
+      Tombstone body or 400/401/403, at a host whose nodeinfo software is
+      `piefed` and whose community signed the vote's Announce, stored as
+      `vote_events.announced_by`, with the voter resolving there to an actor
+      document with the claimed id: PieFed and PyLova serve no Like for a
+      vote in their own community; final; when the host's software name is
+      unknown the check is `unavailable`, so it is retried in the window and
+      then ends `expired`, never a record), `mismatch` (an id
       of any other shape, id host ≠ actor host, any redirect, or a different
       activity, an empty id included), `not_found` (400/401/403/404/410 or
       Tombstone; Lemmy answers a missing activity with 400; final, so an
@@ -555,7 +566,7 @@ is left with the Group-actor AP surface and the admission-policy wiring.
       body;
       retried after a host backoff, 30s doubling to 15m) and `expired`
       (still unavailable when the vote left the window). Only `unavailable`
-      is retried; everything not verified stays aggregate. The window is 6
+      is retried; everything not verified or vouched stays aggregate. The window is 6
       days (`BRIDGED_VOTE_VERIFY_WINDOW`, under 168h) because Lemmy prunes
       `sent_activity` at 7 days and PieFed's `ActivityPubLog` at 3; older
       votes are never fetched. PieFed is covered by the same fetch (older
@@ -586,11 +597,11 @@ is left with the Group-actor AP surface and the admission-policy wiring.
       `tidepool_vote_verify_oldest_pending_seconds` and the
       `tidepool_vote_verify_verdicts` map report it; each sweep warns while the oldest unchecked vote is within min(1 day, window/4)
       of the window edge. Dry-run does not verify, so its conversion preview
-      counts only votes already verified.
+      counts only votes already verified or vouched (both final).
     - A paced sweeper repairs outstanding work (pending creates, owed
-      deletes), verifies, and converts eligible voters' verified aggregate
-      votes (a verified vote at any age: a restored subject or a failed
-      conversion converts without a refetch). That covers turning the switch
+      deletes), verifies, and converts eligible voters' verified or vouched
+      aggregate votes (both final, so such a vote at any age, on a restored
+      subject or after a failed conversion, converts without a refetch). That covers turning the switch
       on and voters who get a repo later, with no hook on minting, for votes
       still inside the window. It also scrubs record rows of voters who are
       no longer eligible, and every row left of a voter who opted out or was
@@ -601,7 +612,8 @@ is left with the Group-actor AP surface and the admission-policy wiring.
       here (native Coves content), there is no `bridgedStats` to repin:
       Coves keeps serving the bridged count from its last poll. So there the
       sweep never converts (or verifies) an already-counted vote, which stays
-      aggregate; only inline-verified votes, never counted, become records.
+      aggregate; only votes verified or vouched inline, never counted, become
+      records.
     - Switches, read at boot: `BRIDGED_VOTE_RECORDS=off|up|both` (default
       off), `BRIDGED_VOTE_RECORDS_DRY_RUN` (log only, mark and write nothing),
       `BRIDGED_VOTE_RECORDS_INTERVAL` (1m), `BRIDGED_VOTE_RECORDS_BATCH`

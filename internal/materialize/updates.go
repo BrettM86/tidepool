@@ -593,6 +593,15 @@ func (m *Materializer) deleteMappingWith(ctx context.Context, mapping *store.APO
 			}
 		}
 	}
+	// A comment mapped before migration 076 has no parent edge, and readers
+	// fall back to the record's reply.parent — the record about to be deleted.
+	// Persist the edge first, or a walk up the thread from the comment's live
+	// replies (the comment-lock walk, a withReplies subtree) stops here for
+	// good. Kept the same tolerant way as the binding above: it only keeps a
+	// later walk possible, and must not block the delete.
+	if mapping.Collection == CollectionComment && mapping.ParentATURI == "" {
+		m.keepParentEdge(ctx, mapping)
+	}
 	// A removed postv2 or comment's community-removal withholds are NOT
 	// lifted here: a removed subject's bytes stay stored, even after the
 	// author's own delete (HandleAuthorDeleteRecord), so
@@ -611,6 +620,27 @@ func (m *Materializer) deleteMappingWith(ctx context.Context, mapping *store.APO
 	}
 	m.logger.Info("bridged record deleted", "ap_id", mapping.APID, "at_uri", mapping.ATURI)
 	return nil
+}
+
+// keepParentEdge records a comment mapping's parent edge from its record's
+// reply.parent before the record is deleted. A record that cannot be read or
+// names no parent, and an edge that cannot be written, are logged and the
+// delete goes on without one.
+func (m *Materializer) keepParentEdge(ctx context.Context, mapping *store.APObjectMapping) {
+	record, err := readRecord(ctx, m.repos, mapping.DID, mapping.Collection, mapping.RKey)
+	if err != nil {
+		m.logger.Warn("parent of deleted comment could not be read; deleting without keeping its edge",
+			"ap_id", mapping.APID, "error", err)
+		return
+	}
+	parentATURI := ReplyParentATURI(record)
+	if parentATURI == "" {
+		return
+	}
+	if err := m.objects.SetParentATURIIfUnset(ctx, mapping.APID, parentATURI); err != nil {
+		m.logger.Warn("parent edge of deleted comment could not be kept; deleting without it",
+			"ap_id", mapping.APID, "error", err)
+	}
 }
 
 // resultForMapping loads the current mapping for an AP id into a Result

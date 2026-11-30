@@ -37,19 +37,22 @@ type covesSubjectState struct {
 // `!takedown` label from the AppView's did:web labeler, and Tidepool withholds
 // the bridged post's image until the restore negates the label.
 func TestLabels_InstanceRemovalWithholdsTheBridgedImageUntilTheRestore(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	community, sub := setupSubscribedCommunity(t, h, "lblimg")
 	h.awaitAppViewCommunityIndexed(t, sub.DID)
-	user := h.registerUser(t, h.uniqueName(t, "lblrhea"))
+	user := h.peer.RegisterUser(t, h.uniqueName(t, "lblrhea"))
 
 	// Bytes unique to this run: a withhold left by a failed run must not reach
 	// another run's image.
-	imageURL := user.uploadImage(t, "labelled.png", makeUniqueTestPNG(t, h.suffix+"/"+t.Name()))
+	imageURL := user.UploadImage(t, "labelled.png", makeUniqueTestPNG(t, h.suffix+"/"+t.Name()))
 
 	l := h.newListener(t, cursorNow(), colPostV2)
 	title := "Label-removed image post " + h.suffix
-	user.createImagePost(t, community.ID, title, imageURL, "label-removed e2e image", false)
+	user.CreateImagePost(t, community.ID, title, imageURL, "label-removed e2e image", false)
 	createEv := l.await("image post create", func(e *jsEvent) bool {
 		got, _ := fieldOf(e.Commit.Record, "title")
 		return e.Commit.Collection == colPostV2 && e.Commit.Operation == opCreate && got == title

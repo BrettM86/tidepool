@@ -1,0 +1,29 @@
+{
+  "version": "2.1",
+  "software": {
+    "name": "mbin",
+    "version": "1.11.0",
+    "repository": "https://example.invalid/MbinOrg/mbin"
+  },
+  "protocols": [
+    "activitypub"
+  ],
+  "services": {
+    "outbound": [],
+    "inbound": []
+  },
+  "usage": {
+    "users": {
+      "total": 3,
+      "activeHalfyear": 3,
+      "activeMonth": 2
+    },
+    "localPosts": 2,
+    "localComments": 1
+  },
+  "openRegistrations": true,
+  "metadata": {
+    "nodeName": "Mbin test",
+    "nodeDescription": "A test Mbin instance"
+  }
+}

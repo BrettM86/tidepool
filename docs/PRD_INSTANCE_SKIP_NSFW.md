@@ -69,7 +69,7 @@ E2e runs on home-pc use the shared lock: `flock -w 5400 ~/.cache/tidepool-e2e.lo
 
 ## Notes
 
-- Migration number: main ends at 068. The unmerged peer-interop branch takes 069 to 079, so whichever lands second renumbers.
+- Migration number: main ends at 068. The unmerged peer-interop branch took 069 to 079; it renumbered them to 070 to 080 when it merged this in.
 - Docs: update the `communities.yaml` header and `docs/ADMIN_API.md` "Instance entries" for `skip_nsfw`.
 - Rollout: deploy, then add `{host: lemmy.world, skip_nsfw: true}` with the D3 exclude list. The listing reaches about 10,000 of lemmy.world's ~13.7k communities; R5 still guards ones found by the post walk.
 

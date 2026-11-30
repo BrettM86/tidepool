@@ -15,9 +15,9 @@ errors.
 
 | Route | What it does | Body and answers |
 |---|---|---|
-| `POST /admin/communities` | Subscribes to a community: WebFinger, fetch the Group, materialize it, send a signed `Follow`. | `{"community":"!name@instance"}` or a Group URL. **202** with state `pending`; **200** if already accepted; **404** community not found; **422** the community cannot be bridged (for example `#nobridge`) or has no inbox; **409** the community is removed by a Coves community `!takedown`; **502** the remote failed. |
+| `POST /admin/communities` | Subscribes to a community: WebFinger, fetch the Group, materialize it, send a signed `Follow`. | `{"community":"!name@instance"}` or a Group URL. **202** with state `pending`; **200** if already accepted; **404** community not found; **422** the community cannot be bridged (for example `#nobridge`) or has no inbox; **409** the community is removed by a Coves community `!takedown`; **502** the remote failed. A `rejected` or `gave_up` community is subscribed again: a `gave_up` one whose `Follow` went out gets `Undo{Follow}` first, its retry budget restarts at attempt 1 and its provenance becomes manual. When that `Follow` cannot be delivered the answer is **502** and the community stays `pending` at attempt 1, as a failed re-subscribe of a `pending` community does: the retrier follows it up and moves it to `gave_up` again if the peer stays unreachable, and the follow-list sweep does not subscribe it again. |
 | `DELETE /admin/communities` | Unsubscribes: sends `Undo{Follow}` and clears the follow state. Records stay; new content stops. | Same body. **200**; **404** not bridged. Local state is cleared even when the remote cannot be reached. During a Coves community removal it also records that the community was not followed, so the removal's negation does not follow it again. |
-| `GET /admin/communities` | Lists accepted and pending subscriptions. | **200** `{"communities":[…]}`. |
+| `GET /admin/communities` | Lists `accepted`, `pending`, `rejected` (the community answered `Reject`) and `gave_up` (the final retried `Follow` went unanswered) subscriptions. | **200** `{"communities":[…]}`. |
 | `POST /admin/communities/backfill` | Queues an outbox backfill in the background. At most 4 run at once. A community already queued or walking is not queued again. | `{"community":…}`. **202**; **404** not bridged; **409** the community is removed by a Coves community `!takedown` (nothing is queued). |
 | `POST /admin/communities/refresh-profile` | Re-materializes `community.profile` without waiting for `PROFILE_REFRESH_TTL`. Use it to add new record fields to communities that are not posting. | `{"community":…}` runs now: **200**, **404** not bridged, **422**, **502**. `{"all":true}` walks every bridged community in the background: **202** `{"communities":N}`, **409** while a community walk runs. Sending both keys is **400**. |
 | `POST /admin/users/refresh-profile` | Re-materializes `actor.profile` for every bridged person. Use it to add new record fields such as `origin`, `originUsername`, `originUrl`. | Body must be exactly `{"all":true}`; anything else, including unknown keys or trailing data, is **400**. **202** `{"users":N}`; **409** while a user walk runs. |
@@ -285,8 +285,24 @@ A new subscription is `pending` until the community's `Accept` reaches
 `/inbox`. The `Accept` sets it to `accepted` and queues an outbox backfill.
 
 Lemmy often skips the `Accept` for the first `Follow` from a new peer. The
-bridge handles this: a subscription still `pending` after 2 minutes gets the
-`Follow` again with a fresh activity id, up to 5 sends in total.
+bridge retries a subscription still `pending` after 2 minutes. The budget is 5
+attempts: the subscribe's own `Follow` is the first, and each retry claim uses
+one. Claims alternate `Undo{Follow}` and a `Follow` with a fresh activity id,
+so the schedule is Follow, Undo, Follow, Undo, Follow. The last attempt always
+follows. PieFed and PyLova do not re-Accept a member's `Follow`, so the `Undo`
+goes first, on its own claim. Only an `Accept` for the outstanding `Follow`'s
+id counts. Subscribing an already pending community sends `Undo`, waits 3
+seconds, then sends a fresh `Follow`. Every subscribe restarts the budget at
+attempt 1. When the final `Follow` is still unanswered 2 minutes after it went
+out, the row moves to `gave_up` and an error is logged; an `Accept` of that
+final `Follow` still sets it to `accepted`. A `Reject` of the outstanding
+`Follow` sets the row to `rejected`, and a later `Accept` is ignored. A
+`Reject` naming no `Follow` id, or refusing something other than a `Follow`,
+is skipped. Neither the retrier, the follow-list sweep nor a removal's
+negation follows a `rejected` or `gave_up` community again: subscribing it
+restarts the full retry schedule at attempt 1 (a `gave_up` community gets
+`Undo` first, as a `pending` one does). Subscribe, unsubscribe and a retry
+step on the same community wait for each other.
 
 ## Repair examples
 

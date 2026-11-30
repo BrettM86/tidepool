@@ -1,0 +1,48 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000002",
+  "type": "Update",
+  "actor": "https://mbin.test/u/owner",
+  "published": "2026-09-20T10:00:00+00:00",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://mbin.test/m/tech/followers"
+  ],
+  "object": {
+    "type": "Group",
+    "id": "https://mbin.test/m/tech",
+    "name": "Technology",
+    "preferredUsername": "tech",
+    "inbox": "https://mbin.test/m/tech/inbox",
+    "outbox": "https://mbin.test/m/tech/outbox",
+    "followers": "https://mbin.test/m/tech/followers",
+    "featured": "https://mbin.test/m/tech/pinned",
+    "url": "https://mbin.test/m/tech",
+    "publicKey": {
+      "id": "https://mbin.test/m/tech#main-key",
+      "owner": "https://mbin.test/m/tech",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+    },
+    "summary": "<p>All things tech.</p>\n",
+    "source": {
+      "content": "All things tech.",
+      "mediaType": "text/markdown"
+    },
+    "sensitive": false,
+    "attributedTo": "https://mbin.test/m/tech/moderators",
+    "postingRestrictedToMods": false,
+    "discoverable": true,
+    "indexable": true,
+    "endpoints": {
+      "sharedInbox": "https://mbin.test/f/inbox"
+    },
+    "published": "2026-09-20T10:00:00+00:00",
+    "updated": "2026-09-21T11:30:00+00:00"
+  }
+}

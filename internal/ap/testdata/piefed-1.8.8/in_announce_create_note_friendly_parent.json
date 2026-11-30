@@ -1,0 +1,58 @@
+{
+  "id": "https://piefed.test/activities/announce/Fa1nN4oU7nC0eE3",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/create/Fc2rE5aT8eF1rI4",
+    "type": "Create",
+    "actor": "https://piefed.test/u/alice",
+    "object": {
+      "id": "https://piefed.test/comment/9",
+      "url": "https://piefed.test/comment/9",
+      "type": "Note",
+      "attributedTo": "https://piefed.test/u/alice",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://piefed.test/c/tidetest"
+      ],
+      "tag": [],
+      "audience": "https://piefed.test/c/tidetest",
+      "content": "<p>Nice slug.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Nice slug.",
+        "mediaType": "text/markdown"
+      },
+      "inReplyTo": "https://piefed.test/c/tidetest@piefed.test/p/49/a-friendly-post-from-piefed",
+      "published": "2026-11-02T17:30:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "contentMap": {
+        "en": "<p>Nice slug.</p>\n"
+      },
+      "distinguished": false,
+      "flair": ""
+    },
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://piefed.test/c/tidetest"
+    ],
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

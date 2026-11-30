@@ -1,0 +1,18 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    "https://mbin.test/contexts"
+  ],
+  "id": "https://mbin.test/f/object/6a1f0c2e-4b7d-4e19-9a3c-000000000019",
+  "type": "Announce",
+  "actor": "https://mbin.test/u/bob",
+  "object": "https://mbin.test/m/tech/t/42",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://mbin.test/u/bob/followers"
+  ],
+  "published": "2026-09-21T11:30:00+00:00"
+}

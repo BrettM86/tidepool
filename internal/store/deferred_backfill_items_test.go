@@ -129,7 +129,7 @@ func TestInstances_ClearHostGoneMakesDeferredItemsDue(t *testing.T) {
 		require.NoError(t, err)
 	}
 	// z.example has an instances row but no host-gone streak.
-	require.NoError(t, rig.instances.RecordSoftware(ctx, "z.example", "lemmy", at(1, 0)))
+	require.NoError(t, rig.instances.RecordSoftware(ctx, "z.example", "lemmy", "lemmy", "", at(1, 0)))
 
 	require.NoError(t, rig.instances.ClearHostGone(ctx, "x.example"))
 	require.NoError(t, rig.instances.ClearHostGone(ctx, "z.example"))

@@ -117,7 +117,7 @@ func TestMigration072_BackfillsCreateAndUpdateObjectLinks(t *testing.T) {
 	database := migration072Fixture(t)
 	ctx := context.Background()
 
-	require.NoError(t, db.MigrateDownTo(ctx, database, 71), "roll back exactly 072")
+	require.NoError(t, db.MigrateDownTo(ctx, database, 71), "roll back to before 072 (this also runs the Downs of 073 and later)")
 
 	migration072Object(t, database, m072PostATURI, m072PostAPID)
 	migration072Object(t, database, m072CommentATURI, m072CommentAPID)

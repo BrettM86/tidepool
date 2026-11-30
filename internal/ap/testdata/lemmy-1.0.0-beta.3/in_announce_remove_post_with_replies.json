@@ -1,0 +1,28 @@
+{
+  "actor": "https://lemmy10.test/c/tech",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "actor": "https://lemmy10.test/u/mod",
+    "to": [
+      "https://lemmy10.test/c/tech",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "object": "https://lemmy10.test/post/1",
+    "type": "Delete",
+    "id": "https://lemmy10.test/activities/delete/7e1a0c2e-0000-4000-8000-000000000025",
+    "audience": "https://lemmy10.test/c/tech",
+    "cc": [
+      "https://lemmy10.test/c/tech"
+    ],
+    "summary": "Off topic for this community",
+    "withReplies": true
+  },
+  "cc": [
+    "https://lemmy10.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy10.test/activities/announce/delete/7e1a0c2e-0000-4000-8000-000000000125"
+}

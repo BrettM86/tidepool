@@ -10,20 +10,23 @@ import (
 )
 
 func TestDNS_BridgedHandleAndTombstone(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	community, _ := setupSubscribedCommunity(t, h, "dns")
 	username := h.uniqueName(t, "dnsuser")
-	user := h.registerUser(t, username)
+	user := h.peer.RegisterUser(t, username)
 
 	cursor := cursorNow()
 	listener := h.newListener(t, cursor, colActorProfile)
-	user.createPost(t, community.ID, "DNS actor "+h.suffix, "mint a bridged actor")
+	user.CreatePost(t, community.ID, "DNS actor "+h.suffix, "mint a bridged actor")
 	profile := listener.await("DNS actor.profile for "+username, func(event *jsEvent) bool {
 		name, _ := fieldOf(event.Commit.Record, "displayName")
 		return event.Commit.Collection == colActorProfile && event.Commit.Operation == opCreate && name == username
 	})
-	handle := bridgedHandle(username)
+	handle := h.peer.BridgedHandle(username)
 	client := &dns.Client{Net: "udp", Timeout: 2 * time.Second}
 	query := func(name string, questionType uint16) *dns.Msg {
 		t.Helper()
@@ -55,7 +58,7 @@ func TestDNS_BridgedHandleAndTombstone(t *testing.T) {
 		t.Fatalf("A %s: answer %v, want %s", handle, aResponse.Answer[0], dnsPublicIPv4())
 	}
 
-	user.deleteAccount(t)
+	user.DeleteAccount(t)
 	deadline := time.NewTimer(eventTimeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(250 * time.Millisecond)

@@ -1,0 +1,19 @@
+{
+  "id": "https://lemmy10.test/u/alice",
+  "type": "Person",
+  "preferredUsername": "alice",
+  "name": "Alice",
+  "summary": "<p>I post about hardware. #nobot</p>\n",
+  "source": {
+    "content": "I post about hardware. #nobot",
+    "mediaType": "text/markdown"
+  },
+  "inbox": "https://lemmy10.test/u/alice/inbox",
+  "outbox": "https://lemmy10.test/u/alice/outbox",
+  "published": "2026-09-01T09:00:00.000000Z",
+  "publicKey": {
+    "id": "https://lemmy10.test/u/alice#main-key",
+    "owner": "https://lemmy10.test/u/alice",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+  }
+}

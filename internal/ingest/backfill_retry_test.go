@@ -160,6 +160,7 @@ type (
 	unusedTombstones   struct{ store.Tombstones }
 	unusedClassifier   struct{ EchoClassifier }
 	unusedInstances    struct{ store.Instances }
+	unusedObjects      struct{ store.APObjects }
 	unusedProber       struct{ HostProber }
 	unusedDeferred     struct{ store.DeferredBackfillItems }
 )
@@ -192,6 +193,8 @@ func (f *retryFixture) newBackfill(t *testing.T) *Backfill {
 		Communities:  f.communities,
 		Tombstones:   unusedTombstones{},
 		Instances:    unusedInstances{},
+		Objects:      unusedObjects{},
+		Software:     unusedInstances{},
 		Prober:       unusedProber{},
 		Deferred:     unusedDeferred{},
 		Echo:         unusedClassifier{},

@@ -1,0 +1,53 @@
+{
+  "type": "OrderedCollection",
+  "totalItems": 1,
+  "orderedItems": [
+    {
+      "@context": [
+        "https://www.w3.org/ns/activitystreams",
+        "https://w3id.org/security/v1"
+      ],
+      "type": "Note",
+      "id": "https://pylova.test/comment/10",
+      "context": "https://pylova.test/post/44/context",
+      "attributedTo": "https://pylova.test/u/alice",
+      "inReplyTo": "https://pylova.test/c/gardening/p/44/first-outbox-post",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public",
+        "https://pylova.test/u/alice"
+      ],
+      "cc": [
+        "https://pylova.test/c/gardening",
+        "https://pylova.test/u/alice/followers"
+      ],
+      "content": "<p>Straw works best.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Straw works best.",
+        "mediaType": "text/markdown"
+      },
+      "published": "2026-11-01T17:30:00.000001+00:00",
+      "distinguished": false,
+      "audience": "https://pylova.test/c/gardening",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "flair": "",
+      "repliesEnabled": true,
+      "answer": false,
+      "interactionPolicy": {
+        "canQuote": {
+          "automaticApproval": [
+            "https://www.w3.org/ns/activitystreams#Public"
+          ]
+        }
+      },
+      "tag": []
+    }
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

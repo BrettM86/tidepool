@@ -1,0 +1,29 @@
+{
+  "id": "https://pylova.test/activities/announce/Dm5nN8oU1nC4eE7",
+  "type": "Announce",
+  "actor": "https://pylova.test/c/gardening",
+  "object": {
+    "id": "https://pylova.test/activities/delete/Dm6oD9rE2mO5vE8",
+    "type": "Delete",
+    "actor": "https://pylova.test/u/bob",
+    "object": "https://pylova.test/c/gardening/p/42/slug",
+    "audience": "https://pylova.test/c/gardening",
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://pylova.test/c/gardening"
+    ],
+    "summary": "Off topic for this community"
+  },
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://pylova.test/c/gardening/followers"
+  ]
+}

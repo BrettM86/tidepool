@@ -1,0 +1,84 @@
+{
+  "id": "https://piefed.test/activities/announce/Qa3nN6oU9nC2eE5",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/create/Qc4rE7aT0eQ3uE6",
+    "type": "Create",
+    "actor": "https://piefed.test/u/alice",
+    "object": {
+      "id": "https://piefed.test/post/46",
+      "type": "Question",
+      "attributedTo": "https://piefed.test/u/alice",
+      "to": [
+        "https://piefed.test/c/tidetest",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [],
+      "tag": [],
+      "audience": "https://piefed.test/c/tidetest",
+      "content": "<p>Which tide is best?</p><p>Vote below.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Vote below.",
+        "mediaType": "text/markdown"
+      },
+      "published": "2026-11-02T14:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "name": "Which tide is best?",
+      "attachment": [],
+      "commentsEnabled": true,
+      "sensitive": false,
+      "nsfl": false,
+      "genAI": false,
+      "stickied": false,
+      "interactionPolicy": {
+        "canQuote": {
+          "automaticApproval": [
+            "https://www.w3.org/ns/activitystreams#Public"
+          ]
+        }
+      },
+      "endTime": "2026-11-09T14:00:00+00:00",
+      "votersCount": 0,
+      "oneOf": [
+        {
+          "type": "Note",
+          "name": "Low tide",
+          "replies": {
+            "type": "Collection",
+            "totalItems": 0
+          }
+        },
+        {
+          "type": "Note",
+          "name": "High tide",
+          "replies": {
+            "type": "Collection",
+            "totalItems": 0
+          }
+        }
+      ]
+    },
+    "to": [
+      "https://piefed.test/c/tidetest",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [],
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "to": [
+    "https://piefed.test/c/tidetest",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

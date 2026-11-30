@@ -1,0 +1,74 @@
+{
+  "id": "https://pylova.test/activities/announce/Pu1nN4oU7nC0eE3",
+  "type": "Announce",
+  "actor": "https://pylova.test/c/gardening",
+  "object": {
+    "id": "https://pylova.test/activities/update/Pu2pD5aT8eL1nK4",
+    "type": "Update",
+    "actor": "https://pylova.test/u/alice",
+    "object": {
+      "id": "https://pylova.test/c/gardening/p/42/slug",
+      "type": "Page",
+      "attributedTo": "https://pylova.test/u/alice",
+      "to": [
+        "https://pylova.test/c/gardening",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [],
+      "tag": [],
+      "audience": "https://pylova.test/c/gardening",
+      "content": "<p>Beer traps <strong>really</strong> work.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Beer traps **really** work.",
+        "mediaType": "text/markdown"
+      },
+      "published": "2026-11-02T10:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "name": "Slug (edited)",
+      "attachment": [
+        {
+          "href": "https://fixtures.test/slug-traps",
+          "type": "Link"
+        }
+      ],
+      "commentsEnabled": true,
+      "sensitive": false,
+      "nsfl": false,
+      "genAI": false,
+      "stickied": false,
+      "interactionPolicy": {
+        "canQuote": {
+          "automaticApproval": [
+            "https://www.w3.org/ns/activitystreams#Public"
+          ]
+        }
+      },
+      "updated": "2026-11-03T08:15:00.000001+00:00",
+      "image": {
+        "type": "Image",
+        "url": "https://fixtures.test/slug-traps-thumbnail.png"
+      }
+    },
+    "to": [
+      "https://pylova.test/c/gardening",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [],
+    "audience": "https://pylova.test/c/gardening"
+  },
+  "to": [
+    "https://pylova.test/c/gardening",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://pylova.test/c/gardening/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "https://piefed.test/activities/announce/Vp1aN2nO3uN4cE5",
+  "type": "Announce",
+  "actor": "https://piefed.test/c/tidetest",
+  "object": {
+    "id": "https://piefed.test/activities/pollvote/Vp6oL7lV8oT9eE0",
+    "type": "PollVote",
+    "actor": "https://piefed.test/u/alice",
+    "object": "https://piefed.test/post/42",
+    "choice_text": "Tuesday",
+    "audience": "https://piefed.test/c/tidetest"
+  },
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest/followers"
+  ]
+}

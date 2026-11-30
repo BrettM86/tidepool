@@ -1,0 +1,53 @@
+{
+  "actor": "https://lemmy10.test/c/tech",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "actor": "https://lemmy10.test/u/alice",
+    "to": [
+      "https://lemmy10.test/c/tech",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "object": {
+      "type": "Page",
+      "id": "https://lemmy10.test/post/3",
+      "attributedTo": "https://lemmy10.test/u/alice",
+      "to": [
+        "https://lemmy10.test/c/tech",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [],
+      "name": "A photo of the bay",
+      "mediaType": "text/html",
+      "attachment": [
+        {
+          "type": "Image",
+          "url": "https://lemmy10.test/pictrs/image/bay.png",
+          "name": "Fog over the bay at dawn"
+        }
+      ],
+      "image": {
+        "type": "Image",
+        "url": "https://lemmy10.test/pictrs/image/bay.png"
+      },
+      "sensitive": false,
+      "published": "2026-10-02T10:00:00.000001Z",
+      "audience": "https://lemmy10.test/c/tech",
+      "tag": [],
+      "context": "https://lemmy10.test/post/3/context"
+    },
+    "cc": [
+      "https://lemmy10.test/c/tech"
+    ],
+    "audience": "https://lemmy10.test/c/tech",
+    "type": "Create",
+    "id": "https://lemmy10.test/activities/create/f7004ce99462e5ce47d159151307afce400c6ae12f80606cf02f17970c8107ce"
+  },
+  "cc": [
+    "https://lemmy10.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy10.test/activities/announce/create/7e1a0c2e-0000-4000-8000-000000000104"
+}

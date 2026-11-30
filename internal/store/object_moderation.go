@@ -26,6 +26,10 @@ type postgresObjectModeration struct {
 	db *sql.DB
 }
 
+// collectionComment is the comment collection, spelled here because store
+// cannot import materialize (materialize.CollectionComment) without a cycle.
+const collectionComment = "social.coves.community.comment"
+
 // NewObjectModeration creates the postgres-backed object_moderation repository.
 func NewObjectModeration(db *sql.DB) ObjectModeration {
 	return &postgresObjectModeration{db: db}
@@ -42,27 +46,34 @@ func (r *postgresObjectModeration) SetLock(ctx context.Context, object Moderated
 		return errors.NewValidationError("community_did", "must not be empty")
 	}
 
+	if object.APID == "" {
+		return errors.NewValidationError("ap_id", "must not be empty")
+	}
+
 	if !locked {
-		// Scoped to the holder. Authorization upstream already established that
-		// this community owns the target's mapping, so this is the same rule
-		// stated where the row lives — and a lift for an object nobody locked
-		// updates nothing, which is the right outcome for a re-delivered Undo.
+		// An Undo{Lock} writes an EXPLICIT unlocked decision, row or no row:
+		// it opens the object's subtree even under a locked ancestor, as the
+		// peers' subtree overwrite does (migration 077). It is scoped to the
+		// holder: authorization upstream established that this community owns
+		// the target's mapping, and a row another community holds is left as
+		// it is.
 		if _, err := r.db.ExecContext(ctx, `
-			UPDATE object_moderation
-			   SET locked_at = NULL, updated_at = now()
-			 WHERE at_uri = $1 AND community_did = $2`,
-			object.ATURI, object.CommunityDID); err != nil {
+			INSERT INTO object_moderation (at_uri, ap_id, community_did, lock_decided_at)
+			VALUES ($1, $2, $3, now())
+			ON CONFLICT (at_uri) DO UPDATE SET
+				locked_at = NULL,
+				lock_decided_at = EXCLUDED.lock_decided_at,
+				updated_at = now()
+			 WHERE object_moderation.community_did = EXCLUDED.community_did`,
+			object.ATURI, object.APID, object.CommunityDID); err != nil {
 			return fmt.Errorf("clear lock on %q: %w", object.ATURI, err)
 		}
 		return nil
 	}
 
-	if object.APID == "" {
-		return errors.NewValidationError("ap_id", "must not be empty")
-	}
 	if _, err := r.db.ExecContext(ctx, `
-		INSERT INTO object_moderation (at_uri, ap_id, community_did, locked_at)
-		VALUES ($1, $2, $3, now())
+		INSERT INTO object_moderation (at_uri, ap_id, community_did, locked_at, lock_decided_at)
+		VALUES ($1, $2, $3, now(), now())
 		ON CONFLICT (at_uri) DO UPDATE SET
 			ap_id = EXCLUDED.ap_id,
 			community_did = EXCLUDED.community_did,
@@ -70,6 +81,9 @@ func (r *postgresObjectModeration) SetLock(ctx context.Context, object Moderated
 			-- is the SAME decision arriving twice, and re-stamping it would walk
 			-- the moderators' timestamp forward every time Lemmy retried.
 			locked_at = COALESCE(object_moderation.locked_at, EXCLUDED.locked_at),
+			-- The decision time DOES move: a Lock overwrites every lock state
+			-- decided beneath it earlier, as the peers' subtree overwrite does.
+			lock_decided_at = EXCLUDED.lock_decided_at,
 			updated_at = now()`,
 		object.ATURI, object.APID, object.CommunityDID); err != nil {
 		return fmt.Errorf("record lock on %q: %w", object.ATURI, err)
@@ -175,6 +189,41 @@ func (r *postgresObjectModeration) LockedAmong(ctx context.Context, atURIs ...st
 	return locked, nil
 }
 
+func (r *postgresObjectModeration) CommentLockAmong(ctx context.Context, chain ...string) (string, error) {
+	candidates := make([]string, 0, len(chain))
+	for _, atURI := range chain {
+		if atURI != "" && !slices.Contains(candidates, atURI) {
+			candidates = append(candidates, atURI)
+		}
+	}
+	if len(candidates) == 0 {
+		return "", nil
+	}
+	// The latest decision wins; on a tie the nearer object, as the later
+	// overwrite of a nested subtree would.
+	var (
+		decidedOn string
+		locked    bool
+	)
+	err := r.db.QueryRowContext(ctx, `
+		SELECT at_uri, locked_at IS NOT NULL FROM object_moderation
+		 WHERE at_uri = ANY($1::text[])
+		   AND COALESCE(lock_decided_at, locked_at) IS NOT NULL
+		 ORDER BY COALESCE(lock_decided_at, locked_at) DESC,
+		          array_position($1::text[], at_uri)
+		 LIMIT 1`, pq.Array(candidates)).Scan(&decidedOn, &locked)
+	if stderrors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read comment lock state for %v: %w", candidates, err)
+	}
+	if !locked {
+		return "", nil
+	}
+	return decidedOn, nil
+}
+
 func (r *postgresObjectModeration) RemovedAmong(ctx context.Context, atURIs ...string) (string, error) {
 	candidates := make([]string, 0, len(atURIs))
 	for _, atURI := range atURIs {
@@ -214,6 +263,39 @@ func (r *postgresObjectModeration) CommunityHoldsAnyLock(ctx context.Context, co
 			 WHERE community_did = $1 AND locked_at IS NOT NULL)`,
 		communityDID).Scan(&held); err != nil {
 		return false, fmt.Errorf("read standing locks of %q: %w", communityDID, err)
+	}
+	return held, nil
+}
+
+func (r *postgresObjectModeration) HoldsCommentLockInThread(ctx context.Context, communityDID, threadRootATURI string) (bool, error) {
+	if communityDID == "" {
+		return false, errors.NewValidationError("community_did", "must not be empty")
+	}
+	if threadRootATURI == "" {
+		return false, errors.NewValidationError("thread_root_at_uri", "must not be empty")
+	}
+	var held bool
+	// A locked object is a comment when its mapping says so, or — with no
+	// mapping — when its outbound state is not a post (depth 0). Its thread is
+	// the mapping's thread_root_at_uri, else the outbound snapshot's
+	// rootAtUri; recorded in neither, it falls back to $2 and counts, because
+	// "we cannot tell which thread this lock is in" must not read as "not
+	// this one".
+	if err := r.db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			  FROM object_moderation AS moderation
+			  LEFT JOIN ap_objects AS mapping ON mapping.at_uri = moderation.at_uri
+			  LEFT JOIN outbound_objects AS outbound ON outbound.at_uri = moderation.at_uri
+			 WHERE moderation.community_did = $1
+			   AND moderation.locked_at IS NOT NULL
+			   AND (mapping.collection = $3
+			        OR (mapping.at_uri IS NULL AND outbound.depth IS DISTINCT FROM 0))
+			   AND COALESCE(NULLIF(mapping.thread_root_at_uri, ''),
+			                NULLIF(outbound.translated_snapshot->>'rootAtUri', ''),
+			                $2) = $2)`,
+		communityDID, threadRootATURI, collectionComment).Scan(&held); err != nil {
+		return false, fmt.Errorf("read comment locks of %q in thread %q: %w", communityDID, threadRootATURI, err)
 	}
 	return held, nil
 }

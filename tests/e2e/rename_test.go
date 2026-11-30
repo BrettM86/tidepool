@@ -18,6 +18,9 @@ import (
 )
 
 func TestRename_OldFormatUserAndCommunityAcrossLiveIdentityStreams(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	h := newHarness(t)
 	// Open all three connections before either actor is minted. Both #identity
 	// observations before the POST must be the mint-time event, not a replay
@@ -27,10 +30,10 @@ func TestRename_OldFormatUserAndCommunityAcrossLiveIdentityStreams(t *testing.T)
 	jetstream := h.newListener(t, cursorNow())
 	community, sub := setupSubscribedCommunity(t, h, "ren")
 	username := h.uniqueName(t, "renusr")
-	user := h.registerUser(t, username)
-	user.createPost(t, community.ID, "Rename "+username, "mint user repo")
-	newCommunity := bridgedCommunityHandle(community.Name)
-	newUser := bridgedHandle(username)
+	user := h.peer.RegisterUser(t, username)
+	user.CreatePost(t, community.ID, "Rename "+username, "mint user repo")
+	newCommunity := h.peer.BridgedCommunityHandle(community.Name)
+	newUser := h.peer.BridgedHandle(username)
 	// Resolve the user DID through the bridge only after mint has committed.
 	var userDID string
 	require.Eventually(t, func() bool {
@@ -100,12 +103,15 @@ func TestRename_OldFormatUserAndCommunityAcrossLiveIdentityStreams(t *testing.T)
 }
 
 func TestRename_RollbackRestoresOldHandle(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	h := newHarness(t)
 	community, _ := setupSubscribedCommunity(t, h, "rback")
 	username := h.uniqueName(t, "rbusr")
-	user := h.registerUser(t, username)
-	user.createPost(t, community.ID, "Rollback "+username, "mint user repo")
-	newHandle := bridgedHandle(username)
+	user := h.peer.RegisterUser(t, username)
+	user.CreatePost(t, community.ID, "Rollback "+username, "mint user repo")
+	newHandle := h.peer.BridgedHandle(username)
 	var did string
 	require.Eventually(t, func() bool {
 		result, err := h.bridgeXRPC("/xrpc/com.atproto.identity.resolveHandle", url.Values{"handle": {newHandle}})
@@ -170,12 +176,15 @@ func TestRename_RollbackRestoresOldHandle(t *testing.T) {
 }
 
 func TestRename_RecoversAfterPLCAcceptedBeforeFinalization(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	h := newHarness(t)
 	community, _ := setupSubscribedCommunity(t, h, "crash")
 	username := h.uniqueName(t, "crusr")
-	user := h.registerUser(t, username)
-	user.createPost(t, community.ID, "PLC crash recovery "+username, "mint user repo")
-	pending := bridgedHandle(username)
+	user := h.peer.RegisterUser(t, username)
+	user.CreatePost(t, community.ID, "PLC crash recovery "+username, "mint user repo")
+	pending := h.peer.BridgedHandle(username)
 	var did string
 	require.Eventually(t, func() bool {
 		result, err := h.bridgeXRPC("/xrpc/com.atproto.identity.resolveHandle", url.Values{"handle": {pending}})
@@ -271,14 +280,17 @@ func TestRename_RecoversAfterPLCAcceptedBeforeFinalization(t *testing.T) {
 }
 
 func TestRename_FetchesMissingUsernameFromLiveLemmyActor(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	h := newHarness(t)
 	community, _ := setupSubscribedCommunity(t, h, "fetch")
 	// Lemmy's supported username alphabet is [a-z0-9_]; the underscore
 	// exercises handle normalization while retaining the raw AP username.
 	username := h.uniqueName(t, "fetchusr")
-	user := h.registerUser(t, username)
-	user.createPost(t, community.ID, "Fetch rename "+username, "mint user repo")
-	newHandle := bridgedHandle(username)
+	user := h.peer.RegisterUser(t, username)
+	user.CreatePost(t, community.ID, "Fetch rename "+username, "mint user repo")
+	newHandle := h.peer.BridgedHandle(username)
 	var did string
 	require.Eventually(t, func() bool {
 		result, err := h.bridgeXRPC("/xrpc/com.atproto.identity.resolveHandle", url.Values{"handle": {newHandle}})
@@ -326,6 +338,9 @@ func TestRename_FetchesMissingUsernameFromLiveLemmyActor(t *testing.T) {
 }
 
 func TestRename_ResumesAfterRestartMidRun(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	h := newHarness(t)
 	community, _ := setupSubscribedCommunity(t, h, "restart")
 	db, err := sql.Open("postgres", "postgres://tidepool:tidepool@127.0.0.1:"+envOr("TIDEPOOL_E2E_PG_PORT", "5453")+"/tidepool?sslmode=disable")
@@ -349,9 +364,9 @@ func TestRename_ResumesAfterRestartMidRun(t *testing.T) {
 	}
 	for index := 0; index < 4; index++ {
 		username := h.uniqueName(t, "rstusr")
-		user := h.registerUser(t, username)
-		user.createPost(t, community.ID, "Restart rename "+username, "mint user repo")
-		handle := bridgedHandle(username)
+		user := h.peer.RegisterUser(t, username)
+		user.CreatePost(t, community.ID, "Restart rename "+username, "mint user repo")
+		handle := h.peer.BridgedHandle(username)
 		var did string
 		deadline := time.Now().Add(eventTimeout)
 		for did == "" {

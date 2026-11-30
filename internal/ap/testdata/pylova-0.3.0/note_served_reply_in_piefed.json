@@ -1,0 +1,43 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "type": "Note",
+  "id": "https://pylova.test/comment/7",
+  "context": "https://pylova.test/post/31/context",
+  "attributedTo": "https://pylova.test/u/alice",
+  "inReplyTo": "https://piefed.test/post/42",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public",
+    "https://piefed.test/u/alice"
+  ],
+  "cc": [
+    "https://piefed.test/c/tidetest",
+    "https://pylova.test/u/alice/followers"
+  ],
+  "content": "<p>origin copy</p>\n",
+  "mediaType": "text/html",
+  "source": {
+    "content": "origin copy",
+    "mediaType": "text/markdown"
+  },
+  "published": "2026-11-02T14:00:00.000001+00:00",
+  "distinguished": false,
+  "audience": "https://piefed.test/c/tidetest",
+  "language": {
+    "identifier": "en",
+    "name": "English"
+  },
+  "flair": "",
+  "repliesEnabled": true,
+  "answer": false,
+  "interactionPolicy": {
+    "canQuote": {
+      "automaticApproval": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ]
+    }
+  },
+  "tag": []
+}

@@ -191,8 +191,10 @@ profiles both carry:
 - `originUrl`: the actor's `url` when it is a single https link on the actor
   id's host, otherwise the actor id. Omitted when neither is a valid http(s)
   URI.
-- `originSoftware`: `software.name` from the host's NodeInfo, lowercased, at
-  most 64 bytes. `internal/nodeinfo` fetches `/.well-known/nodeinfo` and the
+- `originSoftware`: the host's NodeInfo platform label: `software.name`,
+  lowercased, at most 64 bytes, read from the 2.1 document when listed, else
+  2.0. A `piefed` name whose `software.repository` is PyLova's is labelled
+  `pylova`. `internal/nodeinfo` fetches `/.well-known/nodeinfo` and the
   linked document through the guarded client. It caches the result per host
   in the `instances` table (migration 042) and refreshes it once a day when
   that host's actors are materialized. If a fetch fails, the field keeps the

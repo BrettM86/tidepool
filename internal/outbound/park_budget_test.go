@@ -29,8 +29,8 @@ import (
 // never sleeps out parkDelay.
 //
 // It deliberately touches nothing but next_attempt_at: resetting `state` too
-// (as resetDeliveryToPending does) would revive a poisoned row and hide the very
-// failure this test is here to catch.
+// would revive a poisoned row and hide the very failure this test is here to
+// catch.
 func clearParkDelay(t *testing.T, conn *sql.DB, activityID string) {
 	t.Helper()
 	result, err := conn.ExecContext(context.Background(),

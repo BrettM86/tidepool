@@ -11,6 +11,24 @@
 #   transits Lemmy → bridge → relay → Jetstream). Heavy (the Lemmy debug
 #   build is a full Rust compile), so it runs only via workflow_dispatch or
 #   the `run-e2e` PR label.
+#
+# e2e-lemmy10: the same suite against the Lemmy 1.0 peer lane
+#   (PEER=lemmy10: Lemmy 1.0.0-beta.3 built from source, plus the
+#   inbox-capture proxy). Manual dispatch only: Lemmy 0.19 is the lane the
+#   e2e job runs, the other lanes run on demand.
+#
+# e2e-piefed: the same suite against the PieFed peer lane (PEER=piefed:
+#   PieFed v1.8.8 built from source behind handle-tls). Manual dispatch only,
+#   like e2e-lemmy10.
+#
+# e2e-pylova: the same suite against the PyLova peer lane (PEER=pylova:
+#   PyLova v0.3.0 built from source behind handle-tls). Manual dispatch only,
+#   like e2e-lemmy10.
+#
+# e2e-mbin: the same suite against the Mbin peer lane (PEER=mbin: Mbin 1.11.0
+#   from the digest-pinned upstream image behind handle-tls, with the bridge
+#   on https behind tidepool-tls, profiles mbin,https). Manual dispatch only,
+#   like e2e-lemmy10.
 
 name: ci
 
@@ -130,7 +148,138 @@ jobs:
         # CANCELLED, and cancellation skips failure()-gated steps. Cheap and
         # ||-guarded, so unconditional is safe.
         if: always()
-        run: docker compose -f docker-compose.e2e.yml logs --tail 200 || true
+        run: COMPOSE_PROFILES=lemmy019 docker compose -f docker-compose.e2e.yml logs --tail 200 || true
       - name: Tear down
         if: always()
         run: make e2e-down
+
+  e2e-lemmy10:
+    # Manual dispatch only; see the header.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      COVES_SOURCE: ${{ github.workspace }}/coves-src
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      # Same cold-build risk as the e2e job, for the Lemmy 1.0 debug build.
+      - name: Reclaim runner disk (drop preinstalled images)
+        run: docker system prune -af || true
+      - name: Check out Coves (AppView build context)
+        uses: actions/checkout@v5
+        with:
+          repository: BrettM86/coves
+          ref: main
+          path: coves-src
+      - name: Start stack (builds Lemmy 1.0 from source — slow first time)
+        run: make e2e-up PEER=lemmy10
+      - name: Run e2e suite
+        run: make e2e-test PEER=lemmy10
+      - name: Dump stack logs
+        if: always()
+        run: COMPOSE_PROFILES=lemmy10 docker compose -f docker-compose.e2e.yml logs --tail 200 || true
+      - name: Tear down
+        if: always()
+        run: COMPOSE_PROFILES=lemmy10 make e2e-down
+
+  e2e-piefed:
+    # Manual dispatch only; see the header.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      COVES_SOURCE: ${{ github.workspace }}/coves-src
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      # Same cold-build risk as the e2e job (the Coves AppView and PieFed's
+      # pip install).
+      - name: Reclaim runner disk (drop preinstalled images)
+        run: docker system prune -af || true
+      - name: Check out Coves (AppView build context)
+        uses: actions/checkout@v5
+        with:
+          repository: BrettM86/coves
+          ref: main
+          path: coves-src
+      - name: Start stack (builds PieFed from source)
+        run: make e2e-up PEER=piefed
+      - name: Run e2e suite
+        run: make e2e-test PEER=piefed
+      - name: Dump stack logs
+        if: always()
+        run: COMPOSE_PROFILES=piefed docker compose -f docker-compose.e2e.yml logs --tail 200 || true
+      - name: Tear down
+        if: always()
+        run: COMPOSE_PROFILES=piefed make e2e-down
+
+  e2e-pylova:
+    # Manual dispatch only; see the header.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      COVES_SOURCE: ${{ github.workspace }}/coves-src
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      # Same cold-build risk as the e2e job (the Coves AppView and PyLova's
+      # pip install).
+      - name: Reclaim runner disk (drop preinstalled images)
+        run: docker system prune -af || true
+      - name: Check out Coves (AppView build context)
+        uses: actions/checkout@v5
+        with:
+          repository: BrettM86/coves
+          ref: main
+          path: coves-src
+      - name: Start stack (builds PyLova from source)
+        run: make e2e-up PEER=pylova
+      - name: Run e2e suite
+        run: make e2e-test PEER=pylova
+      - name: Dump stack logs
+        if: always()
+        run: COMPOSE_PROFILES=pylova docker compose -f docker-compose.e2e.yml logs --tail 200 || true
+      - name: Tear down
+        if: always()
+        run: COMPOSE_PROFILES=pylova make e2e-down
+
+  e2e-mbin:
+    # Manual dispatch only; see the header.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      COVES_SOURCE: ${{ github.workspace }}/coves-src
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      # Same cold-build risk as the e2e job (the Coves AppView build and the
+      # Mbin image pull).
+      - name: Reclaim runner disk (drop preinstalled images)
+        run: docker system prune -af || true
+      - name: Check out Coves (AppView build context)
+        uses: actions/checkout@v5
+        with:
+          repository: BrettM86/coves
+          ref: main
+          path: coves-src
+      - name: Start stack (pulls the pinned Mbin image)
+        run: make e2e-up PEER=mbin
+      - name: Run e2e suite
+        run: make e2e-test PEER=mbin
+      - name: Dump stack logs
+        if: always()
+        run: COMPOSE_PROFILES=mbin,https docker compose -f docker-compose.e2e.yml logs --tail 200 || true
+      - name: Tear down
+        if: always()
+        run: COMPOSE_PROFILES=mbin,https make e2e-down

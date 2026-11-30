@@ -1,0 +1,14 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "actor": "https://pylova.test/u/alice",
+  "id": "https://pylova.test/activities/delete/Dp6mN9pQ2rS5tU8",
+  "object": "https://pylova.test/u/alice",
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "removeData": true,
+  "type": "Delete"
+}

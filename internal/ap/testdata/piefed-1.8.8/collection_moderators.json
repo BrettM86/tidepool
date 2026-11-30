@@ -1,0 +1,13 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "type": "OrderedCollection",
+  "id": "https://piefed.test/c/tidetest/moderators",
+  "totalItems": 2,
+  "orderedItems": [
+    "https://piefed.test/u/bob",
+    "https://piefed.test/u/alice"
+  ]
+}

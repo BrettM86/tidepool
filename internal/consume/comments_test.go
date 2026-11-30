@@ -445,3 +445,34 @@ func TestCommentUpdate_IsBlockedForAnOptedOutAuthor(t *testing.T) {
 	assert.NotContains(t, string(stored.TranslatedSnapshot), "new text",
 		"and the state keeps the last version that actually federated")
 }
+
+// endlessChainMappings answers every comment at-uri at://did:plc:endless/
+// <comment collection>/<n> with a bridged mapping whose parent edge is n+1:
+// a chain with no top, built on demand.
+type endlessChainMappings struct {
+	store.APObjects
+}
+
+func (endlessChainMappings) GetByATURI(_ context.Context, atURI string) (*store.APObjectMapping, error) {
+	var n int
+	if _, err := fmt.Sscanf(atURI, "at://did:plc:endless/"+CollectionComment+"/%d", &n); err != nil {
+		return nil, fmt.Errorf("unexpected at-uri %s: %w", atURI, err)
+	}
+	return &store.APObjectMapping{
+		Origin:      store.OriginFediverse,
+		Collection:  CollectionComment,
+		ParentATURI: fmt.Sprintf("at://did:plc:endless/%s/%d", CollectionComment, n+1),
+	}, nil
+}
+
+// TestCommentAncestorsStopsAtTheHopCap: a parent chain longer than
+// maxCommentAncestorHops stops the walk at the cap, named in stoppedAt,
+// instead of reading forever.
+func TestCommentAncestorsStopsAtTheHopCap(t *testing.T) {
+	d := &Dispatcher{objectMappings: endlessChainMappings{}}
+	ancestors, stoppedAt, err := d.commentAncestors(context.Background(),
+		"at://did:plc:endless/"+CollectionComment+"/0")
+	require.NoError(t, err)
+	assert.Len(t, ancestors, maxCommentAncestorHops)
+	assert.Contains(t, stoppedAt, fmt.Sprintf("the walk's cap of %d hops", maxCommentAncestorHops))
+}

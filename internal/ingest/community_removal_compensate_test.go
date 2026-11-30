@@ -65,13 +65,16 @@ func (h *harness) owedUnfollowCount() int {
 }
 
 // staleRetrierRaceCommunity subscribes C and ages its Follow so the follow
-// retrier claims it.
+// retrier claims it. follow_attempts is reset so the claim is the first
+// attempt, a Follow claim (an even attempt short of the budget sends only
+// Undo{Follow}).
 func staleRetrierRaceCommunity(t *testing.T, h *harness) (communityDID string) {
 	t.Helper()
 	h.subscribeCommunityURL(removedGroupID, removedUsername)
 	_, err := h.db.ExecContext(context.Background(), `
 		UPDATE communities
-		SET follow_state = 'pending', follow_requested_at = now() - interval '1 day'
+		SET follow_state = 'pending', follow_requested_at = now() - interval '1 day',
+		    follow_attempts = 0
 		WHERE ap_group_id = $1`, removedGroupID)
 	require.NoError(t, err)
 	return h.communityDID(removedGroupID)
@@ -119,13 +122,16 @@ func TestCommunityRemoval_SubscribeWhoseTakeBackFailsOwesTheUndoFollow(t *testin
 	require.ErrorAs(t, err, &removed, "subscribe refuses the removed community")
 	follows, undos := h.deliveredSince(mark)
 	require.Equal(t, []string{removedGroupID}, follows)
-	require.Empty(t, undos, "the take-back failed")
+	// subscribe records C pending before its Follow goes out, so the removal
+	// sends its own Undo{Follow} while the Follow is in flight; only
+	// subscribe's take-back after the Follow fails.
+	require.Equal(t, []string{removedGroupID}, undos, "the removal's own Undo{Follow}; the take-back failed")
 	assert.Equal(t, 1, h.owedUnfollowCount(), "the removal owes the failed take-back")
 
 	h.newTestFollowRetrier(h.client).Sweep(ctx)
 
 	_, undos = h.deliveredSince(mark)
-	assert.Equal(t, []string{removedGroupID}, undos, "the sweep takes the Follow back")
+	assert.Equal(t, []string{removedGroupID, removedGroupID}, undos, "the sweep takes the Follow back")
 	assert.Equal(t, ap.TypeUndo, h.lastDeliveredType())
 	assert.Zero(t, h.owedUnfollowCount())
 	assert.Equal(t, store.FollowStateNone, h.followStateOf(removedGroupID))

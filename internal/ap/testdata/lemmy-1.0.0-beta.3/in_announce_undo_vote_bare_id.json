@@ -1,0 +1,19 @@
+{
+  "actor": "https://lemmy10.test/c/tech",
+  "to": [
+    "https://lemmy10.test/c/tech",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "object": {
+    "actor": "https://lemmy10.test/u/bob",
+    "object": "https://lemmy10.test/activities/like/7e1a0c2e-0000-4000-8000-000000000030",
+    "type": "Undo",
+    "id": "https://lemmy10.test/activities/undo/7e1a0c2e-0000-4000-8000-000000000036",
+    "audience": "https://lemmy10.test/c/tech"
+  },
+  "cc": [
+    "https://lemmy10.test/c/tech/followers"
+  ],
+  "type": "Announce",
+  "id": "https://lemmy10.test/activities/announce/undo/7e1a0c2e-0000-4000-8000-000000000136"
+}

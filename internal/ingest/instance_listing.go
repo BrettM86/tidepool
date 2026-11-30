@@ -59,6 +59,8 @@ type ListingPosition struct {
 	Boundary time.Time
 	// BoundaryID is the community id of that same last result, set with Boundary.
 	BoundaryID int64
+	// Cursor is the page_cursor of the next page of a cursor-paged listing.
+	Cursor string
 }
 
 // firstListingPosition is where every host starts and wraps back to.
@@ -108,9 +110,10 @@ type CommunityLister interface {
 	ListCommunities(ctx context.Context, host string, start ListingPosition) CommunityListing
 }
 
-// LemmyListerOptions configures NewLemmyLister. Client and Limiter are
-// required. A zero IDWalkSpacing takes defaultIDWalkSpacing and a nil
-// IDWalkWait waits on a timer. A zero MaxPages takes defaultMaxListingPages, a zero MaxPostPages takes
+// LemmyListerOptions configures NewLemmyLister, the lister of every peer API
+// (Lemmy, PieFed, PyLova, Mbin). Client, Software and Limiter are required. A
+// zero IDWalkSpacing takes defaultIDWalkSpacing and a nil IDWalkWait waits on
+// a timer. A zero MaxPages takes defaultMaxListingPages, a zero MaxPostPages takes
 // defaultMaxPostPages, and a zero PostLimit takes lemmyMaxLimit.
 type LemmyListerOptions struct {
 	Client    *http.Client
@@ -120,8 +123,12 @@ type LemmyListerOptions struct {
 	Logger    *slog.Logger
 	// MaxPostPages caps one post walk.
 	MaxPostPages int
-	// PostLimit is the post list's page size, 1 to lemmyMaxLimit.
+	// PostLimit is the post list's page size, 1 to lemmyMaxLimit. Mbin's
+	// entries page at a fixed size it does not change.
 	PostLimit int
+	// Software names the software and version each host runs; the lister
+	// asks it on every read to choose the host's API.
+	Software InstanceSoftwareLookup
 	// Limiter paces every by-id request to its host.
 	Limiter HostLimiter
 	// IDWalkSpacing is the least time between two by-id requests.
@@ -130,11 +137,22 @@ type LemmyListerOptions struct {
 	IDWalkWait func(ctx context.Context, d time.Duration) error
 }
 
-// LemmyLister is the CommunityLister for Lemmy's community list endpoint.
+// InstanceSoftwareLookup reports the software name and version a host runs,
+// as its nodeinfo states them, or "" for what it does not know.
+type InstanceSoftwareLookup interface {
+	SoftwareVersion(ctx context.Context, scheme, host string) (name, version string)
+}
+
+// LemmyLister is the CommunityLister and RecentPostReader for every peer API
+// it knows; the name predates all but Lemmy 0.19. Each read asks the software
+// lookup which API the host serves (see hostAPI): Lemmy 1.0 is read over
+// /api/v4 (instance_lemmy_v4.go), PieFed and PyLova over /api/alpha
+// (instance_piefed.go), Mbin over /api (instance_mbin.go), and every other host
+// over Lemmy 0.19's /api/v3.
 //
-// A host is walked with sort=Old first, because new communities land on later
-// pages and do not shift earlier ones. An instance with a full sort=Old page 100
-// is then walked with sort=New back to where sort=Old ended.
+// On /api/v3 a host is walked with sort=Old first, because new communities
+// land on later pages and do not shift earlier ones. An instance with a full
+// sort=Old page 100 is then walked with sort=New back to where sort=Old ended.
 type LemmyLister struct {
 	client    *http.Client
 	scheme    string
@@ -144,6 +162,7 @@ type LemmyLister struct {
 	// maxPostPages and postLimit are the post walk's page cap and page size.
 	maxPostPages int
 	postLimit    int
+	software     InstanceSoftwareLookup
 	// limiter, idWalkSpacing and idWalkWait pace the by-id walk.
 	limiter       HostLimiter
 	idWalkSpacing time.Duration
@@ -154,6 +173,9 @@ type LemmyLister struct {
 func NewLemmyLister(opts LemmyListerOptions) (*LemmyLister, error) {
 	if opts.Client == nil {
 		return nil, errors.NewValidationError("client", "must not be nil")
+	}
+	if opts.Software == nil {
+		return nil, errors.NewValidationError("software", "must not be nil")
 	}
 	if opts.Limiter == nil {
 		return nil, errors.NewValidationError("limiter", "must not be nil")
@@ -193,6 +215,7 @@ func NewLemmyLister(opts LemmyListerOptions) (*LemmyLister, error) {
 		logger:        logger,
 		maxPostPages:  maxPostPages,
 		postLimit:     postLimit,
+		software:      opts.Software,
 		limiter:       opts.Limiter,
 		idWalkSpacing: idWalkSpacing,
 		idWalkWait:    idWalkWait,
@@ -211,14 +234,32 @@ func waitOnTimer(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// ListCommunities implements CommunityLister. One read stays in one sort and
-// takes at most the page cap; the listing's Next is where the following read
-// starts. A failed read keeps what it has. Its Next is the failed page, or the
-// first position when the read's first request failed, so a page that always
-// fails cannot hold a host in place.
+// ListCommunities implements CommunityLister over the API host serves. One
+// read takes at most the page cap; the listing's Next is where the following
+// read starts. A failed read keeps what it has. Its Next is the failed page,
+// or the first position when the read's first request failed, so a page that
+// always fails cannot hold a host in place. Only the /api/v3 read (Lemmy 0.19)
+// can report ReachedLimit with a gap of ids: the other APIs page with no page
+// limit, so their listings reach every community.
 func (l *LemmyLister) ListCommunities(ctx context.Context, host string, start ListingPosition) CommunityListing {
+	switch l.hostAPI(ctx, host) {
+	case apiLemmyV4:
+		return l.listCommunitiesV4(ctx, host, start)
+	case apiPiefedAlpha:
+		return l.listCommunitiesByPage(ctx, host, start, l.readCommunityPageAlpha)
+	case apiMbin:
+		return l.listCommunitiesByPage(ctx, host, start, l.readCommunityPageMbin)
+	}
+	return l.listCommunitiesV3(ctx, host, start)
+}
+
+// listCommunitiesV3 reads host's /api/v3 community list. One read stays in one
+// sort. A start Cursor, left by a v4 read of a host that has since changed
+// software, is dropped.
+func (l *LemmyLister) listCommunitiesV3(ctx context.Context, host string, start ListingPosition) CommunityListing {
 	var listing CommunityListing
 	position := start
+	position.Cursor = ""
 	for pagesRead := range l.maxPages {
 		page, err := l.readPage(ctx, host, position)
 		if err != nil {
@@ -245,6 +286,100 @@ func (l *LemmyLister) ListCommunities(ctx context.Context, host string, start Li
 	}
 	l.logger.Info("community listing stopped at the page cap", "host", host,
 		"next_sort", listing.Next.Sort, "next_page", listing.Next.Page)
+	return listing
+}
+
+// listingAPI is the API a host's community list and post walk are read over.
+type listingAPI int
+
+const (
+	// apiLemmyV3 is Lemmy 0.19's /api/v3, read for every host not matched to
+	// another API, including one whose software is unknown.
+	apiLemmyV3 listingAPI = iota
+	// apiLemmyV4 is Lemmy 1.0's /api/v4 (instance_lemmy_v4.go).
+	apiLemmyV4
+	// apiPiefedAlpha is PieFed's /api/alpha, which PyLova serves too
+	// (instance_piefed.go).
+	apiPiefedAlpha
+	// apiMbin is Mbin's /api (instance_mbin.go).
+	apiMbin
+)
+
+// hostAPI chooses host's API from its software lookup, whose names are
+// already lowercased: "piefed" (PieFed and PyLova, any version) is
+// apiPiefedAlpha, "mbin" is apiMbin, and "lemmy" with a major version of 1 or
+// more is apiLemmyV4. Lemmy 0.19 and 1.0 both report the name "lemmy", so only
+// the version separates them, and an empty or unparsable version keeps
+// apiLemmyV3, as does any other or unknown name. An unparsable non-empty
+// Lemmy version is logged at Info; an empty one is not.
+func (l *LemmyLister) hostAPI(ctx context.Context, host string) listingAPI {
+	name, version := l.software.SoftwareVersion(ctx, l.scheme, host)
+	switch {
+	case name == "piefed":
+		return apiPiefedAlpha
+	case name == "mbin":
+		return apiMbin
+	case name != "lemmy":
+		return apiLemmyV3
+	}
+	major := lemmyMajorVersion(version)
+	if major >= 1 {
+		return apiLemmyV4
+	}
+	if major < 0 && version != "" {
+		l.logger.Info("lemmy version is not parsable, reading /api/v3", "host", host, "name", name, "version", version)
+	}
+	return apiLemmyV3
+}
+
+// lemmyMajorVersion is the integer before version's first ".", so
+// "1.0.0-beta.3-4-gabc123" is 1, or -1 when that is not a non-negative integer.
+func lemmyMajorVersion(version string) int {
+	major, _, _ := strings.Cut(version, ".")
+	value, err := strconv.Atoi(major)
+	if err != nil || value < 0 {
+		return -1
+	}
+	return value
+}
+
+// communityPageReader fetches page (from 1) of a page-numbered community list
+// and gives its checked communities, actor ids as the walk keeps them, and the
+// number of the page that follows, 0 when none does.
+type communityPageReader func(ctx context.Context, host string, page int) ([]lemmyCommunityView, int, error)
+
+// listCommunitiesByPage reads a page-numbered community list (PieFed /api/alpha,
+// Mbin /api) from start's page, following each page's next page number until
+// there is none. Next is the first position once the list is read, and at the
+// page cap the page not yet read, kept in sort=Old. A start that is not a
+// page-numbered position (a v3 sort=New pass, or a v4 cursor, left by a host
+// that has since changed software) starts at page 1.
+func (l *LemmyLister) listCommunitiesByPage(ctx context.Context, host string, start ListingPosition, readPage communityPageReader) CommunityListing {
+	var listing CommunityListing
+	position := firstListingPosition
+	if start.Sort == listingSortOld && start.Cursor == "" && start.Page > 1 {
+		position.Page = start.Page
+	}
+	for pagesRead := range l.maxPages {
+		page, nextPage, err := readPage(ctx, host, position.Page)
+		if err != nil {
+			listing.Err = fmt.Errorf("ingest: list communities of %s: %w", host, err)
+			listing.Next = position
+			if pagesRead == 0 {
+				listing.Next = firstListingPosition
+			}
+			l.logger.Warn("community listing failed", "host", host, "page", position.Page, "error", err)
+			return listing
+		}
+		l.keepHostCommunities(host, page, &listing)
+		if nextPage == 0 {
+			listing.Next = firstListingPosition
+			return listing
+		}
+		position.Page = nextPage
+		listing.Next = position
+	}
+	l.logger.Info("community listing stopped at the page cap", "host", host, "next_page", listing.Next.Page)
 	return listing
 }
 
@@ -390,23 +525,34 @@ func (l *LemmyLister) readPage(ctx context.Context, host string, position Listin
 	if err := json.Unmarshal(body, &document); err != nil {
 		return nil, fmt.Errorf("decode body: %w", err)
 	}
-	if document.Communities == nil {
-		return nil, fmt.Errorf("body has no communities array")
+	page, err := checkCommunityPage(document.Communities)
+	if err != nil {
+		return nil, err
 	}
-	if len(document.Communities) > lemmyMaxLimit {
-		return nil, fmt.Errorf("page holds %d results, more than the limit of %d", len(document.Communities), lemmyMaxLimit)
-	}
-	if slices.ContainsFunc(document.Communities, func(view lemmyCommunityView) bool {
-		return view.Community.Published.IsZero()
-	}) {
-		return nil, fmt.Errorf("result has no published time")
-	}
-	if slices.ContainsFunc(document.Communities, func(view lemmyCommunityView) bool {
+	if slices.ContainsFunc(page, func(view lemmyCommunityView) bool {
 		return view.Community.ID <= 0
 	}) {
 		return nil, fmt.Errorf("result has no positive id")
 	}
-	return document.Communities, nil
+	return page, nil
+}
+
+// checkCommunityPage fails a decoded community page the walk cannot trust: no
+// communities array (page is nil), more results than lemmyMaxLimit, or a result
+// with no published time.
+func checkCommunityPage(page []lemmyCommunityView) ([]lemmyCommunityView, error) {
+	if page == nil {
+		return nil, fmt.Errorf("body has no communities array")
+	}
+	if len(page) > lemmyMaxLimit {
+		return nil, fmt.Errorf("page holds %d results, more than the limit of %d", len(page), lemmyMaxLimit)
+	}
+	if slices.ContainsFunc(page, func(view lemmyCommunityView) bool {
+		return view.Community.Published.IsZero()
+	}) {
+		return nil, fmt.Errorf("result has no published time")
+	}
+	return page, nil
 }
 
 // fetchBody GETs path on host with query and gives the body of a 200, bounded

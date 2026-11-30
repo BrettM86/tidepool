@@ -1,0 +1,58 @@
+{
+  "id": "https://pylova.test/activities/announce/Nq7eA0bC3dE6fG9",
+  "type": "Announce",
+  "actor": "https://pylova.test/c/gardening",
+  "object": {
+    "id": "https://pylova.test/activities/create/Nq4lY7zA0bC3dE6",
+    "type": "Create",
+    "actor": "https://pylova.test/u/alice",
+    "object": {
+      "id": "https://pylova.test/comment/8",
+      "url": "https://pylova.test/comment/8",
+      "type": "Note",
+      "attributedTo": "https://pylova.test/u/alice",
+      "to": [
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [
+        "https://pylova.test/c/gardening"
+      ],
+      "tag": [],
+      "audience": "https://pylova.test/c/gardening",
+      "content": "<p>Runner, every year.</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Runner, every year.",
+        "mediaType": "text/markdown"
+      },
+      "inReplyTo": "https://pylova.test/c/gardening/p/46/which-bean-grows-best",
+      "published": "2026-11-02T16:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "contentMap": {
+        "en": "<p>Runner, every year.</p>\n"
+      },
+      "distinguished": false,
+      "flair": ""
+    },
+    "to": [
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [
+      "https://pylova.test/c/gardening"
+    ],
+    "audience": "https://pylova.test/c/gardening"
+  },
+  "to": [
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://pylova.test/c/gardening/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

@@ -1,0 +1,72 @@
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "type": "Group",
+  "id": "https://piefed.test/c/tidetest",
+  "name": "Tide Test",
+  "postingWarning": null,
+  "sensitive": true,
+  "preferredUsername": "tidetest",
+  "inbox": "https://piefed.test/c/tidetest/inbox",
+  "outbox": "https://piefed.test/c/tidetest/outbox",
+  "followers": "https://piefed.test/c/tidetest/followers",
+  "moderators": "https://piefed.test/c/tidetest/moderators",
+  "featured": "https://piefed.test/c/tidetest/featured",
+  "attributedTo": "https://piefed.test/c/tidetest/moderators",
+  "postingRestrictedToMods": true,
+  "questionAnswer": false,
+  "defaultPostType": "link",
+  "newModsWanted": false,
+  "privateMods": false,
+  "genAI": false,
+  "url": "https://piefed.test/c/tidetest",
+  "publicKey": {
+    "id": "https://piefed.test/c/tidetest#main-key",
+    "owner": "https://piefed.test/c/tidetest",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nPLACEHOLDER\n-----END PUBLIC KEY-----"
+  },
+  "endpoints": {
+    "sharedInbox": "https://piefed.test/inbox"
+  },
+  "published": "2026-10-01T12:00:00.123456+00:00",
+  "updated": "2026-11-01T09:30:00.654321+00:00",
+  "lemmy:tagsForPosts": [
+    {
+      "type": "lemmy:CommunityTag",
+      "id": "https://piefed.test/c/tidetest/tag/1",
+      "display_name": "Discussion",
+      "text_color": "#000000",
+      "background_color": "#dedede",
+      "blur_images": false
+    }
+  ],
+  "tag": [
+    {
+      "type": "CommunityPostTag",
+      "id": "https://piefed.test/c/tidetest/tag/1",
+      "preferredUsername": "Discussion",
+      "textColor": "#000000",
+      "backgroundColor": "#dedede",
+      "blurImages": false
+    }
+  ],
+  "postUrlType": "friendly",
+  "defaultHashtag": "",
+  "summary": "<p>A <strong>test</strong> community for the Tidepool bridge.</p>\n",
+  "source": {
+    "content": "A **test** community for the Tidepool bridge.",
+    "mediaType": "text/markdown"
+  },
+  "icon": {
+    "type": "Image",
+    "url": "https://piefed.test/static/media/community/ti/de/tidetest_icon.webp"
+  },
+  "language": [
+    {
+      "identifier": "en",
+      "name": "English"
+    }
+  ]
+}

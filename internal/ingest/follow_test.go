@@ -76,7 +76,9 @@ func TestFollowLifecycle(t *testing.T) {
 	assert.Equal(t, store.FollowStateNone, community.FollowState)
 }
 
-// TestFollowRejected: the community answers Reject{Follow} → state none.
+// TestFollowRejected: the community answers Reject{Follow} of the outstanding
+// Follow → state rejected. (A Reject naming no Follow id is skipped; see
+// TestRejectNamingNoFollowIsSkipped.)
 func TestFollowRejected(t *testing.T) {
 	h := newHarness(t)
 	group := h.technologyGroup()
@@ -89,17 +91,19 @@ func TestFollowRejected(t *testing.T) {
 	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
 
 	status := h.deliver(group, map[string]any{
-		"id":     "https://lemmy.world/activities/reject/follow-1",
-		"type":   "Reject",
-		"actor":  groupID,
-		"object": map[string]any{"type": "Follow", "actor": h.service.ID, "object": groupID},
+		"id":    "https://lemmy.world/activities/reject/follow-1",
+		"type":  "Reject",
+		"actor": groupID,
+		"object": map[string]any{
+			"id": h.latestFollowID(groupID), "type": "Follow", "actor": h.service.ID, "object": groupID,
+		},
 	})
 	require.Equal(t, http.StatusAccepted, status)
 	h.drain()
 
 	community, err := h.communities.GetByAPGroupID(context.Background(), groupID)
 	require.NoError(t, err)
-	assert.Equal(t, store.FollowStateNone, community.FollowState)
+	assert.Equal(t, store.FollowStateRejected, community.FollowState)
 	assert.Equal(t, 0, h.backfills.count(), "a rejected follow must not backfill")
 }
 

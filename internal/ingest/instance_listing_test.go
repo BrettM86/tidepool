@@ -36,7 +36,19 @@ func requirePosition(t *testing.T, want, got ListingPosition) {
 	require.Equal(t, want.Page, got.Page, "next page, in %+v", got)
 	require.True(t, want.Boundary.Equal(got.Boundary), "next boundary: want %s, got %s", want.Boundary, got.Boundary)
 	require.Equal(t, want.BoundaryID, got.BoundaryID, "next boundary id, in %+v", got)
+	require.Equal(t, want.Cursor, got.Cursor, "next cursor, in %+v", got)
 }
+
+// fixedSoftwareVersion is an InstanceSoftwareLookup that gives every host one answer.
+type fixedSoftwareVersion struct{ name, version string }
+
+func (s fixedSoftwareVersion) SoftwareVersion(context.Context, string, string) (string, string) {
+	return s.name, s.version
+}
+
+// lemmy019Software is what a Lemmy 0.19.20 host's nodeinfo states: the answer
+// every lister over lemmyFixture gets unless its test sets another.
+var lemmy019Software = fixedSoftwareVersion{name: "lemmy", version: "0.19.20"}
 
 // permitAllLimiter is a HostLimiter that never waits.
 type permitAllLimiter struct{}
@@ -53,16 +65,29 @@ func newFixtureLister(t *testing.T, fixture *lemmyFixture, maxPages int) (*Lemmy
 	return newFixtureListerWith(t, fixture, LemmyListerOptions{MaxPages: maxPages})
 }
 
-// newFixtureListerWith is newFixtureLister with the caps and page size a test
-// sets in options; the scheme, user agent and logger are the fixture's. The
-// client is the fixture's unless options sets one, and an unset Limiter or
-// IDWalkWait never waits.
+// newFixtureListerWith is newFixtureLister with the caps, page size, software
+// and pacing a test sets in options; the scheme, user agent and logger are the
+// fixture's. The client is the fixture's unless options sets one. A nil
+// Software answers lemmy019Software, the version lemmyFixture models.
 func newFixtureListerWith(t *testing.T, fixture *lemmyFixture, options LemmyListerOptions) (*LemmyLister, *syncBuffer) {
 	t.Helper()
-	logs := &syncBuffer{}
-	if options.Client == nil {
-		options.Client = fixture.client()
+	if options.Software == nil {
+		options.Software = lemmy019Software
 	}
+	client := options.Client
+	if client == nil {
+		client = fixture.client()
+	}
+	return newListerOverClient(t, client, options)
+}
+
+// newListerOverClient builds a real lister over client with the scheme https,
+// the listing user agent and a JSON logger, so a test can read the log lines'
+// level and attributes. An unset Limiter or IDWalkWait never waits.
+func newListerOverClient(t *testing.T, client *http.Client, options LemmyListerOptions) (*LemmyLister, *syncBuffer) {
+	t.Helper()
+	logs := &syncBuffer{}
+	options.Client = client
 	if options.Limiter == nil {
 		options.Limiter = permitAllLimiter{}
 	}
@@ -104,13 +129,17 @@ func listingLogMentions(t *testing.T, logs *syncBuffer, level, text string) bool
 }
 
 func TestNewLemmyLister_RejectsNilClient(t *testing.T) {
-	_, err := NewLemmyLister(LemmyListerOptions{Scheme: "https", UserAgent: listingUserAgent, Limiter: permitAllLimiter{}})
+	_, err := NewLemmyLister(LemmyListerOptions{
+		Scheme: "https", UserAgent: listingUserAgent, Software: lemmy019Software, Limiter: permitAllLimiter{},
+	})
 	require.Error(t, err)
 	assert.True(t, errors.IsValidation(err), "got %v", err)
 }
 
 func TestNewLemmyLister_RejectsNilLimiter(t *testing.T) {
-	_, err := NewLemmyLister(LemmyListerOptions{Client: http.DefaultClient, Scheme: "https", UserAgent: listingUserAgent})
+	_, err := NewLemmyLister(LemmyListerOptions{
+		Client: http.DefaultClient, Scheme: "https", UserAgent: listingUserAgent, Software: lemmy019Software,
+	})
 	require.Error(t, err, "a lister with no limiter could walk ids unpaced")
 	assert.True(t, errors.IsValidation(err), "got %v", err)
 }
@@ -158,7 +187,7 @@ func TestLemmyLister_UsesTheConfiguredScheme(t *testing.T) {
 	fixture.add("lemmy", lemmyCommunity{name: "plain", actorID: "http://lemmy/c/plain"})
 	lister, err := NewLemmyLister(LemmyListerOptions{
 		Client: fixture.client(), Scheme: "http", UserAgent: listingUserAgent,
-		Logger: slog.New(slog.DiscardHandler), Limiter: permitAllLimiter{},
+		Logger: slog.New(slog.DiscardHandler), Software: lemmy019Software, Limiter: permitAllLimiter{},
 	})
 	require.NoError(t, err)
 

@@ -9,16 +9,19 @@ import (
 )
 
 func TestBridgeIdentityPrecedesFirstCommit(t *testing.T) {
+	if !peerRunsScenario(t) {
+		return
+	}
 	parallel(t)
 	h := newHarness(t)
 	community, _ := setupSubscribedCommunity(t, h, "ident")
 	username := h.uniqueName(t, "ida")
-	user := h.registerUser(t, username)
-	user.createPost(t, community.ID, "Identity "+username, "first bridged post")
+	user := h.peer.RegisterUser(t, username)
+	user.CreatePost(t, community.ID, "Identity "+username, "first bridged post")
 
 	conn := h.dialBridgeFirehoseCursor(t, "0")
 	deadline := time.Now().Add(eventTimeout)
-	wantHandle := bridgedHandle(username)
+	wantHandle := h.peer.BridgedHandle(username)
 	firstCommitByDID := make(map[string]int64)
 	var identityDID string
 	var identitySeq int64

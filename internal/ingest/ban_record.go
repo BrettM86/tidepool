@@ -66,6 +66,20 @@ func banCreatedAt(receivedAt time.Time) time.Time {
 	return receivedAt
 }
 
+// staleBanUndo reports whether an Undo{Block} whose undone Block names
+// undoneExpiry is stale over the standing ban (standingExpiry, nil when
+// permanent; standingCreatedAt, zero when unknown), judged at now. It is
+// store.CommunityBans.Lift's rule in Go: the Undo lifts a ban that is no longer
+// in force, one expiring no later than undoneExpiry, or (clause 4, the
+// PieFed/PyLova unban moment) any ban recorded no later than an undoneExpiry
+// that is not after now. A zero standingCreatedAt leaves clause 4 out.
+func staleBanUndo(undoneExpiry time.Time, standingExpiry *time.Time, standingCreatedAt, now time.Time) bool {
+	if !banInForce(standingExpiry, now) || (standingExpiry != nil && !standingExpiry.After(undoneExpiry)) {
+		return false
+	}
+	return standingCreatedAt.IsZero() || undoneExpiry.After(now) || undoneExpiry.Before(standingCreatedAt)
+}
+
 // undoneBanExpiry is the expiry the Block an Undo reverses names, or nil when
 // it names none. A present but unreadable expiry is read as absent, for the
 // reason liftBan gives: the worst case is an unconditional lift of a ban the
@@ -211,10 +225,10 @@ func (h *Handler) handleBridgedSubjectBlock(ctx context.Context, block *ap.Objec
 // liftBridgedBan is Undo{Block} for a bridged person: the ban record goes,
 // under the stale-unban rule store.CommunityBans.Lift applies to our personas,
 // judged against the standing record itself (a bridged person has no
-// community_bans row). An Undo naming undone expiry T is stale, and refused,
-// when the standing record is still in force and is permanent or expires after
-// T: an old unban redriven after a re-ban. An Undo naming no expiry lifts
-// whatever stands.
+// community_bans row). The rule is staleBanUndo's: an Undo naming undone moment
+// T is refused when the standing record is in force, outlives T, and T is in
+// the future, before the record's createdAt, or the createdAt is unreadable.
+// An Undo naming no expiry lifts whatever stands.
 //
 // The delete is guarded by the CID the decision read, so a ban written in
 // between is not deleted on the strength of a decision about the one it
@@ -229,16 +243,23 @@ func (h *Handler) liftBridgedBan(ctx context.Context, block *ap.Object, announce
 			"announced Undo{Block} for bridged person %s in %s, who holds no ban record there: "+
 				"nothing to lift", subjectDID, announcer.APGroupID))
 	}
+	// The stale-unban rule of store.CommunityBans.Lift, clause 4 included,
+	// judged against the record. Residual (d), shared with the native path: the
+	// record's createdAt is rewritten by every in-force Block, as Ban() resets
+	// community_bans.banned_at, so Block at T0, unban generated at T1, the same
+	// Block redelivered or a re-ban received at T2 > T1, then the delayed unban:
+	// both paths refuse it, loudly (fail closed). No tolerance window.
 	undoneExpiry := undoneBanExpiry(block)
-	if undoneExpiry != nil && standing.InForce(timeNow()) &&
-		(standing.ExpiresAt == nil || standing.ExpiresAt.After(*undoneExpiry)) {
+	now := timeNow()
+	if undoneExpiry != nil && staleBanUndo(*undoneExpiry, standing.ExpiresAt, standing.CreatedAt, now) {
 		BlockUndoStaleRefused.Add(1)
 		h.logger.Warn("announced Undo{Block} reverses a ban that is no longer the one in force",
 			"community", announcer.APGroupID, "subject_did", subjectDID,
-			"undone_expiry", undoneExpiry, "activity", block.ID)
+			"undone_expiry", undoneExpiry, "standing_expires_at", standing.ExpiresAt,
+			"standing_created_at", standing.CreatedAt, "now", now, "activity", block.ID)
 		return skip(block.ID, fmt.Sprintf(
-			"announced Undo{Block} for bridged person %s in %s undoes a ban expiring %s, but the "+
-				"ban record standing there outlives it: the record is KEPT, because an Undo replayed "+
+			"announced Undo{Block} for bridged person %s in %s undoes a ban named by %s, which is "+
+				"not the ban record standing there: the record is KEPT, because an Undo replayed "+
 				"after a re-ban would lift it permanently and Lemmy will send no second Block",
 			subjectDID, announcer.APGroupID, undoneExpiry))
 	}

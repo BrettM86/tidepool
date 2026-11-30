@@ -123,3 +123,9 @@ instances:
       - "!PetiteGW@lemmy.world"
       - "!MixedBeautiesGW@lemmy.world"
       - "!MediGore@lemmy.world"
+  # added 2026-11-30 on request: fifth whole instance and the first PieFed
+  # host. 311 publicly listed local communities, none NSFW-flagged; a
+  # name/title/description scan found nothing explicit, so nothing is
+  # excluded. skip_nsfw covers communities flagged later.
+  - host: "piefed.social"
+    skip_nsfw: true

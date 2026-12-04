@@ -716,11 +716,30 @@ func (m *Materializer) ensureCommunity(ctx context.Context, groupRef *ap.Object,
 		return nil, fmt.Errorf("materialize: look up community actor %s: %w", apID, err)
 	}
 
+	preferredUsername := preferredUsernameFor(groupRef, actor)
+	if strings.ContainsRune(groupRef.PreferredUsername, 0) {
+		// Postgres text cannot hold NUL, so the document's name is unusable.
+		// A known community keeps its stored name rather than taking the
+		// handle-derived fallback.
+		stored, err := m.communities.GetByAPGroupID(ctx, apID)
+		switch {
+		case err == nil:
+			preferredUsername = stored.PreferredUsername
+		case !errors.IsNotFound(err):
+			err = fmt.Errorf("materialize: look up community %s: %w", apID, err)
+			if doc != nil {
+				// As on the upsert failure below: the profile may have been
+				// stamped fresh, so it is made stale for the retry.
+				return nil, m.markProfileStaleAfter(ctx, apID, err)
+			}
+			return nil, err
+		}
+	}
 	sensitive := doc != nil && doc.Sensitive != nil && *doc.Sensitive
 	community, err := m.communities.UpsertCommunity(ctx, store.Community{
 		APGroupID:         apID,
 		DID:               actor.DID,
-		PreferredUsername: preferredUsernameFor(groupRef, actor),
+		PreferredUsername: preferredUsername,
 		Instance:          groupRef.Host(),
 		Sensitive:         sensitive,
 	})
@@ -897,10 +916,11 @@ func (m *Materializer) fetchModerators(ctx context.Context, group *ap.Object) ([
 }
 
 // preferredUsernameFor picks the community's preferredUsername from the
-// freshest source available: the AP document when it carries one, else the
-// local part of the stored bridged handle.
+// freshest source available: the AP document when it carries a usable one,
+// else the local part of the stored bridged handle. A name containing NUL is
+// treated as absent: Postgres text cannot store it.
 func preferredUsernameFor(groupRef *ap.Object, actor *store.BridgedActor) string {
-	if groupRef.PreferredUsername != "" {
+	if groupRef.PreferredUsername != "" && !strings.ContainsRune(groupRef.PreferredUsername, 0) {
 		return groupRef.PreferredUsername
 	}
 	if idx := strings.IndexByte(actor.Handle, '.'); idx > 0 {

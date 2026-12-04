@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	miekgdns "github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
@@ -790,6 +791,7 @@ func TestHandlerLogsWriteFailures(t *testing.T) {
 		name         string
 		writeErrors  []error
 		wantLevel    string
+		wantLog      string
 		wantMessages int
 		wantRetry    bool
 		requestEDNS  bool
@@ -798,12 +800,14 @@ func TestHandlerLogsWriteFailures(t *testing.T) {
 			name:        "pack failure logs error and answers SERVFAIL",
 			writeErrors: []error{miekgdns.ErrRdata},
 			wantLevel:   "level=ERROR",
+			wantLog:     "dns: bad rdata",
 			wantRetry:   true,
 		},
 		{
 			name:        "pack failure of an EDNS query answers SERVFAIL with an OPT record",
 			writeErrors: []error{miekgdns.ErrRdata},
 			wantLevel:   "level=ERROR",
+			wantLog:     "dns: bad rdata",
 			wantRetry:   true,
 			requestEDNS: true,
 		},
@@ -811,6 +815,7 @@ func TestHandlerLogsWriteFailures(t *testing.T) {
 			name:        "socket failure logs warning",
 			writeErrors: []error{&net.OpError{Op: "write", Net: "udp", Err: errors.New("network unreachable")}},
 			wantLevel:   "level=WARN",
+			wantLog:     "network unreachable",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -829,7 +834,7 @@ func TestHandlerLogsWriteFailures(t *testing.T) {
 			handler.ServeDNS(writer, request)
 
 			require.Contains(t, logs.String(), tc.wantLevel, "write failure must be logged")
-			require.Contains(t, logs.String(), tc.writeErrors[0].Error())
+			require.Contains(t, logs.String(), tc.wantLog)
 			if tc.wantRetry {
 				require.Len(t, writer.written, 2, "an unpackable response must be replaced by SERVFAIL")
 				failure := writer.written[1]
@@ -850,6 +855,80 @@ func TestHandlerLogsWriteFailures(t *testing.T) {
 			} else {
 				require.Len(t, writer.written, 1, "a socket failure must not be retried")
 			}
+		})
+	}
+}
+
+func TestHandlerWriteFailureLogsOmitClientAddressAndAreThrottled(t *testing.T) {
+	socketFailure := &net.OpError{
+		Op:     "write",
+		Net:    "udp",
+		Source: &net.UDPAddr{IP: net.ParseIP("198.51.100.53"), Port: 53},
+		Addr:   &net.UDPAddr{IP: net.ParseIP("192.0.2.7"), Port: 5353},
+		Err:    errors.New("sendmsg: no buffer space available"),
+	}
+	for _, tc := range []struct {
+		name               string
+		writeErrorsPerCall []error
+	}{
+		{
+			name:               "plain write failure",
+			writeErrorsPerCall: []error{socketFailure},
+		},
+		{
+			name:               "SERVFAIL write failure",
+			writeErrorsPerCall: []error{miekgdns.ErrRdata, socketFailure},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			clock := newUDPRateLimitClock()
+			options := handlerOptions(&recordingResolver{})
+			options.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			options.Now = clock.now
+			handler, err := NewHandler(options)
+			require.NoError(t, err)
+
+			response := new(miekgdns.Msg).SetQuestion("example.com.", miekgdns.TypeA)
+			writer := &failingDNSWriter{}
+			failWrite := func() {
+				writer.writeErrors = append([]error(nil), tc.writeErrorsPerCall...)
+				handler.writeResponse(writer, response)
+			}
+			warnLines := func() []string {
+				var lines []string
+				for _, line := range strings.Split(logs.String(), "\n") {
+					if strings.Contains(line, "level=WARN") {
+						lines = append(lines, line)
+					}
+				}
+				return lines
+			}
+
+			for range 5 {
+				failWrite()
+			}
+			require.NotContains(t, logs.String(), "192.0.2.7", "a write failure log must not carry the client address")
+			lines := warnLines()
+			require.Len(t, lines, 1, "repeated write failures within one interval must log one warning")
+			require.Contains(t, lines[0], `error="sendmsg: no buffer space available"`, "the warning must carry the unwrapped socket error")
+			require.Contains(t, lines[0], "suppressed=0", "the first warning has no earlier failures to report")
+
+			// The interval is pinned at 10s by hard-coded clock steps: a shorter
+			// interval logs one nanosecond early, a longer one stays silent at 10s.
+			const pinnedInterval = 10 * time.Second
+			clock.advance(pinnedInterval - time.Nanosecond)
+			failWrite()
+			require.Len(t, warnLines(), 1, "a write failure before the interval has elapsed must not log")
+
+			clock.advance(time.Nanosecond)
+			failWrite()
+			require.NotContains(t, logs.String(), "192.0.2.7", "a write failure log must not carry the client address")
+			lines = warnLines()
+			require.Len(t, lines, 2, "a write failure once the interval has elapsed must log a warning again")
+			require.Contains(t, lines[1], `error="sendmsg: no buffer space available"`, "the warning must carry the unwrapped socket error")
+			// Failures 2-5 and the one at interval-1ns were suppressed.
+			require.Contains(t, lines[1], "suppressed=5", "the warning must report the failures dropped since the last warning")
 		})
 	}
 }

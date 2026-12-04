@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	miekgdns "github.com/miekg/dns"
@@ -16,6 +17,7 @@ import (
 
 	internalerrors "tidepool/internal/errors"
 	"tidepool/internal/identity"
+	"tidepool/internal/ratelimit"
 )
 
 const handleLookupTimeout = 2 * time.Second
@@ -79,6 +81,10 @@ type Handler struct {
 	// lookupSlots holds one token per in-flight handle lookup.
 	lookupSlots  chan struct{}
 	udpRateLimit udpRateLimiter
+	// writeFailureLog samples write-failure warnings; writeFailures counts
+	// failures since the last logged one.
+	writeFailureLog *ratelimit.Sampler
+	writeFailures   atomic.Int64
 }
 
 // NewHandler validates options and constructs a handle DNS handler.
@@ -142,6 +148,7 @@ func NewHandler(options Options) (*Handler, error) {
 			now:      options.Now,
 			prefixes: make(map[netip.Prefix]*udpPrefixEntry),
 		},
+		writeFailureLog: ratelimit.NewSampler(writeFailureLogInterval),
 	}, nil
 }
 
@@ -322,7 +329,7 @@ func (h *Handler) writeResponse(writer miekgdns.ResponseWriter, response *miekgd
 	}
 	var packError *miekgdns.Error
 	if !errors.As(err, &packError) {
-		h.logger.Warn("DNS response write failed", "error", err)
+		h.logWriteFailure("DNS response write failed", err)
 		return
 	}
 	h.logger.Error("DNS response could not be packed", "error", err)
@@ -335,8 +342,27 @@ func (h *Handler) writeResponse(writer miekgdns.ResponseWriter, response *miekgd
 	}
 	failure.Compress = true
 	if err := writer.WriteMsg(failure); err != nil {
-		h.logger.Warn("DNS SERVFAIL write failed", "error", err)
+		h.logWriteFailure("DNS SERVFAIL write failed", err)
 	}
+}
+
+// writeFailureLogInterval bounds write-failure warnings: a query flood can
+// make every write fail, and each failure would otherwise log a line.
+const writeFailureLogInterval = 10 * time.Second
+
+// logWriteFailure logs a sampled warning for a failed write. A *net.OpError
+// names the client address, which is PII, so only its underlying error is logged.
+func (h *Handler) logWriteFailure(message string, err error) {
+	failures := h.writeFailures.Add(1)
+	if !h.writeFailureLog.Allow(h.udpRateLimit.now()) {
+		return
+	}
+	h.writeFailures.Add(-failures)
+	var opError *net.OpError
+	if errors.As(err, &opError) {
+		err = opError.Err
+	}
+	h.logger.Warn(message, "error", err, "suppressed", failures-1)
 }
 
 func (h *Handler) addSOA(response *miekgdns.Msg, apex string) {

@@ -74,6 +74,12 @@ Delete sweep:
   refuses the fetch.
 - An object is deleted only when the origin answers HTTP 410 or serves an
   ActivityPub `Tombstone`.
+- Lemmy also answers 410 for a comment its moderators removed. A fediverse
+  comment whose community holds a removal record for it, before or after the
+  fetch, reports `removed-by-moderator` and is left alone, so the moderators
+  can still restore it. A fediverse comment whose community cannot be
+  determined reports `error` and is left alone. Native comments are excluded:
+  Tidepool's own serving never answers 410 for a Lemmy removal.
 - Live objects, unknown ids, actor profiles and 404s are reported and left
   alone. A 404 also covers the 401 or 403 that a secure-mode instance returns
   for objects it will not show, so it means "not visible", not "deleted".

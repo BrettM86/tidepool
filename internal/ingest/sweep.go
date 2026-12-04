@@ -12,6 +12,15 @@
 // mapping is left alone. FOLLOWUPS.md:39 records the same 410-not-404 rule
 // at the bridge's other trust-the-origin site, the inbox's actor
 // self-delete confirmation.
+//
+// Lemmy also serves a moderator-removed comment as 410, so a tombstone for a
+// fediverse-origin comment whose community holds a removal record for it,
+// read before or after the fetch, is treated as the removal rather than an
+// author delete: it reports OutcomeRemovedByModerator and leaves the comment
+// alone, so a later restore can lift the removal. A comment whose community
+// cannot be determined fails with OutcomeError and is left alone too. A
+// native (bridge-origin) comment is fetched from Tidepool's own serving,
+// which never answers 410 for a Lemmy removal, so its tombstone is applied.
 
 package ingest
 
@@ -23,6 +32,7 @@ import (
 
 	"tidepool/internal/errors"
 	"tidepool/internal/materialize"
+	"tidepool/internal/store"
 )
 
 // SweepOutcome is the verdict for one swept ap_id: exactly one per id, and
@@ -36,6 +46,9 @@ type SweepOutcome string
 // ambiguous 404 — ap.Client maps 401/403 there too (secure-mode instances
 // hide objects from unauthorized fetchers), so it means "not visible to us",
 // which is not grounds for deleting a bridged record.
+// OutcomeRemovedByModerator covers a fediverse-origin comment that its
+// community has removed: Lemmy serves that removal as 410 too, and the removal record
+// already hides the comment, so the origin delete is not applied.
 const (
 	OutcomeDeleted        SweepOutcome = "deleted"         // origin served a tombstone; delete applied
 	OutcomeAlreadyDeleted SweepOutcome = "already-deleted" // mapping was already soft-deleted
@@ -44,6 +57,8 @@ const (
 	OutcomeUnavailable    SweepOutcome = "unavailable"     // origin 404/401/403s — ambiguous, not applied
 	OutcomeActorSkipped   SweepOutcome = "actor-skipped"   // target is an actor profile
 	OutcomeError          SweepOutcome = "error"           // lookup, fetch, or delete failed
+	// tombstoned comment under a standing community removal; not applied
+	OutcomeRemovedByModerator SweepOutcome = "removed-by-moderator"
 )
 
 const (
@@ -82,7 +97,9 @@ type DeleteSweepResult struct {
 
 // SweepDeleted looks one ap_id's mapping up and, only when that mapping is
 // live and is not an actor profile, re-verifies the object against its
-// origin and applies the delete iff the origin serves a tombstone. Unknown,
+// origin and applies the delete iff the origin serves a tombstone and, for a
+// fediverse-origin comment, its community held no removal of it before or
+// after the fetch. Unknown,
 // already-deleted, and actor ids are reported without any fetch. Idempotent;
 // every non-tombstone answer is a no-op with a diagnostic outcome.
 func (h *Handler) SweepDeleted(ctx context.Context, apID string) DeleteSweepResult {
@@ -115,6 +132,29 @@ func (h *Handler) SweepDeleted(ctx context.Context, apID string) DeleteSweepResu
 		return res
 	}
 
+	// Lemmy serves a fediverse comment its moderators removed as 410, the
+	// same answer as an author delete. The removal is read before the fetch
+	// and again after a tombstone answer: a removal standing at either read
+	// means the 410 may have answered for the removed comment, and a restore
+	// that commits while the fetch is open must not turn that stale answer
+	// into a hard delete.
+	checkRemoval := mapping.Collection == materialize.CollectionComment &&
+		mapping.Origin != store.OriginBridge
+	var communityDID string
+	var removedBefore bool
+	if checkRemoval {
+		communityDID, err = h.sweepCommentCommunity(ctx, mapping)
+		if err != nil {
+			return fail(fmt.Errorf("resolve community: %w", err))
+		}
+		if communityDID != "" {
+			removedBefore, err = h.removalRecordStands(ctx, communityDID, mapping)
+			if err != nil {
+				return fail(fmt.Errorf("read community removal before the fetch: %w", err))
+			}
+		}
+	}
+
 	// Pinned to the object's own authority: this fetch's answer is what
 	// authorizes the delete, so a redirect off the origin (an open-redirect
 	// bug, a compromised origin) must fail it rather than let an attacker
@@ -124,6 +164,21 @@ func (h *Handler) SweepDeleted(ctx context.Context, apID string) DeleteSweepResu
 	case err == nil:
 		res.Outcome = OutcomeStillLive
 	case errors.IsTombstoned(err):
+		if checkRemoval {
+			if communityDID == "" {
+				return fail(fmt.Errorf("the community of %s cannot be determined, so its tombstone may be a moderator removal; delete not applied", mapping.ATURI))
+			}
+			removedAfter, err := h.removalRecordStands(ctx, communityDID, mapping)
+			if err != nil {
+				return fail(fmt.Errorf("read community removal after the fetch: %w", err))
+			}
+			if removedBefore || removedAfter {
+				h.logger.Info("sweep: tombstone is a community removal; delete not applied",
+					"ap_id", apID, "community", communityDID)
+				res.Outcome = OutcomeRemovedByModerator
+				return res
+			}
+		}
 		// Detached from the request: a client disconnect between the two
 		// mutations would otherwise leave the marker recorded and the record
 		// still live — a half-applied delete nothing retries. (The queue
@@ -152,6 +207,19 @@ func (h *Handler) SweepDeleted(ctx context.Context, apID string) DeleteSweepResu
 		return fail(fmt.Errorf("fetch origin: %w", err))
 	}
 	return res
+}
+
+// sweepCommentCommunity resolves the community a fediverse comment's removal
+// record would stand in. A comment whose mapping records no community and
+// whose thread root's record is gone falls back to the deleted root mapping's
+// binding, as a community ban does: removals stand on comments under deleted
+// roots. Empty means it cannot be determined, which the sweep refuses.
+func (h *Handler) sweepCommentCommunity(ctx context.Context, mapping *store.APObjectMapping) (string, error) {
+	communityDID, err := materialize.CommunityDIDOf(ctx, h.records, mapping)
+	if err != nil || communityDID != "" {
+		return communityDID, err
+	}
+	return materialize.DeletedThreadRootCommunity(ctx, h.records, h.objects, mapping)
 }
 
 // handleSweepDeleted serves POST /admin/objects/sweep-deleted:

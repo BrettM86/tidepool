@@ -80,7 +80,7 @@ func (m *Materializer) bannedInCommunity(ctx context.Context, mapping *store.APO
 		return false, false, fmt.Errorf("materialize: resolve community of %s: %w", mapping.ATURI, err)
 	}
 	if contentCommunity == "" && mapping.Collection == CollectionComment {
-		contentCommunity, err = m.deletedThreadRootCommunity(ctx, mapping)
+		contentCommunity, err = DeletedThreadRootCommunity(ctx, m.repos, m.objects, mapping)
 		if err != nil {
 			return false, false, err
 		}
@@ -101,7 +101,7 @@ func (m *Materializer) bannedInCommunity(ctx context.Context, mapping *store.APO
 	return !removed, true, nil
 }
 
-// deletedThreadRootCommunity answers the community of a comment whose mapping
+// DeletedThreadRootCommunity answers the community of a comment whose mapping
 // records none and whose postv2 thread root's record is already gone — say, by
 // an earlier ban of the root's author. deleteMapping keeps the community
 // binding on the root's soft-deleted mapping when it has or can derive one
@@ -109,11 +109,11 @@ func (m *Materializer) bannedInCommunity(ctx context.Context, mapping *store.APO
 // thread the comment is in: a deleted root must not shield the replies under
 // it. Empty means it cannot be determined.
 //
-// It lives here rather than in CommunityDIDOf because the authorization
-// callers of that function hold only a record reader, and for them an
-// unreadable thread root stays a refusal.
-func (m *Materializer) deletedThreadRootCommunity(ctx context.Context, comment *store.APObjectMapping) (string, error) {
-	record, err := readRecord(ctx, m.repos, comment.DID, comment.Collection, comment.RKey)
+// It is separate from CommunityDIDOf because the authorization callers of
+// that function hold only a record reader, and for them an unreadable thread
+// root stays a refusal. A community ban and the delete sweep use it.
+func DeletedThreadRootCommunity(ctx context.Context, records RecordGetter, objects store.APObjects, comment *store.APObjectMapping) (string, error) {
+	record, err := readRecord(ctx, records, comment.DID, comment.Collection, comment.RKey)
 	if record == nil || err != nil {
 		return "", err
 	}
@@ -122,7 +122,7 @@ func (m *Materializer) deletedThreadRootCommunity(ctx context.Context, comment *
 		return "", nil
 	}
 	rootURI := "at://" + rootDID + "/" + rootCollection + "/" + rootRKey
-	root, err := m.objects.GetByATURI(ctx, rootURI)
+	root, err := objects.GetByATURI(ctx, rootURI)
 	if errors.IsNotFound(err) {
 		return "", nil
 	}

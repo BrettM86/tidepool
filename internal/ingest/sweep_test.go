@@ -238,3 +238,202 @@ func TestSweepDeletedAppliesTombstoneToNativeMapping(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, mapping.IsDeleted(), "the mapping must be soft-deleted")
 }
+
+// TestSweepDeletedKeepsAModeratorRemovedBridgedComment: Lemmy serves a
+// moderator-removed comment as 410, the same answer it gives for an author's
+// delete. A standing community removal record means the 410 is the
+// moderators' removal, not the origin's delete: the sweep must leave the
+// comment, its mapping, and the removal record alone so a later moderator
+// restore can bring the comment back. Without a standing removal, a 410 is
+// still an origin delete and the sweep applies it.
+func TestSweepDeletedKeepsAModeratorRemovedBridgedComment(t *testing.T) {
+	cases := []struct {
+		name             string
+		moderatorRemoved bool
+		wantOutcome      SweepOutcome
+		wantDeleted      int
+	}{
+		{name: "removed by a moderator", moderatorRemoved: true,
+			wantOutcome: "removed-by-moderator", wantDeleted: 0},
+		{name: "no standing removal", moderatorRemoved: false,
+			wantOutcome: "deleted", wantDeleted: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			ctx := context.Background()
+			c := seedBridgedComment(t, h)
+
+			const deleteActivity = "https://lemmy.world/activities/announce/delete/bc-sweep"
+			reason := ptr("rule 3: no personal attacks")
+			if tc.moderatorRemoved {
+				h.announceDeleteBy(c.group, deleteActivity, bcCommentID, modActorID, reason)
+				assertBridgedCommentRemovalRecord(t, h, c, c.cid, reason)
+			}
+
+			// --- The origin answers 410 for the comment; the operator sweeps it.
+			h.serveGone(bcCommentPath)
+			out := h.sweep(bcCommentID)
+			assert.Equal(t, tc.wantOutcome, out.Result[0].Outcome, "error: %s", out.Result[0].Error)
+			assert.Equal(t, tc.wantDeleted, out.Deleted)
+			assert.Zero(t, out.Failed)
+
+			if !tc.moderatorRemoved {
+				mapping, err := h.objects.GetByAPID(ctx, bcCommentID)
+				require.NoError(t, err)
+				assert.True(t, mapping.IsDeleted(), "an origin delete soft-deletes the mapping")
+				_, _, err = h.manager.GetRecord(ctx, c.mapping.DID, c.mapping.Collection, c.mapping.RKey)
+				assert.Error(t, err, "an origin delete removes the comment record")
+				return
+			}
+
+			assertCommentStillLive(t, h, c, c.cid)
+			h.assertUntouched(bcCommentID)
+			assertBridgedCommentRemovalRecord(t, h, c, c.cid, reason)
+
+			// --- The moderators restore it; the origin serves the comment again.
+			h.serveObject(bcCommentPath, note(bcCommentID, bcCommenterID, pageID, bcCommentBody, bcPublished))
+			h.announceUndoDelete(c.group, "https://lemmy.world/activities/announce/undo/bc-sweep",
+				deleteActivity+"/delete", bcCommentID, reason)
+
+			_, _, err := h.manager.GetRecord(ctx,
+				c.communityDID, materialize.CollectionRemoval, testDigestRKey(c.atURI))
+			assert.True(t, errors.IsNotFound(err),
+				"the restore deletes the removal record (err=%v)", err)
+			assertCommentStillLive(t, h, c, c.cid)
+		})
+	}
+}
+
+// TestSweepDeletedResolvesARemovedCommentUnderADeletedThreadRoot: a comment
+// whose mapping records no community, under a postv2 thread root whose record
+// is gone, binds to no community through CommunityDIDOf. The sweep must fall
+// back to the deleted root mapping's community, as a community ban does, and
+// find the standing removal there. When even that cannot determine the
+// community, a 410 may still be the moderators' removal, so the sweep fails
+// closed: an error outcome, nothing mutated.
+func TestSweepDeletedResolvesARemovedCommentUnderADeletedThreadRoot(t *testing.T) {
+	cases := []struct {
+		name            string
+		rootKeepsBinder bool
+		wantOutcome     SweepOutcome
+		wantFailed      int
+	}{
+		{name: "deleted root keeps its community", rootKeepsBinder: true,
+			wantOutcome: "removed-by-moderator", wantFailed: 0},
+		{name: "community undetermined", rootKeepsBinder: false,
+			wantOutcome: "error", wantFailed: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			ctx := context.Background()
+			c := seedBridgedComment(t, h)
+
+			reason := ptr("rule 3: no personal attacks")
+			h.announceDeleteBy(c.group, "https://lemmy.world/activities/announce/delete/bc-sweep-root",
+				bcCommentID, modActorID, reason)
+			assertBridgedCommentRemovalRecord(t, h, c, c.cid, reason)
+
+			// The thread root's record goes; its mapping keeps its community
+			// binding. The comment's mapping records none (a pre-016 row).
+			require.NoError(t, h.mat.HandleDeleteRecord(ctx, pageID))
+			root, err := h.objects.GetByAPID(ctx, pageID)
+			require.NoError(t, err)
+			require.True(t, root.IsDeleted(), "precondition: the thread root is deleted")
+			_, err = h.db.ExecContext(ctx,
+				`UPDATE ap_objects SET community_did = NULL WHERE ap_id = $1`, bcCommentID)
+			require.NoError(t, err)
+			if !tc.rootKeepsBinder {
+				_, err = h.db.ExecContext(ctx,
+					`UPDATE ap_objects SET community_did = NULL WHERE ap_id = $1`, pageID)
+				require.NoError(t, err)
+			}
+			mapping, err := h.objects.GetByAPID(ctx, bcCommentID)
+			require.NoError(t, err)
+			community, err := materialize.CommunityDIDOf(ctx, h.manager, mapping)
+			require.NoError(t, err)
+			require.Empty(t, community, "precondition: CommunityDIDOf cannot determine the community")
+
+			h.serveGone(bcCommentPath)
+			out := h.sweep(bcCommentID)
+			assert.Equal(t, tc.wantOutcome, out.Result[0].Outcome, "error: %s", out.Result[0].Error)
+			assert.Zero(t, out.Deleted)
+			assert.Equal(t, tc.wantFailed, out.Failed)
+			assertCommentStillLive(t, h, c, c.cid)
+			h.assertUntouched(bcCommentID)
+			assertBridgedCommentRemovalRecord(t, h, c, c.cid, reason)
+		})
+	}
+}
+
+// TestSweepDeletedKeepsACommentWhoseRemovalIsLiftedDuringTheFetch: the origin's
+// 410 is fetched while a removal stands, and the moderators restore the comment
+// before the sweep reads the removal again. The 410 answered for the removed
+// comment, so it is still the removal and not an author delete: the comment is
+// left alone rather than hard-deleted on a stale answer.
+func TestSweepDeletedKeepsACommentWhoseRemovalIsLiftedDuringTheFetch(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	c := seedBridgedComment(t, h)
+
+	reason := ptr("rule 3: no personal attacks")
+	h.announceDeleteBy(c.group, "https://lemmy.world/activities/announce/delete/bc-sweep-race",
+		bcCommentID, modActorID, reason)
+	assertBridgedCommentRemovalRecord(t, h, c, c.cid, reason)
+
+	h.serveGone(bcCommentPath)
+	restored := false
+	h.mu.Lock()
+	h.onFetch[bcCommentPath] = func() {
+		if restored {
+			return
+		}
+		restored = true
+		lifted, err := h.mat.RestoreBridgedComment(ctx, c.mapping)
+		assert.NoError(t, err)
+		assert.True(t, lifted, "the restore lifts the standing removal")
+	}
+	h.mu.Unlock()
+	t.Cleanup(func() {
+		h.mu.Lock()
+		delete(h.onFetch, bcCommentPath)
+		h.mu.Unlock()
+	})
+
+	out := h.sweep(bcCommentID)
+	require.True(t, restored, "precondition: the restore ran during the fetch")
+	assert.Equal(t, OutcomeRemovedByModerator, out.Result[0].Outcome, "error: %s", out.Result[0].Error)
+	assert.Zero(t, out.Deleted)
+	assertCommentStillLive(t, h, c, c.cid)
+	h.assertUntouched(bcCommentID)
+}
+
+// TestSweepDeletedAppliesTombstoneToARemovedNativeComment: a Lemmy moderator's
+// removal of a native comment also stands as a removal record, but the origin
+// the sweep fetches for a native comment is Tidepool's own serving, which
+// answers 410 only for an author delete, a purge or a takedown. Its tombstone
+// is never the removal, so the delete is applied.
+func TestSweepDeletedAppliesTombstoneToARemovedNativeComment(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	world := newModerationWorld(t, h)
+	seedNativeComment(t, world)
+
+	commentATURI, commentAPID := mtDirectReply.atURI(), mtDirectReply.apID()
+	reason := "rule 3: no personal attacks"
+	h.announceDeleteWithSummary(world.groupA,
+		"https://lemmy.world/activities/announce/delete/sweep-native", commentAPID, &reason)
+	_, _, err := h.manager.GetRecord(ctx,
+		world.communityADID, materialize.CollectionRemoval, testDigestRKey(commentATURI))
+	require.NoError(t, err, "precondition: the removal record stands")
+
+	h.serveObject(urlPath(t, commentAPID), map[string]any{"id": commentAPID, "type": "Tombstone"})
+	out := h.sweep(commentAPID)
+	assert.Equal(t, OutcomeDeleted, out.Result[0].Outcome, "error: %s", out.Result[0].Error)
+	assert.Zero(t, out.Failed)
+
+	mapping, err := h.objects.GetByAPID(ctx, commentAPID)
+	require.NoError(t, err)
+	assert.True(t, mapping.IsDeleted(), "the native comment's mapping is soft-deleted")
+}

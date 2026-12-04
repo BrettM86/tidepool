@@ -226,9 +226,10 @@ func (m *Materializer) buildPostV2Record(ctx context.Context, page *ap.Object, c
 		"community": communityDID,
 		"createdAt": recordDatetime(page.Published.Time),
 	}
-	m.fillPostContent(page, record, apobject.MaximumPostContentGraphemes, apobject.MaximumPostContentBytes)
+	platform := m.originPlatform(ctx, page)
+	m.fillPostContent(page, platform, record, apobject.MaximumPostContentGraphemes, apobject.MaximumPostContentBytes)
 	record["originalAuthor"] = originalAuthorOf(author, authorDoc)
-	record["federatedFrom"] = m.federatedFromOf(ctx, page)
+	record["federatedFrom"] = federatedFromOf(page, platform)
 	return record
 }
 
@@ -280,23 +281,30 @@ func originAccountName(author *store.BridgedActor) string {
 	return author.Handle
 }
 
-// federatedFromOf names where the post came from. platform is the Page id
-// host's nodeinfo platform label (the software name, "pylova" for PyLova),
-// display only; it is omitted when unknown (no discovery of the host has ever
-// succeeded, since a failed refresh keeps the label, or an id that is not a
-// bare http or https host) rather than guessed. Discovery never fails the
-// post write.
-func (m *Materializer) federatedFromOf(ctx context.Context, page *ap.Object) map[string]any {
+// federatedFromOf names where the post came from. platform is the Page's
+// originPlatform, display only; it is omitted when unknown rather than
+// guessed.
+func federatedFromOf(page *ap.Object, platform string) map[string]any {
 	out := map[string]any{"apId": page.ID}
 	if instance := page.Host(); instance != "" {
 		out["instance"] = instance
 	}
-	if scheme, host := originSchemeAndHost(page); host != "" && (scheme == "http" || scheme == "https") {
-		if platform := m.software.Platform(ctx, scheme, host); platform != "" {
-			out["platform"] = platform
-		}
+	if platform != "" {
+		out["platform"] = platform
 	}
 	return out
+}
+
+// originPlatform is the nodeinfo platform label of obj's id host (the
+// software name, "pylova" for PyLova), or "" when unknown: no discovery of
+// the host has ever succeeded (a failed refresh keeps the label), or the id
+// is not a bare http or https host. Discovery never fails the write.
+func (m *Materializer) originPlatform(ctx context.Context, obj *ap.Object) string {
+	scheme, host := originSchemeAndHost(obj)
+	if host == "" || (scheme != "http" && scheme != "https") {
+		return ""
+	}
+	return m.software.Platform(ctx, scheme, host)
 }
 
 // communityRef finds the community Group IRI a post belongs to: Lemmy sets
@@ -338,7 +346,7 @@ func isPublicCollection(iri string) bool {
 // buildPostRecord translates the Page fields per the DEPRECATED
 // community.post lexicon, all but the embed, which MaterializePost adds. Reached only for a post already materialized under
 // that collection, which keeps being updated where it lies.
-func (m *Materializer) buildPostRecord(_ context.Context, page *ap.Object, communityDID, authorDID, _ string) map[string]any {
+func (m *Materializer) buildPostRecord(ctx context.Context, page *ap.Object, communityDID, authorDID, _ string) map[string]any {
 	record := map[string]any{
 		"$type":     CollectionPost,
 		"community": communityDID,
@@ -347,14 +355,15 @@ func (m *Materializer) buildPostRecord(_ context.Context, page *ap.Object, commu
 	}
 	// The deprecated community.post lexicon keeps the 10000-grapheme /
 	// 100000-byte body limit postv2 has outgrown.
-	m.fillPostContent(page, record, 10000, 100000)
+	m.fillPostContent(page, m.originPlatform(ctx, page), record, 10000, 100000)
 	return record
 }
 
 // fillPostContent adds the text fields both post eras share — title, body
 // and facets, langs, self-labels. The body is truncated to the era's lexicon
-// limits. The embed is added by MaterializePost, which can fail on it.
-func (m *Materializer) fillPostContent(page *ap.Object, record map[string]any, maximumContentGraphemes, maximumContentBytes int) {
+// limits. platform is the Page's originPlatform, which selects the markdown
+// dialect. The embed is added by MaterializePost, which can fail on it.
+func (m *Materializer) fillPostContent(page *ap.Object, platform string, record map[string]any, maximumContentGraphemes, maximumContentBytes int) {
 	if page.Name != "" {
 		record["title"] = truncateText(page.Name, 300, 3000)
 	}
@@ -362,7 +371,7 @@ func (m *Materializer) fillPostContent(page *ap.Object, record map[string]any, m
 		// bridgedRichText can reduce an HTML-only body to nothing once tags
 		// are stripped; a post is still valid without content (title/embed
 		// carry it), so the field is simply omitted.
-		if body, facets := bridgedRichText(content, maximumContentGraphemes, maximumContentBytes); body != "" {
+		if body, facets := bridgedRichText(content, platform, maximumContentGraphemes, maximumContentBytes); body != "" {
 			record["content"] = body
 			if len(facets) > 0 {
 				record["facets"] = facets

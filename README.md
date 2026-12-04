@@ -29,7 +29,7 @@ communities followable ActivityPub Groups is planned (Scope B in
 | **Lemmy 0.19.20** | Tested | Tested | Tested | Tested | Tested | Tested | Posts, comments and edits tested; votes and author deletes unit-tested |
 | **Lemmy 1.0.0-beta.3** | Known gap (lemmy10-communities-private-content-bridged-publicly, lemmy10-consent-nobridge-in-group-description-missed; attended) | Known gap (lemmy10-fidelity-post-flairs-dropped; attended) | Tested | Tested | Tested | Tested | Known gap (lemmy10-outbound-private-community-rejects-public; attended) |
 | **PieFed 1.8.8** | Known gap (piefed-backfill-null-author-dropped; http-bridge-instance-listing-https-peer, dev http bridge only) | Tested | Tested | Tested | Tested | Tested | Tested |
-| **PyLova 0.3.0** | Known gap (http-bridge-instance-listing-https-peer, dev http bridge only) | Known gap (pylova-telegram-spoiler-unrendered) | Tested | Tested | Tested | Tested | Tested |
+| **PyLova 0.3.0** | Known gap (http-bridge-instance-listing-https-peer, dev http bridge only) | Unit-tested | Tested | Tested | Tested | Tested | Tested |
 | **Mbin 1.11.0** | Tested | Known gap (mbin-bare-create-page-dropped, mbin-bare-update-dropped) | Known gap (mbin-bare-create-comment-dropped) | Known gap (mbin-favourite-like-bare-dropped, mbin-boost-person-announce-skipped) (pending Q1: mbin-boosts-lost-in-mixed-communities) | Unit-tested | Known gap (mbin-mod-delete-same-host-treated-as-self-delete, mbin-mod-removal-cross-host-ignored, mbin-lock-bare-ignored, mbin-magazine-ban-bare-ignored) | Tested |
 | **Mastodon** | n/a | Untested | Untested | Untested | Untested | Untested | n/a |
 

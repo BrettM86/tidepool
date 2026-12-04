@@ -122,7 +122,7 @@ func TestDraftComment_BodyOverTheCommentLimitIsTruncated(t *testing.T) {
 		"published":    "2026-10-01T12:00:00Z",
 		"source":       map[string]any{"content": strings.Repeat("a", 10001), "mediaType": "text/markdown"},
 	})
-	draft, err := draftComment(note)
+	draft, err := draftComment(note, "")
 	require.NoError(t, err)
 	require.NotEmpty(t, draft.body)
 	assert.LessOrEqual(t, uniseg.GraphemeClusterCount(draft.body), 3000)

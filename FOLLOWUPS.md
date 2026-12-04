@@ -64,7 +64,7 @@ git history, not here.
     after `fetchBoundSameAuthority` succeeds, and a Lemmy origin that serves a
     removed comment as 410 skips the restore, so reachability on Lemmy is
     unshown.
-  - piefed-backfill-null-author-dropped, pylova-telegram-spoiler-unrendered.
+  - piefed-backfill-null-author-dropped.
   - PieFed permanent ban (found by the PieFed lane, does not downgrade a cell):
     piefed-permanent-ban-far-future-expiry. PieFed sends a permanent
     community ban with `endTime`/`expires` 2100-01-01, and Tidepool copies

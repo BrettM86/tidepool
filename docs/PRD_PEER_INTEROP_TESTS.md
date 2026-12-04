@@ -690,7 +690,7 @@ Decisions (2026-11-05):
 
 The confirmed-gap list has 84 IDs: PieFed 22, PyLova 18, Mbin 27, Lemmy 1.0 17. Three are refuted. The 84th (Mbin) ID, `mbin-https-only-blocks-http-dev`, was reconstructed in chunk 04 from critique item 21 and the Mbin v1.11.0 source; its row is below. Gaps found while the loop ran are added after it, under "Found during the loop".
 
-Severities confirmed in T3 (chunk 23, 2026-11-16) against §5's definitions; none changed. Open as of that date, each with a backlog issue. Cited in the README matrix: the G5 Mbin bare-activity IDs (Q1 deferred), the G4 and G16 IDs (attended), `lemmy10-fidelity-post-flairs-dropped` (G11's flair half, attended with G16), and the loop-found `piefed-backfill-null-author-dropped` and `pylova-telegram-spoiler-unrendered`. Listed only in FOLLOWUPS, with no README cell: the loop-found `generic-users-nobot-string-source-ignored` (no pinned peer sends the shape) and `lemmy-mod-comment-removal-lifted-by-author-undelete` (an investigate item; reachability on Lemmy is unshown). Every other R row's fix has landed (G1–G3, G6–G15 less the flair half, chunks 29 and 30). Q2, Q4, Q5 and Q12 are answered, so their P pins are closed as intended (Q2, Q4, Q12) or fixed (Q5, chunk 21); `lemmy10-protocol-signature-crate-0-7` is tested by the Lemmy 1.0 lane since chunk 24 (captured inbound POSTs verify in `TestLemmy10CapturedInboundPOSTsVerify`).
+Severities confirmed in T3 (chunk 23, 2026-11-16) against §5's definitions; none changed. Open as of that date, each with a backlog issue. Cited in the README matrix: the G5 Mbin bare-activity IDs (Q1 deferred), the G4 and G16 IDs (attended), `lemmy10-fidelity-post-flairs-dropped` (G11's flair half, attended with G16), and the loop-found `piefed-backfill-null-author-dropped`. Listed only in FOLLOWUPS, with no README cell: the loop-found `generic-users-nobot-string-source-ignored` (no pinned peer sends the shape) and `lemmy-mod-comment-removal-lifted-by-author-undelete` (an investigate item; reachability on Lemmy is unshown). Every other R row's fix has landed (G1–G3, G6–G15 less the flair half, chunks 29 and 30). Q2, Q4, Q5 and Q12 are answered, so their P pins are closed as intended (Q2, Q4, Q12) or fixed (Q5, chunk 21); `lemmy10-protocol-signature-crate-0-7` is tested by the Lemmy 1.0 lane since chunk 24 (captured inbound POSTs verify in `TestLemmy10CapturedInboundPOSTsVerify`).
 
 | ID | Cell | Severity | Type | Test(s) | Chunk |
 |---|---|---|---|---|---|
@@ -804,7 +804,7 @@ Found during the loop:
 | http-bridge-instance-listing-https-peer | Communities | degrades (dev http bridge only; production refuses `BRIDGE_SCHEME=http`) | P (known gap) E2E | e2e `TestFollowList_InstanceEntryFollowsEveryLocalCommunity`, `TestCommunityRemoval_RemovedCommunityIsUnfollowedThroughAWholeInstanceSweep` (piefed and pylova lanes). The lister reads every host over `BRIDGE_SCHEME`, not only PieFed and PyLova: an https peer's `https://` ids fail the scheme match, and on Mbin `mbinMagazineRef.actorID` builds `http://<host>/m/<name>`, a wrong id that passes the host check. Fix: https profile on the piefed and pylova lanes, or a per-host lister scheme | — (not scheduled; found in 31) |
 | mbin-entries-count-cached-forever | Communities | degrades (upstream) | P(no fix) | documented in `TestPostWalk_FindsCommunitiesOfLocalPosts` (mbin lane); Tidepool stops at `maxPage` | — (found in 31) |
 | pylova-new-persona-post-cap-silent-drop | Outbound | degrades | P(no fix) E2E | e2e `TestPiefed_PostCapNewPersona` (pylova lane) | — |
-| pylova-telegram-spoiler-unrendered | Posts | degrades | R | — | — (not scheduled) |
+| pylova-telegram-spoiler-unrendered | Posts | degrades | R | `pylova/posts/telegram_spoiler` | — (fixed) |
 | generic-users-nobot-string-source-ignored | Users (no pinned peer sends it) | degrades | P (attended fix) | `mbin/users/nobot_source` (string-source half) | attended, with G16 |
 | lemmy-mod-comment-removal-lifted-by-author-undelete | Moderation (Lemmy 0.19 and 1.0) | degrades | R | — (not written) | attended |
 
@@ -931,7 +931,6 @@ Proposals needing approval:
 
 Gaps found and not scheduled:
 
-- `pylova-telegram-spoiler-unrendered`: PyLova renders `|| text ||` as a spoiler; Tidepool keeps the pipes.
 - `http-bridge-instance-listing-https-peer`: dev and e2e only (production refuses `BRIDGE_SCHEME=http`). Fix: https profile on the piefed and pylova lanes, or a per-host lister scheme.
 - `lemmy-mod-comment-removal-lifted-by-author-undelete`: the `liftBridgedCommentRemoval` item above.
 - Backlog candidates (pre-existing): goldmark is quadratic on deeply nested quotes; `ap` FetchActor redirect hops may not be re-checked against the keyId's host.

@@ -54,7 +54,7 @@ func (m *Materializer) MaterializeComment(ctx context.Context, note *ap.Object, 
 	// The leaf's own refusals need no ancestor, so they come before the walk:
 	// a comment dropped for its own reasons must not leave its ancestors, or
 	// their authors, behind.
-	draft, err := draftComment(note)
+	draft, err := draftComment(note, m.originPlatform(ctx, note))
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +239,7 @@ func (m *Materializer) collectUnmappedAncestors(ctx context.Context, note *ap.Ob
 			// it is an upstream tombstone, so the subtree is dropped.
 			return nil, skip(note.ID, fmt.Sprintf("ancestor %s is a deleted-comment placeholder upstream", parentID))
 		}
-		draft, err := draftComment(parent)
+		draft, err := draftComment(parent, m.originPlatform(ctx, parent))
 		if err != nil {
 			return nil, err
 		}
@@ -332,8 +332,9 @@ type commentDraft struct {
 }
 
 // draftComment runs the checks a comment fails on its own terms, with no
-// ancestor, mapping or actor involved.
-func draftComment(note *ap.Object) (*commentDraft, error) {
+// ancestor, mapping or actor involved. platform is the Note's
+// originPlatform, which selects the markdown dialect.
+func draftComment(note *ap.Object, platform string) (*commentDraft, error) {
 	// A comment must reply to something. A parentless Note reaching this path
 	// is a thread rooted at a non-Page object (e.g. a Mastodon status that
 	// federated in as a Lemmy comment); drop the subtree rather than deref a
@@ -358,7 +359,7 @@ func draftComment(note *ap.Object) (*commentDraft, error) {
 	if content == "" {
 		return nil, skip(note.ID, "comment has no content")
 	}
-	body, facets := bridgedRichText(content, 3000, 30000)
+	body, facets := bridgedRichText(content, platform, 3000, 30000)
 	if body == "" {
 		// An HTML-only body can reduce to nothing once tags are stripped; a
 		// comment is nothing but its content, so drop it like a bodiless one.

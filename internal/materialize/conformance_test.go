@@ -82,6 +82,9 @@ var peerConformanceRows = []peerConformanceRow{
 	// in the markdown source; Tidepool reads source.content, so the stored
 	// post carries a reasonless spoiler facet and no delimiters.
 	{"pylova/posts/spoiler", pylovaPostSpoiler},
+	// PyLova also writes Telegram/Discord's `|| text ||` (markdown2 tg-spoiler
+	// extra); it must land as the same reasonless spoiler facet, no pipes.
+	{"pylova/posts/telegram_spoiler", pylovaPostTelegramSpoiler},
 	{"piefed/communities/posting_policy_refresh", piefedPostingPolicyRefresh},
 	{"piefed/communities/posting_moderators_unreadable", piefedPostingModeratorsUnreadable},
 	{"piefed/communities/posting_policy_actor_path", piefedPostingPolicyActorPath},
@@ -177,26 +180,8 @@ func pylovaOriginSoftware(t *testing.T) {
 	const communityID = "https://pylova.test/c/gardening"
 	h := newHarness(t)
 	ctx := context.Background()
-	fixture := func(name string) []byte {
-		body, err := os.ReadFile(filepath.Join("..", "ap", "testdata", "pylova-0.3.0", name))
-		require.NoError(t, err)
-		return body
-	}
-	nodeInfoDocuments := map[string][]byte{
-		"/.well-known/nodeinfo": fixture("nodeinfo_wellknown.json"),
-		"/nodeinfo/2.0":         fixture("nodeinfo_2_0.json"),
-		"/nodeinfo/2.1":         fixture("nodeinfo_2_1.json"),
-	}
-	h.serveNodeInfoHandler(host, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, ok := nodeInfoDocuments[r.URL.Path]
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(body)
-	}))
-	h.serveJSONIRI(communityID, fixture("actor_group.json"))
+	servePylovaNodeInfo(t, h, host)
+	h.serveJSONIRI(communityID, peerFixture(t, "pylova-0.3.0", "actor_group.json"))
 	// The Group's icon (static/media/community/...), so the row does not
 	// depend on a failed blob fetch.
 	h.mux.HandleFunc("GET pylova.test/static/", func(w http.ResponseWriter, _ *http.Request) {
@@ -214,21 +199,62 @@ func pylovaOriginSoftware(t *testing.T) {
 	assert.Equal(t, 0, h.requestCount(host, "/nodeinfo/2.0"))
 }
 
+// servePylovaNodeInfo makes host answer nodeinfo discovery with PyLova's
+// real nodeinfo listing and both schema documents (pylova-0.3.0 fixtures).
+func servePylovaNodeInfo(t *testing.T, h *harness, host string) {
+	t.Helper()
+	nodeInfoDocuments := map[string][]byte{
+		"/.well-known/nodeinfo": peerFixture(t, "pylova-0.3.0", "nodeinfo_wellknown.json"),
+		"/nodeinfo/2.0":         peerFixture(t, "pylova-0.3.0", "nodeinfo_2_0.json"),
+		"/nodeinfo/2.1":         peerFixture(t, "pylova-0.3.0", "nodeinfo_2_1.json"),
+	}
+	h.serveNodeInfoHandler(host, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, ok := nodeInfoDocuments[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+}
+
 // pylovaPostSpoiler materializes the Page inside PyLova's
 // in_announce_create_page_spoiler.json, whose markdown source is
 // "Plot twist:\n>!the gardener did it!< really", and asserts the stored text
 // and spoiler range. The single newline is a soft break that survives as "\n".
 func pylovaPostSpoiler(t *testing.T) {
+	assertPylovaInlineSpoilerPost(t, "in_announce_create_page_spoiler.json",
+		"https://pylova.test/c/gardening/p/48/plot-twist",
+		"Plot twist:\nthe gardener did it really", 12, 31)
+}
+
+// pylovaPostTelegramSpoiler materializes the Page inside PyLova's
+// in_announce_create_page_telegram_spoiler.json, whose markdown source is
+// "Big reveal: || the butler did it || at last". markdown2's tg-spoiler
+// regex `\|\|\s?(.+?)\s?\|\|` trims one space inside each delimiter.
+func pylovaPostTelegramSpoiler(t *testing.T) {
+	assertPylovaInlineSpoilerPost(t, "in_announce_create_page_telegram_spoiler.json",
+		"https://pylova.test/c/gardening/p/49/big-reveal",
+		"Big reveal: the butler did it at last", 12, 29)
+}
+
+// assertPylovaInlineSpoilerPost materializes the PyLova gardening Page in
+// fixture and asserts the stored content and its single reasonless spoiler
+// facet over [wantStart, wantEnd). The host serves PyLova's nodeinfo, so the
+// post's origin platform is "pylova" and `||text||` parses as a spoiler.
+func assertPylovaInlineSpoilerPost(t *testing.T, fixture, postID, wantContent string, wantStart, wantEnd int64) {
+	t.Helper()
 	const communityID = "https://pylova.test/c/gardening"
 	const authorID = "https://pylova.test/u/alice"
-	const postID = "https://pylova.test/c/gardening/p/48/plot-twist"
 	h := newHarness(t)
 	ctx := context.Background()
 	servePeerIcons(h, "pylova.test")
+	servePylovaNodeInfo(t, h, "pylova.test")
 	h.serveJSONIRI(communityID, peerFixture(t, "pylova-0.3.0", "actor_group.json"))
 	h.serveJSONIRI(authorID, peerFixture(t, "pylova-0.3.0", "actor_person.json"))
 
-	announce, err := ap.ParseObject(peerFixture(t, "pylova-0.3.0", "in_announce_create_page_spoiler.json"))
+	announce, err := ap.ParseObject(peerFixture(t, "pylova-0.3.0", fixture))
 	require.NoError(t, err)
 	require.NotNil(t, announce.Object, "the Announce carries its Create inline")
 	page := announce.Object.Object
@@ -241,7 +267,7 @@ func pylovaPostSpoiler(t *testing.T) {
 	record := h.recordFor(t, postID)
 	content, ok := record["content"].(string)
 	require.True(t, ok, "record must carry content")
-	assert.Equal(t, "Plot twist:\nthe gardener did it really", content)
+	assert.Equal(t, wantContent, content)
 
 	facets, ok := record["facets"].([]any)
 	require.True(t, ok, "record must carry facets")
@@ -253,12 +279,6 @@ func pylovaPostSpoiler(t *testing.T) {
 	// does not accept.
 	index, ok := spoiler.(map[string]any)["index"].(map[string]any)
 	require.True(t, ok, "facet must carry an index")
-	start, ok := index["byteStart"].(int64)
-	require.True(t, ok, "byteStart decodes as int64, got %T", index["byteStart"])
-	end, ok := index["byteEnd"].(int64)
-	require.True(t, ok, "byteEnd decodes as int64, got %T", index["byteEnd"])
-	require.GreaterOrEqual(t, start, int64(0))
-	require.Less(t, start, end, "facet range must be non-empty")
-	require.LessOrEqual(t, end, int64(len(content)), "facet must not slice outside content")
-	assert.Equal(t, "the gardener did it", content[start:end])
+	assert.Equal(t, wantStart, index["byteStart"])
+	assert.Equal(t, wantEnd, index["byteEnd"])
 }

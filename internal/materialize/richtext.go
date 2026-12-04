@@ -31,8 +31,10 @@ import (
 //     containment is fine), clamped at level 6
 //   - Lemmy's non-CommonMark `::: spoiler Title` containers parse via
 //     spoiler.go and become a spoiler facet whose reason is the title
-//   - PyLova/Reddit inline `>!secret!<` spoilers (spoiler.go) become a
-//     reason-less spoiler facet; a closed one at line start is not a quote
+//   - PyLova inline `>!secret!<` (Reddit) and `||secret||` (Telegram)
+//     spoilers (spoiler.go) become a reason-less spoiler facet; a closed
+//     `>!…!<` at line start is not a quote. `||secret||` is parsed only for
+//     content whose origin platform is PyLova
 //   - inline bold/italic/strikethrough/code/link map directly
 //   - lists have no facet by design: markers are normalized into the text
 //     ("• ", "1. ") and degrade as plain lines
@@ -72,16 +74,31 @@ const (
 	maxEntityLen = 48
 )
 
-var richTextMarkdown = goldmark.New(
-	goldmark.WithExtensions(extension.Strikethrough, extension.Table, extension.Linkify),
-	goldmark.WithParser(parser.NewParser(
-		parser.WithBlockParsers(richTextBlockParsers()...),
-		parser.WithInlineParsers(append(parser.DefaultInlineParsers(),
-			util.Prioritized(redditSpoilerParser{}, redditSpoilerParserPriority))...),
-		parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
-		parser.WithASTTransformers(util.Prioritized(redditSpoilerTransformer{}, 100)),
-	)),
+// pylovaPlatform is the nodeinfo platform label of PyLova (see
+// nodeinfo.Discovery.Platform).
+const pylovaPlatform = "pylova"
+
+// richTextMarkdown parses every peer's markdown; pylovaRichTextMarkdown adds
+// the `||text||` spoiler, which only PyLova renders. Elsewhere `||` is
+// ordinary prose (shell and boolean operators, norms) and must stay literal.
+var (
+	richTextMarkdown       = newRichTextMarkdown()
+	pylovaRichTextMarkdown = newRichTextMarkdown(util.Prioritized(telegramSpoilerParser, redditSpoilerParserPriority))
 )
+
+func newRichTextMarkdown(extraInlineParsers ...util.PrioritizedValue) goldmark.Markdown {
+	inlineParsers := append(parser.DefaultInlineParsers(),
+		util.Prioritized(redditSpoilerParser, redditSpoilerParserPriority))
+	return goldmark.New(
+		goldmark.WithExtensions(extension.Strikethrough, extension.Table, extension.Linkify),
+		goldmark.WithParser(parser.NewParser(
+			parser.WithBlockParsers(richTextBlockParsers()...),
+			parser.WithInlineParsers(append(inlineParsers, extraInlineParsers...)...),
+			parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
+			parser.WithASTTransformers(util.Prioritized(redditSpoilerTransformer{}, 100)),
+		)),
+	)
+}
 
 // bareURLRe finds an http(s) URL in already-rendered plaintext. The leading
 // word boundary keeps "xhttps://…" from matching; the tail is trimmed by
@@ -205,8 +222,9 @@ func linkFeature(uri string) (map[string]any, bool) {
 // the markdown is stored tag-stripped (modulo the same caps) with no facets:
 // degraded rendering beats dropped content, but live tags never land in a
 // field clients treat as plaintext — so the result can be empty, and callers
-// must treat "" as no content.
-func bridgedRichText(md string, maxGraphemes, maxBytes int) (string, []any) {
+// must treat "" as no content. platform is the origin host's nodeinfo
+// platform label ("" when unknown); it selects the markdown dialect.
+func bridgedRichText(md, platform string, maxGraphemes, maxBytes int) (string, []any) {
 	// Bound attacker-controlled parse work at the storage cap: the plaintext
 	// is truncated to maxBytes anyway, so parsing beyond the cap (plus slack)
 	// is pure waste. Cut on a rune boundary; truncateText re-caps precisely.
@@ -218,7 +236,11 @@ func bridgedRichText(md string, maxGraphemes, maxBytes int) (string, []any) {
 		md = md[:cut]
 	}
 
-	plain, spans := richTextFromMarkdown(md)
+	markdown := richTextMarkdown
+	if platform == pylovaPlatform {
+		markdown = pylovaRichTextMarkdown
+	}
+	plain, spans := richTextFromMarkdown(markdown, md)
 	if strings.TrimSpace(plain) == "" {
 		return truncateText(strings.TrimSpace(stripTags(md)), maxGraphemes, maxBytes), nil
 	}
@@ -260,9 +282,9 @@ func bridgedRichText(md string, maxGraphemes, maxBytes int) (string, []any) {
 
 // richTextFromMarkdown parses markdown and renders it to plaintext plus raw
 // facet spans (unmerged, unsorted — finalizeFacets produces the wire form).
-func richTextFromMarkdown(md string) (string, []facetSpan) {
+func richTextFromMarkdown(markdown goldmark.Markdown, md string) (string, []facetSpan) {
 	source := []byte(md)
-	root := richTextMarkdown.Parser().Parse(text.NewReader(source))
+	root := markdown.Parser().Parse(text.NewReader(source))
 	c := &richTextConverter{source: source}
 	c.renderBlocks(root, 0)
 	rendered := c.b.String()

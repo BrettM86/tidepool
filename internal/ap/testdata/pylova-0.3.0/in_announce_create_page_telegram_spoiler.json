@@ -1,0 +1,63 @@
+{
+  "id": "https://pylova.test/activities/announce/Tg4nN7oU0nC3eE7",
+  "type": "Announce",
+  "actor": "https://pylova.test/c/gardening",
+  "object": {
+    "id": "https://pylova.test/activities/create/Tg5cR8eA1tE4sP8",
+    "type": "Create",
+    "actor": "https://pylova.test/u/alice",
+    "object": {
+      "id": "https://pylova.test/c/gardening/p/49/big-reveal",
+      "type": "Page",
+      "attributedTo": "https://pylova.test/u/alice",
+      "to": [
+        "https://pylova.test/c/gardening",
+        "https://www.w3.org/ns/activitystreams#Public"
+      ],
+      "cc": [],
+      "tag": [],
+      "audience": "https://pylova.test/c/gardening",
+      "content": "<p>Big reveal: <tg-spoiler>the butler did it</tg-spoiler> at last</p>\n",
+      "mediaType": "text/html",
+      "source": {
+        "content": "Big reveal: || the butler did it || at last",
+        "mediaType": "text/markdown"
+      },
+      "published": "2026-11-04T11:00:00.000001+00:00",
+      "language": {
+        "identifier": "en",
+        "name": "English"
+      },
+      "name": "Big reveal",
+      "commentsEnabled": true,
+      "sensitive": false,
+      "nsfl": false,
+      "genAI": false,
+      "stickied": false,
+      "interactionPolicy": {
+        "canQuote": {
+          "automaticApproval": [
+            "https://www.w3.org/ns/activitystreams#Public"
+          ]
+        }
+      }
+    },
+    "to": [
+      "https://pylova.test/c/gardening",
+      "https://www.w3.org/ns/activitystreams#Public"
+    ],
+    "cc": [],
+    "audience": "https://pylova.test/c/gardening"
+  },
+  "to": [
+    "https://pylova.test/c/gardening",
+    "https://www.w3.org/ns/activitystreams#Public"
+  ],
+  "cc": [
+    "https://pylova.test/c/gardening/followers"
+  ],
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ]
+}

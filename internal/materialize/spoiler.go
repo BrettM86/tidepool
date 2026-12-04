@@ -1,6 +1,7 @@
 package materialize
 
 import (
+	"bytes"
 	"regexp"
 
 	"github.com/yuin/goldmark/ast"
@@ -100,17 +101,21 @@ func (spoilerBlockParser) CanInterruptParagraph() bool { return true }
 
 func (spoilerBlockParser) CanAcceptIndentedLine() bool { return false }
 
-// PyLova (and Reddit) spell an inline spoiler `>!secret!<`. PyLova rewrites
-// it with `>!\s?(.+?)\s?!<` before markdown runs; that pass skips only HTML
+// PyLova spells an inline spoiler two ways: Reddit's `>!secret!<` and
+// Telegram's `||secret||`. PyLova rewrites them with `>!\s?(.+?)\s?!<` and
+// markdown2's tg-spoiler `\|\|\s?(.+?)\s?\|\|`. The `>!` pass skips only HTML
 // `<code>`, so it also rewrites inside markdown code, which Tidepool keeps
-// literal on purpose. The pair must close on the same line, the first close
-// wins, one space or tab inside each delimiter is trimmed, and markup inside
-// still renders. Goldmark sees the delimiters as two inline markers;
+// literal on purpose (as tg-spoiler does). For both forms the pair must close
+// on the same line, the first close wins, one space or tab inside each
+// delimiter is trimmed, and markup inside still renders. Goldmark sees the
+// delimiters as two inline markers; `||` is both opener and closer, closing a
+// pending same-line `||` opener and otherwise opening. Each form keeps its own
+// pending opener, so a `>!` never closes with `||`.
 // redditSpoilerTransformer then wraps the nodes between a same-parent pair
 // into a redditSpoilerNode, which renders as a reason-less spoiler facet. A
 // marker left unpaired (unclosed, split across lines, or separated by
 // emphasis) renders as its literal source.
-const redditSpoilerParserPriority = 150 // before Link (200), which also triggers on '!'
+const redditSpoilerParserPriority = 150 // before Link (200), which also triggers on '!'; nothing else triggers on '|'
 
 // redditSpoilerLineRe is a line PyLova turns into a spoiler rather than
 // leaving `>` to open a blockquote.
@@ -120,6 +125,12 @@ var (
 	kindRedditSpoiler       = ast.NewNodeKind("RedditSpoiler")
 	kindRedditSpoilerMarker = ast.NewNodeKind("RedditSpoilerMarker")
 	redditSpoilerOpenKey    = parser.NewContextKey()
+	telegramSpoilerOpenKey  = parser.NewContextKey()
+)
+
+var (
+	redditSpoilerParser   = inlineSpoilerParser{open: []byte(">!"), close: []byte("!<"), key: redditSpoilerOpenKey}
+	telegramSpoilerParser = inlineSpoilerParser{open: []byte("||"), close: []byte("||"), key: telegramSpoilerOpenKey}
 )
 
 // redditSpoilerNode holds a paired spoiler's inline children.
@@ -148,30 +159,48 @@ func (n *redditSpoilerMarker) Dump(source []byte, level int) {
 	ast.DumpHelper(n, source, level, nil, nil)
 }
 
-type redditSpoilerParser struct{}
+// inlineSpoilerParser parses one inline spoiler form's delimiters. key holds
+// that form's pending opener, so the forms never pair with each other.
+type inlineSpoilerParser struct {
+	open, close []byte
+	key         parser.ContextKey
+}
 
-func (redditSpoilerParser) Trigger() []byte { return []byte{'>', '!'} }
+func (p inlineSpoilerParser) Trigger() []byte {
+	if p.open[0] == p.close[0] {
+		return []byte{p.open[0]}
+	}
+	return []byte{p.open[0], p.close[0]}
+}
 
-func (redditSpoilerParser) Parse(parent ast.Node, block text.Reader, pc parser.Context) ast.Node {
+func (p inlineSpoilerParser) Parse(parent ast.Node, block text.Reader, pc parser.Context) ast.Node {
 	line, seg := block.PeekLine()
-	pending, _ := pc.Get(redditSpoilerOpenKey).(*redditSpoilerMarker)
+	pending, _ := pc.Get(p.key).(*redditSpoilerMarker)
 	sameLine := pending != nil && redditSpoilerOpenerOnLine(pending.Parent(), parent, pending.lineEnd, seg.Start)
+	// The closer is checked first so a delimiter that is both closes a
+	// pending same-line opener before it could open a new one.
 	switch {
-	case len(line) >= 2 && line[0] == '>' && line[1] == '!':
-		n := 2
+	case bytes.HasPrefix(line, p.close) && sameLine && seg.Start > pending.Segment.Stop:
+		block.Advance(len(p.close))
+		pc.Set(p.key, nil)
+		return &redditSpoilerMarker{Segment: text.NewSegment(seg.Start, seg.Start+len(p.close)), open: pending}
+	case bytes.HasPrefix(line, p.close) && sameLine && seg.Start == pending.Segment.Stop:
+		// An empty pair is literal text. Clearing the opener keeps it from
+		// capturing a later delimiter on the line.
+		block.Advance(len(p.close))
+		pc.Set(p.key, nil)
+		return ast.NewTextSegment(text.NewSegment(seg.Start, seg.Start+len(p.close)))
+	case bytes.HasPrefix(line, p.open):
+		n := len(p.open)
 		if n < len(line) && (line[n] == ' ' || line[n] == '\t') {
 			n++
 		}
 		block.Advance(n)
 		open := &redditSpoilerMarker{Segment: text.NewSegment(seg.Start, seg.Start+n), lineEnd: seg.Stop}
 		if !sameLine { // the earlier same-line opener keeps first claim
-			pc.Set(redditSpoilerOpenKey, open)
+			pc.Set(p.key, open)
 		}
 		return open
-	case len(line) >= 2 && line[0] == '!' && line[1] == '<' && sameLine && seg.Start > pending.Segment.Stop:
-		block.Advance(2)
-		pc.Set(redditSpoilerOpenKey, nil)
-		return &redditSpoilerMarker{Segment: text.NewSegment(seg.Start, seg.Start+2), open: pending}
 	}
 	return nil
 }

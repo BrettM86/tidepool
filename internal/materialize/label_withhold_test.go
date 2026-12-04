@@ -351,7 +351,7 @@ func TestLabelTakedown_StoredOnlySubjects(t *testing.T) {
 	ctx := context.Background()
 	const nativeRecord = "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/social.coves.community.post/3m2abcdefgh2a"
 	const bareDID = "did:plc:yk4dd2qkboz2yv6tpubpc6co"
-	exp := "2026-12-01T00:00:00.000Z"
+	exp := "2099-12-01T00:00:00.000Z" // far future: the label must still be standing
 
 	rig.commit(t, 1, labeling.Label{URI: nativeRecord, Val: "!takedown"})
 	rig.commit(t, 2, labeling.Label{URI: bareDID, Val: "!takedown", ExpiresAt: &exp})

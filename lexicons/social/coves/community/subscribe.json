@@ -34,7 +34,7 @@
         "encoding": "application/json",
         "schema": {
           "type": "object",
-          "required": ["uri", "cid", "favorite", "contentVisibility"],
+          "required": ["uri", "cid"],
           "properties": {
             "uri": {
               "type": "string",
@@ -52,13 +52,13 @@
             },
             "favorite": {
               "type": "boolean",
-              "description": "Whether the subscription is a favorite after this call"
+              "description": "Whether the subscription is a favorite after this call. Clients must tolerate its absence."
             },
             "contentVisibility": {
               "type": "integer",
               "minimum": 1,
               "maximum": 5,
-              "description": "The subscription's content visibility level after this call (1=only best content, 5=all content)"
+              "description": "The subscription's content visibility level after this call (1=only best content, 5=all content). Clients must tolerate its absence."
             }
           }
         }

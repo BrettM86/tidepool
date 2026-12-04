@@ -30,7 +30,7 @@
         },
         {
           "name": "InvalidRequest",
-          "description": "The request is incomplete, including a missing reviewedSubject when a current post exists; correct it before retrying."
+          "description": "The request is incomplete, including a missing reviewedSubject when a current post or comment exists; correct it before retrying."
         },
         {
           "name": "DecisionNotFound",
@@ -42,7 +42,7 @@
         },
         {
           "name": "ContentChanged",
-          "description": "The reviewed post CID changed; refetch getSubjectState and re-inspect the current content before retrying."
+          "description": "The reviewed post or comment CID changed; refetch getSubjectState and re-inspect the current content before retrying."
         },
         {
           "name": "StateConflict",
@@ -97,7 +97,7 @@
         "reviewedSubject": {
           "type": "ref",
           "ref": "com.atproto.repo.strongRef",
-          "description": "Inspected current post; required when one exists and allowed absent when deleted or unavailable"
+          "description": "Inspected current post or comment; required when one exists and allowed absent when deleted or unavailable"
         },
         "privateNote": {
           "type": "string",

@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Apply a local content label to a post. Instance authority and actor identity come from the authenticated service context, never request fields. The effect is URI-scoped while the CID records inspection and concurrency; !takedown and unsupported values return UnsupportedLabel.",
+      "description": "Apply a local content label to a post or comment. Instance authority and actor identity come from the authenticated service context, never request fields. The effect is URI-scoped while the CID records inspection and concurrency; !takedown and unsupported values return UnsupportedLabel.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -34,7 +34,7 @@
         },
         {
           "name": "InvalidSubject",
-          "description": "The subject is malformed, unsupported, or not a post; correct the subject before retrying."
+          "description": "The subject is malformed, unsupported, or not a post or comment; correct the subject before retrying."
         },
         {
           "name": "SubjectNotFound",
@@ -68,7 +68,7 @@
     },
     "input": {
       "type": "object",
-      "description": "Request to apply a local content label to an inspected post",
+      "description": "Request to apply a local content label to an inspected post or comment",
       "required": [
         "subject",
         "labelValue",
@@ -79,7 +79,7 @@
         "subject": {
           "type": "ref",
           "ref": "com.atproto.repo.strongRef",
-          "description": "Post reference whose URI receives the label and whose CID establishes inspection concurrency"
+          "description": "Post or comment reference whose URI receives the label and whose CID establishes inspection concurrency"
         },
         "labelValue": {
           "type": "string",

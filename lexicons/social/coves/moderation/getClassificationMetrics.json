@@ -65,12 +65,36 @@
           "type": "string",
           "format": "datetime",
           "description": "Present while the worker is paused because Cloudflare refused the API token (HTTP 401 or 403): when the pause ends. The pause starts at 5 minutes and doubles, up to 1 hour, while the token keeps being refused; jobs wait and spend no attempt"
+        },
+        "autoLabels": {
+          "type": "ref",
+          "ref": "#autoLabelCounts"
+        }
+      }
+    },
+    "autoLabelCounts": {
+      "type": "object",
+      "description": "Automatic nsfw labels applied from classification results",
+      "required": [
+        "applied",
+        "failed"
+      ],
+      "properties": {
+        "applied": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Automatic label actions recorded, all time; a later retraction does not lower it"
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Automatic label attempts that failed since this server process started"
         }
       }
     },
     "jobCounts": {
       "type": "object",
-      "description": "Current classification job counts by status. With the classifier enabled, queued, deferred and retrying count only jobs under the current policy version and models; with it disabled, every pending job. The other counts cover every policy version and model",
+      "description": "Current classification job counts by status. With the classifier enabled, queued, deferred and retrying count only jobs under the current policy version and models; with it disabled, every pending job. waitingStaleEvaluation counts pending jobs under any other policy version or model (0 with the classifier disabled). The other counts cover every policy version and model",
       "required": [
         "queued",
         "deferred",
@@ -78,7 +102,10 @@
         "sent",
         "failed",
         "closedSuperseded",
-        "closedNotVisible"
+        "closedNotVisible",
+        "closedTooOld",
+        "waitingStaleEvaluation",
+        "closedStaleEvaluation"
       ],
       "properties": {
         "queued": {
@@ -114,6 +141,21 @@
           "type": "integer",
           "minimum": 0,
           "description": "Jobs closed because the subject was no longer visible"
+        },
+        "closedTooOld": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Jobs recorded closed because the subject was created longer ago than the classifier's age limit for its kind"
+        },
+        "waitingStaleEvaluation": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Pending jobs left under an earlier policy version or model, waiting for the stale-evaluation sweep to move them to the current evaluation or close them"
+        },
+        "closedStaleEvaluation": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Jobs closed by the stale-evaluation sweep because a policy or model change left them under an earlier evaluation"
         }
       }
     },

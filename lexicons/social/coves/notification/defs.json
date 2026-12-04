@@ -11,12 +11,14 @@
         "mention",
         "upvote",
         "communityInvitation",
-        "communityReport"
+        "communityReport",
+        "contentLabeled",
+        "appealResolved"
       ]
     },
     "notificationView": {
       "type": "object",
-      "description": "One notification in the authenticated account's list. Every reason but communityInvitation and communityReport has rootPost.",
+      "description": "One notification in the authenticated account's list. Every reason but communityInvitation, communityReport, contentLabeled and appealResolved has rootPost; contentLabeled and appealResolved have it only when the subject is a comment.",
       "required": ["reason", "sortAt", "isRead"],
       "properties": {
         "reason": {
@@ -95,6 +97,11 @@
           "type": "integer",
           "minimum": 1,
           "description": "Open reports in the community's moderation queue that its moderators can act on; present only for communityReport, which names no reporter."
+        },
+        "appealOutcome": {
+          "type": "string",
+          "description": "The outcome of the account's label appeal: granted (the label was retracted) or denied (the label stays); present only for appealResolved.",
+          "knownValues": ["granted", "denied"]
         },
         "recentUpvoters": {
           "type": "array",

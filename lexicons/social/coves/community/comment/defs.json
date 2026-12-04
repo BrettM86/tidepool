@@ -100,7 +100,7 @@
         "moderation": {
           "type": "ref",
           "ref": "social.coves.moderation.defs#moderationView",
-          "description": "Public moderation state for the comment; each source's scope distinguishes instance and community removal"
+          "description": "Public moderation state for the comment; each source's scope distinguishes instance and community removal. A live comment with an active moderator label has state clear and contentLabels; an author's own community-removed comment, served to the author with its body, has state removed and keeps its contentLabels; a removal placeholder carries no contentLabels."
         }
       }
     },
@@ -274,7 +274,7 @@
         },
         "moderation": {
           "type": "array",
-          "description": "Moderation actions the viewer may take on this comment, using the modlog action tokens. Omitted when there are none.",
+          "description": "Moderation actions the viewer may take on this comment, using the modlog action tokens: remove plus label, or remove plus retract-label when this instance's nsfw label is active, on a live comment; restore on a comment this instance removed. Omitted when there are none.",
           "items": {
             "type": "string",
             "knownValues": [

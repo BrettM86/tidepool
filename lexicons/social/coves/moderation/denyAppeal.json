@@ -1,0 +1,108 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.moderation.denyAppeal",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Deny an undecided (open or reviewing) appeal of an instance nsfw label: the appeal is resolved denied and the label stays. The appealed version of the subject cannot be appealed again. A replay with the same idempotency key returns the stored result. Only instance admins may deny appeals.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#input"
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#output"
+        }
+      },
+      "errors": [
+        {
+          "name": "AuthRequired",
+          "description": "Authentication is required; sign in before retrying."
+        },
+        {
+          "name": "Forbidden",
+          "description": "The caller is not an instance admin."
+        },
+        {
+          "name": "InvalidRequest",
+          "description": "appealId is not a positive integer or idempotencyKey is missing; correct the request before retrying."
+        },
+        {
+          "name": "AppealNotFound",
+          "description": "No appeal has the given appealId."
+        },
+        {
+          "name": "AppealAlreadyResolved",
+          "description": "The appeal was already granted, or denied with a different idempotency key; refetch listAppeals."
+        }
+      ]
+    },
+    "input": {
+      "type": "object",
+      "description": "Request to deny an undecided appeal",
+      "required": [
+        "appealId",
+        "idempotencyKey"
+      ],
+      "properties": {
+        "appealId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Identifier of the appeal from listAppeals"
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Caller-chosen key; a replay with the same key returns the stored result"
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "description": "The decided appeal",
+      "required": [
+        "appealId",
+        "status",
+        "outcome",
+        "resolvedAt"
+      ],
+      "properties": {
+        "appealId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Identifier of the appeal"
+        },
+        "status": {
+          "type": "string",
+          "knownValues": [
+            "resolved"
+          ],
+          "maxLength": 32,
+          "description": "The appeal's status"
+        },
+        "outcome": {
+          "type": "string",
+          "knownValues": [
+            "granted",
+            "denied"
+          ],
+          "maxLength": 32,
+          "description": "The appeal's outcome"
+        },
+        "resolvedAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "When the appeal was decided"
+        }
+      }
+    }
+  }
+}

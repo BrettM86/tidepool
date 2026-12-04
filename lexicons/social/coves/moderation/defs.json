@@ -273,6 +273,34 @@
           "type": "ref",
           "ref": "#contentSnapshot",
           "description": "Text of a removed subject, captured at removal, including when the public projection withholds it; a restore carries the snapshot of the removal it reverses. A label or retract-label carries the post's current text, omitted when the post is deleted, gone, or has a doxing or illegal-content action. Returned by listAdminActions only, never in a mutation result"
+        },
+        "automatic": {
+          "type": "ref",
+          "ref": "#automaticAttribution",
+          "description": "Present when the instance applied this label automatically from a content classification result; absent for every action an administrator took"
+        }
+      }
+    },
+    "automaticAttribution": {
+      "type": "object",
+      "description": "The stored content classification result an automatic label came from",
+      "required": [
+        "resultId",
+        "modelId",
+        "policyVersion"
+      ],
+      "properties": {
+        "resultId": {
+          "type": "integer",
+          "description": "Identifier of the stored classification result"
+        },
+        "modelId": {
+          "type": "string",
+          "description": "Identifier of the model that scored the content"
+        },
+        "policyVersion": {
+          "type": "string",
+          "description": "Version of the classification policy the content was scored under"
         }
       }
     },

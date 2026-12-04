@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "procedure",
-      "description": "Report interaction events on items from a feed back to its feed generator. Defined now; not served until a later phase.",
+      "description": "Report interaction events on items from a feed back to its feed generator.",
       "input": {
         "encoding": "application/json",
         "schema": {
@@ -18,7 +18,13 @@
           "type": "ref",
           "ref": "#output"
         }
-      }
+      },
+      "errors": [
+        {
+          "name": "UnknownFeed",
+          "description": "The feed URI does not name a known feed generator."
+        }
+      ]
     },
     "input": {
       "type": "object",

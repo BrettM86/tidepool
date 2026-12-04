@@ -1,0 +1,184 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.moderation.listAppeals",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "List the undecided (open or reviewing) appeals of instance nsfw labels, newest first. An appeal is granted by retracting the appealed label with retractContentLabel and denied with denyAppeal. Only instance admins may list them.",
+      "parameters": {
+        "type": "params",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 50,
+            "description": "Maximum number of appeals to return"
+          },
+          "cursor": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Pagination cursor from the previous page"
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#output"
+        }
+      },
+      "errors": [
+        {
+          "name": "AuthRequired",
+          "description": "Authentication is required; sign in before retrying."
+        },
+        {
+          "name": "Forbidden",
+          "description": "The caller is not an instance admin."
+        },
+        {
+          "name": "InvalidRequest",
+          "description": "limit is not an integer or cursor is malformed."
+        }
+      ]
+    },
+    "output": {
+      "type": "object",
+      "description": "A page of the undecided (open or reviewing) appeal queue",
+      "required": [
+        "appeals"
+      ],
+      "properties": {
+        "appeals": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#appealQueueEntry"
+          }
+        },
+        "cursor": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Cursor of the next page; absent on the last page"
+        }
+      }
+    },
+    "appealQueueEntry": {
+      "type": "object",
+      "description": "One undecided (open or reviewing) appeal in the instance's queue: the appealed subject as a report queue entry, with the appeal's own fields",
+      "required": [
+        "subject",
+        "subjectType",
+        "reasons",
+        "reportCount",
+        "firstReportedAt",
+        "lastReportedAt",
+        "appealId",
+        "appealedActionId",
+        "subjectCid",
+        "appellantDid"
+      ],
+      "properties": {
+        "subject": {
+          "type": "string",
+          "format": "at-uri",
+          "description": "AT-URI of the appealed post or comment"
+        },
+        "subjectType": {
+          "type": "string",
+          "knownValues": [
+            "post",
+            "comment"
+          ],
+          "maxLength": 32,
+          "description": "Whether the subject is a post or a comment"
+        },
+        "post": {
+          "type": "ref",
+          "ref": "social.coves.community.post.defs#postView",
+          "description": "The appealed post's current view; absent when the subject is not a post or the caller cannot see it (postState then says why)"
+        },
+        "postState": {
+          "type": "string",
+          "knownValues": [
+            "blocked",
+            "removed",
+            "moderated",
+            "notFound"
+          ],
+          "maxLength": 32,
+          "description": "Why the reported post is served with no view: blocked (the caller blocked its author), removed (removed by the community), moderated (removed by the instance), notFound (not shown to the caller, such as a post still pending acceptance or by a restricted author). Absent when the post view is served or the subject is not a post."
+        },
+        "comment": {
+          "type": "ref",
+          "ref": "social.coves.community.comment.defs#commentView",
+          "description": "The appealed comment's current view; absent when the subject is not a comment, cannot be shown, or the caller blocked its author (commentState then says so)"
+        },
+        "commentState": {
+          "type": "string",
+          "knownValues": [
+            "blocked"
+          ],
+          "maxLength": 32,
+          "description": "Why the reported comment is served with no view: blocked (the caller blocked its author). Absent when the comment view is served or the subject is not a comment."
+        },
+        "reasons": {
+          "type": "array",
+          "description": "Always the single reason appeal",
+          "items": {
+            "type": "string",
+            "knownValues": [
+              "appeal"
+            ],
+            "maxLength": 32
+          }
+        },
+        "reportCount": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Always 1: an entry is one appeal"
+        },
+        "firstReportedAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "When the appeal was filed"
+        },
+        "lastReportedAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "When the appeal was filed"
+        },
+        "appealId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Identifier of the appeal, the decimal form of an integer; pass it to denyAppeal"
+        },
+        "appealedActionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Opaque identifier of the appealed instance nsfw label action; retracting it with retractContentLabel grants the appeal"
+        },
+        "subjectCid": {
+          "type": "string",
+          "format": "cid",
+          "description": "CID of the appealed version of the subject"
+        },
+        "appealReason": {
+          "type": "string",
+          "maxLength": 20000,
+          "maxGraphemes": 2000,
+          "description": "The author's reason for the appeal; absent when none was given"
+        },
+        "appellantDid": {
+          "type": "string",
+          "format": "did",
+          "description": "DID of the author who appealed"
+        }
+      }
+    }
+  }
+}

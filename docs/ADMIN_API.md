@@ -156,7 +156,11 @@ counts it in `superseded`. Lemmy matches an Undo of a vote by actor and post,
 so sending the old Undo would remove the newer vote on the peer. The skipped
 Undo stays `poisoned`; it is not owed, because the newer vote replaces the old
 one on the peer. If the newer vote's deliveries were all cancelled or poisoned,
-it will never reach the peer, so the old Undo is redriven. A delivery that a worker is already
+it will never reach the peer, so the old Undo is redriven. A poisoned Like or
+Dislike is skipped and counted in `superseded` the same way unless the user's
+vote row is still live under that very activity: once the vote was flipped,
+re-cast, deleted or is being withdrawn, sending the old vote would overwrite
+the newer state on the peer. A delivery that a worker is already
 sending can still reach the peer. To pause delivery and resume it later, use the
 kill switches in [CONFIGURATION.md](CONFIGURATION.md#outbound-federation).
 

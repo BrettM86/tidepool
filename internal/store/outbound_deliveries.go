@@ -872,23 +872,42 @@ func (r *postgresOutboundDeliveries) RedrivePoisoned(ctx context.Context, activi
 	// community, or all poisoned deliveries. Reset attempts + next_attempt_at so
 	// a redriven delivery gets a fresh budget and is immediately claimable.
 	//
-	// A SUPERSEDED vote Undo stays poisoned and is counted instead. Lemmy holds
-	// one vote per (actor, post) and matches an Undo{vote} on that pair, not on
-	// the inner id. Once the actor has a live vote row on the same post under a
-	// different activity (a flip to a new rkey, or a same-rkey re-cast), that
-	// vote replaces the old one on the peer, so the old Undo is not owed. Sent
-	// now, it would withdraw the live vote on the peer while the row still
-	// says it stands. A replacement counts only while the peer holds it or
-	// still can: its row reads delivered, or a delivery of its activity is
-	// still pending (held for settlement included). Redriving then could race
-	// the replacement's delivery. A replacement whose deliveries were all
-	// cancelled or poisoned will never reach the peer, so the old vote stands
-	// there and the Undo is owed again. A live row under the Undo's own inner
-	// id is the vote being withdrawn (the purge's shape), not a replacement.
+	// A SUPERSEDED vote stays poisoned and is counted instead. Lemmy holds one
+	// vote per (actor, post), so a stale vote or Undo sent now would overwrite
+	// whatever the peer should hold.
+	//
+	// A Like or Dislike is superseded unless the actor's vote row is live
+	// under that very activity (withdrawnVoteSQL). If the row moved to a
+	// newer activity, is being withdrawn, was undone by a purge, or is gone,
+	// the vote is no longer owed: redriving it would overwrite the newer vote
+	// or resurrect a withdrawn one on the peer.
+	//
+	// A vote Undo is superseded when the actor still has a live vote row on
+	// the same post under a different activity, and a later vote by the actor
+	// on that post (a flip to a new rkey, or a same-rkey re-cast) reached
+	// this community or still can (matched on ordering_key, not target_inbox,
+	// because the worker resends to the inbox it re-resolves after a rotation): a Like/Dislike other than the Undo's inner one,
+	// enqueued after the Undo (higher seq), whose delivery is delivered or
+	// pending. Lemmy matches an Undo{vote} on (actor, post), not on the inner
+	// id, so sending the Undo would withdraw that later vote. A pending one
+	// counts because redriving could race it; held for settlement is pending
+	// with last_error_class 'ledger_unsettled' (DeliveryHeldForSettlement), so
+	// it counts, while the takedown state 'held' does not. The decision rests
+	// on delivery rows, not on the row's current activity or delivered_state,
+	// because a same-rkey re-cast keeps the previous activity's 'delivered'
+	// whether or not that activity is the one the peer holds. delivered_state
+	// counts only for a row whose activity has no delivery rows at all: a
+	// legacy row from before outbound_deliveries existed (migration 018 vs
+	// 020); every vote enqueued since writes its delivery row in the same
+	// transaction. If every later vote was cancelled or poisoned, none reaches
+	// the peer, so the old vote stands there and the Undo is owed again. A
+	// live row under the Undo's own inner id is the vote being withdrawn (the
+	// purge's shape), not a replacement.
 	query := `
 		WITH candidates AS (
 			SELECT d.activity_id, d.target_inbox,
-			       (a.kind = 'Undo'
+			       ((` + withdrawnVoteSQL + `)
+			        OR (a.kind = 'Undo'
 			        AND a.payload->'object'->>'type' IN ('Like', 'Dislike')
 			        AND EXISTS (
 			            SELECT 1 FROM outbound_votes v
@@ -896,11 +915,21 @@ func (r *postgresOutboundDeliveries) RedrivePoisoned(ctx context.Context, activi
 			              AND v.subject_ap_id = a.payload->'object'->>'object'
 			              AND v.retraction_activity_id IS NULL
 			              AND v.current_activity_id <> a.payload->'object'->>'id'
-			              AND (v.delivered_state = 'delivered'
-			                   OR EXISTS (
-			                       SELECT 1 FROM outbound_deliveries r
-			                       WHERE r.activity_id = v.current_activity_id
-			                         AND r.state = 'pending')))) AS superseded
+			              AND (EXISTS (
+			                       SELECT 1 FROM outbound_activities ra
+			                       JOIN outbound_deliveries r ON r.activity_id = ra.activity_id
+			                       WHERE ra.actor_did = a.actor_did
+			                         AND ra.kind IN ('Like', 'Dislike')
+			                         AND ra.payload->>'object' = a.payload->'object'->>'object'
+			                         AND ra.activity_id <> a.payload->'object'->>'id'
+			                         AND r.ordering_key = d.ordering_key
+			                         -- seq order is enqueue order only while vote changes enqueue after the withdrawal they follow and vote Undos are never held.
+			                         AND r.seq > d.seq
+			                         AND r.state IN ('delivered', 'pending'))
+			                   OR (v.delivered_state = 'delivered'
+			                       AND NOT EXISTS (
+			                           SELECT 1 FROM outbound_deliveries r
+			                           WHERE r.activity_id = v.current_activity_id)))))) AS superseded
 			FROM outbound_deliveries d
 			JOIN outbound_activities a ON a.activity_id = d.activity_id
 			WHERE d.state = 'poisoned'

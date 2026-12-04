@@ -173,8 +173,17 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 	}
 	// Embed media is fetched into the record's repo. A byte-store failure
 	// fails the post before anything is committed for it, so it is retried
-	// with its images rather than bridged without them.
-	embed, err := m.buildPostEmbed(ctx, page, mediaTarget{did: did, subjectURI: mediaSubjectURI})
+	// with its images rather than bridged without them. A re-materialization
+	// passes the images the stored record holds, kept when their attachments
+	// fail to fetch.
+	var heldImages []any
+	if existing != nil {
+		heldImages, err = m.heldEmbedImages(ctx, did, collection, rkey)
+		if err != nil {
+			return nil, err
+		}
+	}
+	embed, err := m.buildPostEmbed(ctx, page, mediaTarget{did: did, subjectURI: mediaSubjectURI}, heldImages)
 	if err != nil {
 		return nil, err
 	}
@@ -371,12 +380,15 @@ func (m *Materializer) fillPostContent(page *ap.Object, record map[string]any, m
 // fetchEmbedImage stores one embed image in target.did and returns its
 // social.coves.embed.images#image entry with the aspect ratio of the stored
 // bytes, so clients can size the frame before the image loads. It returns
-// nil when the image is omitted, and an error only for a byte-store failure.
+// nil when the image is omitted. The error is a byte-store failure
+// (errors.IsBlobStoreUnavailable), which fails the post so it is retried
+// with its image, or, for an omitted image, the origin fetch error or a
+// transcode skipped before it looked at the media, which callers use only
+// to tell a transient failure from a removal at origin.
 func (m *Materializer) fetchEmbedImage(ctx context.Context, target mediaTarget, url string) (map[string]any, error) {
-	// A fetch failure is logged in fetchMedia; post images are optional, but
-	// a byte-store failure fails the post so it is retried with its image.
+	// A fetch failure is logged in fetchMedia.
 	blob, data, err := m.fetchMedia(ctx, target, url, slotEmbedImage)
-	if errors.IsBlobStoreUnavailable(err) {
+	if err != nil {
 		return nil, err
 	}
 	if blob == nil {
@@ -406,7 +418,20 @@ func (m *Materializer) fetchEmbedImage(ctx context.Context, target mediaTarget, 
 // mediaTarget): its subjectURI is the at-uri of the record the media is for
 // when that record is not removed, or "" (see PutRecordBlob). A byte-store
 // failure for any of that media is returned as an error.
-func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, target mediaTarget) (map[string]any, error) {
+//
+// held is the images embed of the record already stored for the Page (nil
+// on a first materialization). When an image attachment fails to fetch for
+// a reason other than removal at origin (404/401/403/410, see
+// isTransientFetchFailure), the record keeps the image it holds at the same
+// position, provided it holds one image per attachment. When it holds a
+// different number and none of the attachments fetches, it keeps every
+// image it holds, with their stored alts, unless an attachment was removed
+// at origin. The Page's thumbnail never replaces images the record holds:
+// when the attachments yield no image, the post links to its first gallery
+// file with no thumb, or the embed is dropped when it has none. The
+// thumbnail, like an unfurled one, is another file with another CID, which
+// no withhold of the original image covers.
+func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, target mediaTarget, held []any) (map[string]any, error) {
 	var imageAttachments []ap.Link
 	var externalLink *ap.Link
 	// galleryLink is the first PieFed gallery file (a Document with no
@@ -433,15 +458,35 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, targ
 			externalLink = &ap.Link{Href: href, Name: link.Name}
 		}
 	}
+	// transientImageFailure is set when an image attachment failed to fetch
+	// for a reason other than removal at origin, removedAtOrigin when one
+	// answered 404/401/403/410.
+	transientImageFailure, removedAtOrigin := false, false
 	if externalLink == nil {
+		// The record's images map onto the attachments by position only when
+		// it holds exactly one image per attachment.
+		carryForward := len(held) > 0 && len(held) == len(imageAttachments)
 		var images []any
-		for _, attachment := range imageAttachments {
+		for i, attachment := range imageAttachments {
 			if len(images) >= 8 {
 				break // lexicon maxLength
 			}
 			image, err := m.fetchEmbedImage(ctx, target, attachment.Href)
-			if err != nil {
+			if errors.IsBlobStoreUnavailable(err) {
 				return nil, err
+			}
+			if image == nil && err != nil && !isTransientFetchFailure(err) {
+				removedAtOrigin = true
+			}
+			if image == nil && isTransientFetchFailure(err) {
+				transientImageFailure = true
+				if carryForward {
+					image = heldImage(held[i])
+					if image != nil {
+						m.logger.Info("media fetch failed; keeping the image the post record holds",
+							"did", target.did, "url", attachment.Href)
+					}
+				}
 			}
 			if image == nil {
 				continue
@@ -459,6 +504,13 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, targ
 		}
 	}
 
+	// keepsHeldImages: the record holds images for these attachments, so
+	// the Page's thumbnail does not make an images embed when none of them
+	// fetches.
+	keepsHeldImages := len(held) > 0 && len(imageAttachments) > 0
+	// withoutThumb is set for a gallery link of a record that keeps held
+	// images: it takes neither the Page's thumbnail nor an unfurled one.
+	withoutThumb := false
 	uri := ""
 	title := ""
 	if externalLink != nil {
@@ -469,11 +521,26 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, targ
 		uri = u
 	}
 	if uri == "" {
+		// The image attachments failed to fetch for now, none was removed at
+		// origin, and the record already holds images: it keeps them as
+		// stored, alts included, since they do not map onto the attachments
+		// by position.
+		if transientImageFailure && !removedAtOrigin {
+			if images := heldImagesWithAlt(held); len(images) > 0 {
+				m.logger.Info("media fetch failed; keeping the images the post record holds",
+					"did", target.did, "images", len(images))
+				return map[string]any{
+					"$type":  "social.coves.embed.images",
+					"images": images,
+				}, nil
+			}
+		}
 		// No link, no images. A Lemmy thumbnail alone (image posts sometimes
-		// deliver the pictrs file in `image`) still makes an images embed.
-		if thumbURL := imageURL(page.Image); thumbURL != "" {
+		// deliver the pictrs file in `image`) still makes an images embed,
+		// unless the record holds images for these attachments.
+		if thumbURL := imageURL(page.Image); thumbURL != "" && !keepsHeldImages {
 			image, err := m.fetchEmbedImage(ctx, target, thumbURL)
-			if err != nil {
+			if errors.IsBlobStoreUnavailable(err) {
 				return nil, err
 			}
 			if image != nil {
@@ -491,13 +558,14 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, targ
 		}
 		uri = galleryLink.Href
 		title = galleryLink.Name
+		withoutThumb = keepsHeldImages
 	}
 
 	external := map[string]any{"uri": uri}
 	if title != "" {
 		external["title"] = truncateGraphemes(title, 500)
 	}
-	if thumbURL := imageURL(page.Image); thumbURL != "" {
+	if thumbURL := imageURL(page.Image); thumbURL != "" && !withoutThumb {
 		blob, err := m.fetchBlob(ctx, target, thumbURL, slotExternalThumb)
 		if err != nil {
 			return nil, err
@@ -506,7 +574,7 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, targ
 			external["thumb"] = *blob
 		}
 	}
-	if _, ok := external["thumb"]; !ok && m.linkPreviews != nil {
+	if _, ok := external["thumb"]; !ok && m.linkPreviews != nil && !withoutThumb {
 		blob, err := m.unfurlThumb(ctx, target, uri)
 		if err != nil {
 			return nil, err
@@ -614,4 +682,74 @@ func isImageAttachment(link *ap.Link) bool {
 		}
 	}
 	return false
+}
+
+// heldEmbedImages returns the images of the stored post record's images
+// embed, or nil when the record is gone or has none. Any other read error is
+// returned: without the held images a failed attachment fetch would let the
+// thumbnail in under a CID no withhold covers, so the post is retried.
+func (m *Materializer) heldEmbedImages(ctx context.Context, did, collection, rkey string) ([]any, error) {
+	stored, _, err := m.repos.GetRecord(ctx, did, collection, rkey)
+	if errors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("materialize: read post %s/%s/%s for media carry-forward: %w", did, collection, rkey, err)
+	}
+	embed, ok := stored["embed"].(map[string]any)
+	if !ok || embed["$type"] != "social.coves.embed.images" {
+		return nil, nil
+	}
+	images, _ := embed["images"].([]any)
+	return images, nil
+}
+
+// heldImagesWithAlt copies the held entries that carry an image blob, each
+// with its stored alt, up to the lexicon's 8 images.
+func heldImagesWithAlt(held []any) []any {
+	var images []any
+	for _, entry := range held {
+		if len(images) >= 8 {
+			break // lexicon maxLength
+		}
+		image := heldImage(entry)
+		if image == nil {
+			continue
+		}
+		if alt, ok := entry.(map[string]any)["alt"]; ok {
+			image["alt"] = alt
+		}
+		images = append(images, image)
+	}
+	return images
+}
+
+// heldImage copies one stored images#image entry without its alt, which the
+// caller sets from the current attachment. It returns nil for an entry with
+// no image blob.
+func heldImage(entry any) map[string]any {
+	stored, ok := entry.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if _, ok := stored["image"]; !ok {
+		return nil
+	}
+	image := make(map[string]any, len(stored))
+	for key, value := range stored {
+		if key != "alt" {
+			image[key] = value
+		}
+	}
+	return image
+}
+
+// isTransientFetchFailure reports whether err is a media fetch failure that
+// leaves the media probably still there: any error from fetchMedia other
+// than a removal at origin, such as a timeout, a 5xx, a dial failure or a
+// transcode skipped before it looked at the media. A removal at origin
+// (IsNotFound for 404/401/403, IsTombstoned for 410) and no error at all
+// (media omitted as unusable) are not.
+func isTransientFetchFailure(err error) bool {
+	return err != nil && !errors.IsNotFound(err) && !errors.IsTombstoned(err)
 }

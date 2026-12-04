@@ -58,9 +58,10 @@ type mediaTarget struct {
 // because no lexicon slot accepts it. A still image over the slot's size
 // cap is shrunk and re-encoded until it fits (see media.FitStill). Problems
 // with the media itself (unreachable at origin, over the download budget,
-// animated and oversize, wrong content type, failed transcode or fit)
-// log a reason and return (nil, nil) so the caller omits the image rather
-// than dropping the record. A byte-store failure is not about the media: it
+// animated and oversize, wrong content type, failed transcode or fit), and
+// a transcode or fit skipped by a busy decoder or an ended context, log a
+// reason and return (nil, nil) so the caller omits the image rather than
+// dropping the record. A byte-store failure is not about the media: it
 // returns an error satisfying errors.IsBlobStoreUnavailable, and the caller
 // fails the materialization so the work is retried with its image.
 func (m *Materializer) fetchBlob(ctx context.Context, target mediaTarget, url string, slot blobSlot) (*atdata.Blob, error) {
@@ -77,9 +78,13 @@ func (m *Materializer) fetchBlob(ctx context.Context, target mediaTarget, url st
 // IsTombstoned for 410 — the image is gone at the source) from a transient
 // failure (timeout/5xx/dial — the image is probably still there).
 // Unusable-media outcomes (wrong content type, oversize media that cannot be
-// fitted, failed AVIF transcode — including a busy decoder) return
-// (nil, nil), meaning no removal signal: a post image is omitted this pass,
-// and profile media carries the stored blob forward. A byte-store failure
+// fitted, failed AVIF transcode) return (nil, nil), meaning no removal
+// signal: a post image is omitted this pass, and profile media carries the
+// stored blob forward. A transcode or fit skipped because the decoder was
+// busy or the context ended returns an error wrapping media.ErrDecoderBusy
+// or the context's error, which is neither IsNotFound nor IsTombstoned: a
+// transient failure, so a held post image and profile media are carried
+// forward. A byte-store failure
 // returns an error satisfying errors.IsBlobStoreUnavailable, which callers
 // check before any origin classification. A store refused by a blob withhold
 // returns the computed ref with a nil error: the record keeps the ref, no
@@ -110,7 +115,9 @@ func (m *Materializer) fetchMedia(ctx context.Context, target mediaTarget, url s
 // before the slot's type check, so an oversized still GIF reaches a slot
 // that does not take GIF as JPEG or PNG; media under the store cap is
 // stored as served. With target.onlyCIDs set, media whose final bytes have a
-// CID outside it is not stored and yields no blob.
+// CID outside it is not stored and yields no blob. A transcode or fit that
+// never looked at the media (busy decoder, ended storeCtx) returns an error
+// wrapping the cause; media that is itself unusable returns (nil, nil, nil).
 func (m *Materializer) fetchAndStoreMedia(fetchCtx, storeCtx context.Context, target mediaTarget, url string, slot blobSlot) (*atdata.Blob, []byte, error) {
 	if url == "" {
 		return nil, nil, nil
@@ -129,11 +136,12 @@ func (m *Materializer) fetchAndStoreMedia(fetchCtx, storeCtx context.Context, ta
 		data, mimeType, err = media.TranscodeAVIF(storeCtx, data, storeCap)
 		if err != nil {
 			// A busy decoder or a cancelled ingest says nothing about the
-			// media, so it is logged apart from bad media.
+			// media, so it is logged apart from bad media and returned as an
+			// error: a re-materialized post keeps its held image.
 			if reason := transcodeSkipReason(err); reason != "" {
 				m.logger.Warn("media transcode skipped; omitting image",
 					"slot", slot.name, "url", url, "reason", reason, "error", err)
-				return nil, nil, nil
+				return nil, nil, fmt.Errorf("materialize: transcode %s from %s skipped (%s): %w", slot.name, url, reason, err)
 			}
 			m.logger.Warn("media transcode failed; omitting image",
 				"slot", slot.name, "url", url, "error", err)
@@ -146,7 +154,7 @@ func (m *Materializer) fetchAndStoreMedia(fetchCtx, storeCtx context.Context, ta
 			if reason := transcodeSkipReason(err); reason != "" {
 				m.logger.Warn("media fit skipped; omitting image",
 					"slot", slot.name, "url", url, "reason", reason, "error", err)
-				return nil, nil, nil
+				return nil, nil, fmt.Errorf("materialize: fit %s from %s skipped (%s): %w", slot.name, url, reason, err)
 			}
 			m.logger.Warn("media over slot cap could not be fitted; omitting image",
 				"slot", slot.name, "url", url, "error", err)

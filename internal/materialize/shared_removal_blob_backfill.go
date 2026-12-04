@@ -198,7 +198,7 @@ func (m *Materializer) backfillSharedRemovalBlobPost(ctx context.Context, post s
 	for _, c := range post.missing {
 		onlyCIDs[c] = struct{}{}
 	}
-	if _, err := m.buildPostEmbed(ctx, page, mediaTarget{did: mapping.DID, onlyCIDs: onlyCIDs}); err != nil {
+	if _, err := m.buildPostEmbed(ctx, page, mediaTarget{did: mapping.DID, onlyCIDs: onlyCIDs}, nil); err != nil {
 		return false, false, fmt.Errorf("materialize: rebuild media of %s: %w", mapping.ATURI, err)
 	}
 	recovered, err = m.blobsStored(ctx, mapping.DID, post.missing)

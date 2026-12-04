@@ -603,8 +603,8 @@ func TestARemovedPostsImageIsServedUntilTheOtherPostInTheCommunityUsingItIsRemov
 //
 // GIVEN U's postv2 with one image in C, removed by C (the image withheld);
 // WHEN U's origin re-announces an edit of the post while the image's URL
-// answers 503, so the rebuilt record drops the image ref THEN the bytes stay
-// stored, the post's community-removal row stays active, and getBlob still
+// answers 503, so the rebuilt record keeps the image ref it holds THEN the
+// bytes stay stored, the post's community-removal row stays active, and getBlob still
 // refuses the image; WHEN C then restores the post THEN the row is lifted and
 // the image is served again.
 func TestARemovedPostRematerializedWhileItsImageOriginFailsKeepsTheImageRefused(t *testing.T) {
@@ -658,8 +658,8 @@ func TestARemovedPostRematerializedWhileItsImageOriginFailsKeepsTheImageRefused(
 		},
 	}))
 	h.drain()
-	require.Empty(t, recordBlobCIDs(t, h, postID),
-		"precondition: the failed image fetch dropped the image ref from the rebuilt record")
+	require.Equal(t, []string{imageCID}, recordBlobCIDs(t, h, postID),
+		"precondition: the rebuilt record keeps the image ref the failed fetch could not refresh")
 	require.Equal(t, materialize.RemovalCodeModeratorDiscretion, removalCode(t, h, ubCommunityCDID, postID),
 		"precondition: the removal still stands after the re-materialization")
 

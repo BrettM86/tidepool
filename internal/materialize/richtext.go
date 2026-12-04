@@ -224,7 +224,7 @@ func linkFeature(uri string) (map[string]any, bool) {
 // field clients treat as plaintext — so the result can be empty, and callers
 // must treat "" as no content. platform is the origin host's nodeinfo
 // platform label ("" when unknown); it selects the markdown dialect.
-func bridgedRichText(md, platform string, maxGraphemes, maxBytes int) (string, []any) {
+func bridgedRichText(md, platform string, maxGraphemes, maxBytes int) (string, []any, int) {
 	// Bound attacker-controlled parse work at the storage cap: the plaintext
 	// is truncated to maxBytes anyway, so parsing beyond the cap (plus slack)
 	// is pure waste. Cut on a rune boundary; truncateText re-caps precisely.
@@ -242,7 +242,7 @@ func bridgedRichText(md, platform string, maxGraphemes, maxBytes int) (string, [
 	}
 	plain, spans := richTextFromMarkdown(markdown, md)
 	if strings.TrimSpace(plain) == "" {
-		return truncateText(strings.TrimSpace(stripTags(md)), maxGraphemes, maxBytes), nil
+		return truncateText(strings.TrimSpace(stripTags(md)), maxGraphemes, maxBytes), nil, 0
 	}
 	truncated := truncateText(plain, maxGraphemes, maxBytes)
 	if truncated != plain {
@@ -265,19 +265,78 @@ func bridgedRichText(md, platform string, maxGraphemes, maxBytes int) (string, [
 		for kept > 0 && kept < len(truncated) && !utf8.RuneStart(truncated[kept]) {
 			kept--
 		}
-		clamped := make([]facetSpan, 0, len(spans))
-		for _, s := range spans {
-			if s.start >= kept {
-				continue
-			}
-			if s.end > kept {
-				s.end = kept
-			}
-			clamped = append(clamped, s)
-		}
-		spans = clamped
+		spans = clampSpans(spans, kept)
 	}
-	return truncated, finalizeFacets(spans)
+	// More distinct spoiler ranges than the facet cap: no selection can keep
+	// them all, and a spoiler's text stored without its facet is shown to
+	// every reader. Cut the text where the first spoiler that cannot fit
+	// begins, so everything left is covered by a kept spoiler facet.
+	dropped := 0
+	if cut, over := spoilerOverflowCut(spans); over {
+		before := countFacetRanges(spans)
+		truncated = strings.TrimRight(truncated[:cut], " \n\t")
+		spans = clampSpans(spans, len(truncated))
+		dropped = before - countFacetRanges(spans)
+	}
+	facets, capped := finalizeFacets(spans)
+	return truncated, facets, dropped + capped
+}
+
+// clampSpans drops the spans starting at or past kept and shortens the rest
+// to end there.
+func clampSpans(spans []facetSpan, kept int) []facetSpan {
+	clamped := make([]facetSpan, 0, len(spans))
+	for _, s := range spans {
+		if s.start >= kept {
+			continue
+		}
+		if s.end > kept {
+			s.end = kept
+		}
+		clamped = append(clamped, s)
+	}
+	return clamped
+}
+
+// isSpoilerFeature reports whether a facet feature is a spoiler.
+func isSpoilerFeature(feature map[string]any) bool {
+	return feature["$type"] == facetTypePrefix+"spoiler"
+}
+
+// spoilerOverflowCut returns the start of the first distinct spoiler range,
+// in facet order, that does not fit under maxFacets; over is false when every
+// spoiler range fits.
+func spoilerOverflowCut(spans []facetSpan) (cut int, over bool) {
+	seen := map[[2]int]bool{}
+	var ranges [][2]int
+	for _, s := range spans {
+		r := [2]int{s.start, s.end}
+		if s.start < s.end && isSpoilerFeature(s.feature) && !seen[r] {
+			seen[r] = true
+			ranges = append(ranges, r)
+		}
+	}
+	if len(ranges) <= maxFacets {
+		return 0, false
+	}
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i][0] != ranges[j][0] {
+			return ranges[i][0] < ranges[j][0]
+		}
+		return ranges[i][1] > ranges[j][1]
+	})
+	return ranges[maxFacets][0], true
+}
+
+// countFacetRanges returns how many facets the valid spans would group into.
+func countFacetRanges(spans []facetSpan) int {
+	seen := map[[2]int]bool{}
+	for _, s := range spans {
+		if s.start < s.end {
+			seen[[2]int{s.start, s.end}] = true
+		}
+	}
+	return len(seen)
 }
 
 // richTextFromMarkdown parses markdown and renders it to plaintext plus raw
@@ -902,9 +961,12 @@ func splitContainingQuotes(rendered string, spans []facetSpan) []facetSpan {
 // finalizeFacets produces the wire-form facet list: invalid spans dropped,
 // sorted by start (containing ranges before contained on ties), identical
 // ranges merged into one facet with stacked features, and both lexicon caps
-// applied keeping the earliest entries. Returns nil when nothing survives —
-// callers omit the record field entirely (nil-means-absent).
-func finalizeFacets(spans []facetSpan) []any {
+// applied. Over the facet cap, facets carrying a spoiler are kept first —
+// dropping one would show its hidden text — and the remaining slots go to the
+// earliest other facets; the output stays in start order. Returns the facets
+// (nil when nothing survives — callers omit the record field entirely,
+// nil-means-absent) and how many facets the facet cap dropped.
+func finalizeFacets(spans []facetSpan) ([]any, int) {
 	valid := make([]facetSpan, 0, len(spans))
 	for _, s := range spans {
 		if s.start < s.end {
@@ -912,7 +974,7 @@ func finalizeFacets(spans []facetSpan) []any {
 		}
 	}
 	if len(valid) == 0 {
-		return nil
+		return nil, 0
 	}
 	sort.SliceStable(valid, func(i, j int) bool {
 		if valid[i].start != valid[j].start {
@@ -922,9 +984,11 @@ func finalizeFacets(spans []facetSpan) []any {
 	})
 
 	var out []any
-	for i := 0; i < len(valid) && len(out) < maxFacets; {
+	var spoiler []bool
+	for i := 0; i < len(valid); {
 		j := i
 		var features []any
+		hasSpoiler := false
 		for ; j < len(valid) && valid[j].start == valid[i].start && valid[j].end == valid[i].end; j++ {
 			if len(features) >= maxFeaturesPerFacet {
 				continue
@@ -940,6 +1004,7 @@ func finalizeFacets(spans []facetSpan) []any {
 			}
 			if !duplicate {
 				features = append(features, valid[j].feature)
+				hasSpoiler = hasSpoiler || isSpoilerFeature(valid[j].feature)
 			}
 		}
 		out = append(out, map[string]any{
@@ -949,9 +1014,29 @@ func finalizeFacets(spans []facetSpan) []any {
 			},
 			"features": features,
 		})
+		spoiler = append(spoiler, hasSpoiler)
 		i = j
 	}
-	return out
+	if len(out) <= maxFacets {
+		return out, 0
+	}
+	keep := make([]bool, len(out))
+	slots := maxFacets
+	for _, wantSpoiler := range []bool{true, false} {
+		for k := range out {
+			if slots > 0 && spoiler[k] == wantSpoiler {
+				keep[k] = true
+				slots--
+			}
+		}
+	}
+	kept := make([]any, 0, maxFacets)
+	for k, facet := range out {
+		if keep[k] {
+			kept = append(kept, facet)
+		}
+	}
+	return kept, len(out) - len(kept)
 }
 
 // commonPrefixLen returns the length in bytes of the longest common prefix

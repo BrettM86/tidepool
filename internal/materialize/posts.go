@@ -371,7 +371,9 @@ func (m *Materializer) fillPostContent(page *ap.Object, platform string, record 
 		// bridgedRichText can reduce an HTML-only body to nothing once tags
 		// are stripped; a post is still valid without content (title/embed
 		// carry it), so the field is simply omitted.
-		if body, facets := bridgedRichText(content, platform, maximumContentGraphemes, maximumContentBytes); body != "" {
+		body, facets, dropped := bridgedRichText(content, platform, maximumContentGraphemes, maximumContentBytes)
+		m.logFacetCapDrop(page.ID, dropped, len(facets))
+		if body != "" {
 			record["content"] = body
 			if len(facets) > 0 {
 				record["facets"] = facets

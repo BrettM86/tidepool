@@ -25,8 +25,17 @@ if [ ! -f "$DST/MANIFEST.sha256" ]; then
   exit 1
 fi
 
+if command -v sha256sum >/dev/null 2>&1; then
+  sha=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  sha=(shasum -a 256)
+else
+  echo "error: no sha256 tool found (need sha256sum or shasum)" >&2
+  exit 1
+fi
+
 cd "$DST"
-if ! shasum -a 256 --check --quiet MANIFEST.sha256; then
+if ! "${sha[@]}" --check --quiet MANIFEST.sha256; then
   echo "error: vendored lexicons do not match MANIFEST.sha256 — run scripts/sync-lexicons.sh" >&2
   exit 1
 fi

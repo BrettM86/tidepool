@@ -20,6 +20,17 @@ if [ ! -d "$SRC" ]; then
   exit 1
 fi
 
+# Pick the sha256 tool before touching lexicons/, so a host without one
+# fails before the vendored tree and its manifest disagree.
+if command -v sha256sum >/dev/null 2>&1; then
+  sha=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  sha=(shasum -a 256)
+else
+  echo "error: no sha256 tool found (need sha256sum or shasum)" >&2
+  exit 1
+fi
+
 # Tidepool OWNS lexicons under social/coves/bridge/ (the vote-aggregate
 # side channel, task 07) — they do not exist in Coves and must survive a
 # re-sync.
@@ -58,6 +69,6 @@ cp "$SRC/com/atproto/repo/strongRef.json" "$DST/com/atproto/repo/strongRef.json"
 cp "$SRC/com/atproto/label/defs.json" "$DST/com/atproto/label/defs.json"
 
 # Refresh the manifest scripts/check-lexicons.sh verifies (CI drift guard).
-(cd "$DST" && find social com -name '*.json' | sort | xargs shasum -a 256 > MANIFEST.sha256)
+(cd "$DST" && find social com -name '*.json' | sort | xargs "${sha[@]}" > MANIFEST.sha256)
 
 echo "synced lexicons from $SRC to $DST"

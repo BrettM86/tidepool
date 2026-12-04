@@ -68,12 +68,13 @@ func TestGetVoteAggregates(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	postURI := bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	commentURI := bridgeSubject(t, objects, subjectComment, "3jzfcijpj2z3a")
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 3), voterCarol, subjectComment), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 3), voterCarol, subjectComment), testGroupIRI))
 
 	router := newXRPCRouter(t, database, 1000, 1000)
 	unknown := "at://" + testDID + "/" + testCollection + "/3jzzzzzzzzzza"
@@ -101,10 +102,11 @@ func TestGetVoteAggregatesCommaSeparated(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	postURI := bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	commentURI := bridgeSubject(t, objects, subjectComment, "3jzfcijpj2z3a")
 	ctx := context.Background()
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectComment), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectComment), testGroupIRI))
 
 	router := newXRPCRouter(t, database, 1000, 1000)
 	rec := get(t, router, "uris="+url.QueryEscape(postURI+","+commentURI))
@@ -118,8 +120,9 @@ func TestGetVoteAggregatesHundredURIBatch(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	postURI := bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	require.NoError(t, agg.ApplyVote(context.Background(),
-		like(activityID(t, 1), voterAlice, subjectPost), ""))
+		like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	router := newXRPCRouter(t, database, 1000, 1000)
 
 	// Exactly 100 uris (99 unknown + 1 real) is accepted.

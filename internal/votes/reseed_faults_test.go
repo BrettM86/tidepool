@@ -123,7 +123,10 @@ func TestDeliveredLikeNeverStrandsThePendingLedgerRow(t *testing.T) {
 		o.Votes = faulty
 	})
 	ctx := context.Background()
-	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), ""))
+	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), tpCommunityAP))
+	if up, _, _ := counts(t, l.db, tpSubject); up != 1 {
+		t.Fatalf("precondition: the live inbound up-vote must count, got upvotes=%d", up)
+	}
 
 	l.castVote(t, "3lztprev00001", directionDown)
 	deliverTolerating(t, l)
@@ -169,7 +172,10 @@ func TestDeliveredUndoNeverStrandsTheDeliveredLedgerRow(t *testing.T) {
 		o.Votes = faulty
 	})
 	ctx := context.Background()
-	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), ""))
+	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), tpCommunityAP))
+	if up, _, _ := counts(t, l.db, tpSubject); up != 1 {
+		t.Fatalf("precondition: the live inbound up-vote must count, got upvotes=%d", up)
+	}
 
 	// The vote is cast and delivered cleanly.
 	l.castVote(t, "3lztprev00001", directionDown)
@@ -218,7 +224,10 @@ func TestDeliveredUndoNeverStrandsTheDeliveredLedgerRow(t *testing.T) {
 func TestStaleClaimStillReachesTheLedger(t *testing.T) {
 	l := newLifecycle(t, 5)
 	ctx := context.Background()
-	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), ""))
+	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), tpCommunityAP))
+	if up, _, _ := counts(t, l.db, tpSubject); up != 1 {
+		t.Fatalf("precondition: the live inbound up-vote must count, got upvotes=%d", up)
+	}
 	l.castVote(t, "3lztprev00001", directionDown)
 
 	// While this worker is on the wire, another one re-claims the delivery:

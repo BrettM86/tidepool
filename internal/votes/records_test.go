@@ -300,13 +300,14 @@ func tableCount(t *testing.T, database *sql.DB, table string) int {
 // B1.
 func TestEligibleBridgedVoterLikeBecomesFeedVoteRecord(t *testing.T) {
 	w := newRecordsWorld(t, recordsBoth)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.eligibleVoter(t, voterAlice, aliceDID)
 
 	aliceLike := activityID(t, 1)
-	require.NoError(t, w.agg.ApplyVote(ctx, like(aliceLike, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(aliceLike, voterAlice, subjectPost), testGroupIRI))
 	// Bob has no bridged actor: his vote stays aggregate.
-	require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
 
 	records := w.voteRecords(t, aliceDID)
 	require.Len(t, records, 1, "alice's Like must be a feed.vote record in her repo")
@@ -432,6 +433,7 @@ func TestVotesThatStayAggregate(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newRecordsWorld(t, tc.opts)
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			tc.setup(t, w)
 			actorsBefore := tableCount(t, w.db, "bridged_actors")
@@ -439,7 +441,7 @@ func TestVotesThatStayAggregate(t *testing.T) {
 			seqBefore := latestSeq(t, w.db)
 
 			id := activityID(t, 1)
-			require.NoError(t, w.agg.ApplyVote(ctx, tc.vote(id, tc.voter, subjectPost), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, tc.vote(id, tc.voter, subjectPost), testGroupIRI))
 
 			assert.Equal(t, actorsBefore, tableCount(t, w.db, "bridged_actors"), "the vote path never mints")
 			assert.Equal(t, reposBefore, tableCount(t, w.db, "repo_state"), "the vote path never creates a repo")
@@ -472,17 +474,18 @@ func TestVotesThatStayAggregate(t *testing.T) {
 // B3.
 func TestRecordedVoteFlipIsOneCommit(t *testing.T) {
 	w := newRecordsWorld(t, recordsBoth)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.eligibleVoter(t, voterAlice, aliceDID)
 
 	likeID, dislikeID := activityID(t, 1), activityID(t, 2)
-	require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), testGroupIRI))
 	before := w.voteRecords(t, aliceDID)
 	require.Len(t, before, 1, "the Like must be recorded before the flip")
 	oldPath := voteCollection + "/" + before[0].Rkey
 	seq := latestSeq(t, w.db)
 
-	require.NoError(t, w.agg.ApplyVote(ctx, dislike(dislikeID, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, dislike(dislikeID, voterAlice, subjectPost), testGroupIRI))
 
 	after := w.voteRecords(t, aliceDID)
 	require.Len(t, after, 1)
@@ -520,18 +523,19 @@ func TestUndoOfRecordedLikeDeletesTheRecord(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newRecordsWorld(t, recordsBoth)
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			w.eligibleVoter(t, voterAlice, aliceDID)
 
 			likeID := activityID(t, 1)
-			require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), testGroupIRI))
 			require.Len(t, w.voteRecords(t, aliceDID), 1, "the Like must be recorded before the undo")
 
 			if tc.softDeleteSubject {
 				require.NoError(t, w.objects.SoftDelete(ctx, subjectPost))
 			}
 			// Lemmy's Undo reconstructs the inner Like with a fresh id.
-			require.NoError(t, w.agg.RetractVote(ctx, like(activityID(t, 99), voterAlice, subjectPost), ""))
+			require.NoError(t, w.agg.RetractVote(ctx, like(activityID(t, 99), voterAlice, subjectPost), testGroupIRI))
 
 			assert.Empty(t, w.voteRecords(t, aliceDID), "the undone vote's record must be deleted")
 			row := readVoteRow(t, w.db, likeID)
@@ -548,15 +552,16 @@ func TestUndoOfRecordedLikeDeletesTheRecord(t *testing.T) {
 // B5.
 func TestRedeliveredRecordedLikeCommitsNothing(t *testing.T) {
 	w := newRecordsWorld(t, recordsBoth)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.eligibleVoter(t, voterAlice, aliceDID)
 
 	id := activityID(t, 1)
-	require.NoError(t, w.agg.ApplyVote(ctx, like(id, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(id, voterAlice, subjectPost), testGroupIRI))
 	require.Len(t, w.voteRecords(t, aliceDID), 1, "the first delivery must be recorded")
 	commits := firehoseEvents(t, w.db, aliceDID)
 
-	require.NoError(t, w.agg.ApplyVote(ctx, like(id, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(id, voterAlice, subjectPost), testGroupIRI))
 
 	assert.Len(t, w.voteRecords(t, aliceDID), 1)
 	assert.Equal(t, commits, firehoseEvents(t, w.db, aliceDID), "re-delivery commits nothing")
@@ -566,11 +571,12 @@ func TestRedeliveredRecordedLikeCommitsNothing(t *testing.T) {
 // B6.
 func TestSeedNetsRecordedVotesOutOfTheBaseline(t *testing.T) {
 	w := newRecordsWorld(t, recordsBoth)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.eligibleVoter(t, voterAlice, aliceDID)
 
-	require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
 
 	// The API total 5 contains both live Likes: alice's is a record (Coves
 	// counts it natively), bob's is live aggregate.
@@ -646,13 +652,14 @@ func TestAnnouncedUndoOfARecordedVoteOnADeletedSubject(t *testing.T) {
 // deletes the recorded vote's record inline.
 func TestUndoNamingTheOriginalVoteIDDeletesTheRecord(t *testing.T) {
 	w := newRecordsWorld(t, recordsBoth)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.eligibleVoter(t, voterAlice, aliceDID)
 	likeID := activityID(t, 1)
-	require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), testGroupIRI))
 	require.Len(t, w.voteRecords(t, aliceDID), 1, "the Like must be recorded before the undo")
 
-	require.NoError(t, w.agg.RetractVote(ctx, like(likeID, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.RetractVote(ctx, like(likeID, voterAlice, subjectPost), testGroupIRI))
 
 	assert.Empty(t, w.voteRecords(t, aliceDID), "the undone vote's record is deleted without a sweep")
 	row := readVoteRow(t, w.db, likeID)

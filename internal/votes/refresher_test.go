@@ -83,10 +83,11 @@ func TestRefresherEmitsDueRowOnce(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterBob, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
 
 	emitter := &fakeEmitter{}
 	r := testRefresher(t, database, emitter)
@@ -116,16 +117,17 @@ func TestRefresherConcurrentUpdateRedirties(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	emitter := &fakeEmitter{}
 	r := testRefresher(t, database, emitter)
 	r.Sweep(ctx)
 	require.Len(t, emitter.snapshot(), 1)
 
 	// A new vote lands (updated_at moves past the watermark).
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
 	r.Sweep(ctx)
 
 	calls := emitter.snapshot()
@@ -147,9 +149,10 @@ func TestRefresherGuardedAdvanceKeepsMidSweepVoteDue(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	before, _, found := aggregateTimes(t, database, subjectPost)
 	require.True(t, found)
 
@@ -160,7 +163,7 @@ func TestRefresherGuardedAdvanceKeepsMidSweepVoteDue(t *testing.T) {
 		// emit would inject again.
 		if !injected {
 			injected = true
-			require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), ""))
+			require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
 		}
 		return true, nil
 	}}
@@ -189,9 +192,10 @@ func TestRefresherUnchangedCountsAdvancesWithoutCommit(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 
 	emitter := &fakeEmitter{fn: func(_ *store.APObjectMapping, _, _ int) (bool, error) {
 		return false, nil // NoOp: no commit happened
@@ -214,9 +218,10 @@ func TestRefresherDeletedMappingSkippedAndAdvanced(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	require.NoError(t, objects.SoftDelete(ctx, subjectPost))
 
 	emitter := &fakeEmitter{}
@@ -257,9 +262,10 @@ func TestRefresherTransientErrorLeavesDirty(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 
 	fail := true
 	emitter := &fakeEmitter{fn: func(_ *store.APObjectMapping, _, _ int) (bool, error) {
@@ -289,9 +295,10 @@ func TestRefresherTombstonedRepoAdvances(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 
 	emitter := &fakeEmitter{fn: func(_ *store.APObjectMapping, _, _ int) (bool, error) {
 		return false, errors.NewTombstonedError("repo", subjectPost)
@@ -312,9 +319,10 @@ func TestRefresherRecordGoneDuringEmitAdvances(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 
 	emitter := &fakeEmitter{fn: func(_ *store.APObjectMapping, _, _ int) (bool, error) {
 		return false, errors.ErrRecordGone
@@ -335,15 +343,17 @@ func TestRefresherPlainNotFoundStaysTransient(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 
 	emitter := &fakeEmitter{fn: func(_ *store.APObjectMapping, _, _ int) (bool, error) {
 		return false, errors.NewNotFoundError("signing_key", subjectPost)
 	}}
 	r := testRefresher(t, database, emitter)
 	r.Sweep(ctx)
+	require.Len(t, emitter.snapshot(), 1, "precondition: the dirty subject was swept and emitted")
 
 	_, emitted, _ := aggregateTimes(t, database, subjectPost)
 	assert.False(t, emitted.Valid, "a non-record-gone NotFound must leave the row dirty for retry")
@@ -356,9 +366,10 @@ func TestRefresherValidationErrorAdvances(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 
 	emitter := &fakeEmitter{fn: func(_ *store.APObjectMapping, _, _ int) (bool, error) {
 		return false, errors.NewValidationError("record", "fails lexicon validation")
@@ -405,7 +416,8 @@ func TestRefresherBatchBounded(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		subject := subjectPost + "/" + string(rune('a'+i))
 		bridgeSubject(t, objects, subject, "3jzfcijpj2z2"+string(rune('a'+i)))
-		require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, i), voterAlice, subject), ""))
+		followCommunity(t, database, testGroupIRI, testDID)
+		require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, i), voterAlice, subject), testGroupIRI))
 	}
 
 	emitter := &fakeEmitter{}
@@ -436,9 +448,10 @@ func TestRefreshSubjectEmitsOnlyADueSubject(t *testing.T) {
 			database := testDB(t)
 			agg, objects := testAggregator(t, database)
 			bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+			followCommunity(t, database, testGroupIRI, testDID)
 			ctx := context.Background()
-			require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-			require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterBob, subjectPost), ""))
+			require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+			require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
 			emitter := &fakeEmitter{}
 			r := testRefresher(t, database, emitter)
 			if tc.alreadyEmitted {
@@ -474,16 +487,17 @@ func TestRefresherSweepEmitsCountsCurrentAtEachEmit(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, subjectRKey)
+	followCommunity(t, database, testGroupIRI, testDID)
 	bridgeSubject(t, objects, subjectPostB, subjectRKeyB)
 	ctx := context.Background()
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterAlice, subjectPostB), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterAlice, subjectPostB), testGroupIRI))
 
 	injected := false
 	emitter := &fakeEmitter{fn: func(mapping *store.APObjectMapping, _, _ int) (bool, error) {
 		if mapping.APID == subjectPost && !injected {
 			injected = true
-			require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 3), voterBob, subjectPostB), ""))
+			require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 3), voterBob, subjectPostB), testGroupIRI))
 		}
 		return true, nil
 	}}
@@ -504,8 +518,9 @@ func TestRefreshSubjectReportsAValidationFailure(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, subjectRKey)
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	emitter := &fakeEmitter{fn: func(*store.APObjectMapping, int, int) (bool, error) {
 		return false, errors.NewValidationError("record", "fails lexicon validation")
 	}}
@@ -523,8 +538,9 @@ func TestRefreshSubjectReportsATransientEmitFailure(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, subjectRKey)
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	emitter := &fakeEmitter{fn: func(*store.APObjectMapping, int, int) (bool, error) {
 		return false, fmt.Errorf("db connection reset")
 	}}

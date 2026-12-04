@@ -24,11 +24,12 @@ func TestApplyVoteCountsDistinctVoters(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 3), voterCarol, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 3), voterCarol, subjectPost), testGroupIRI))
 
 	up, down, found := counts(t, database, subjectPost)
 	require.True(t, found)
@@ -40,20 +41,21 @@ func TestApplyVoteFlipCountsLatestState(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
 	// Alice upvotes, then flips to a downvote WITHOUT an Undo in between
 	// (implementations differ; the count must reflect her latest state).
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterAlice, subjectPost), testGroupIRI))
 
 	up, down, _ := counts(t, database, subjectPost)
 	assert.Equal(t, 0, up, "the flipped-away upvote must not linger")
 	assert.Equal(t, 1, down)
 
 	// The Lemmy-style flip (Undo{Dislike} then Like) nets out too.
-	require.NoError(t, agg.RetractVote(ctx, dislike(activityID(t, 2), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 3), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.RetractVote(ctx, dislike(activityID(t, 2), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 3), voterAlice, subjectPost), testGroupIRI))
 
 	up, down, _ = counts(t, database, subjectPost)
 	assert.Equal(t, 1, up)
@@ -64,10 +66,11 @@ func TestRetractVoteDecrements(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 
 	up, down, found := counts(t, database, subjectPost)
 	require.True(t, found)
@@ -75,7 +78,7 @@ func TestRetractVoteDecrements(t *testing.T) {
 	assert.Equal(t, 0, down)
 
 	// Redelivered undo: still zero, still no error.
-	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	up, down, _ = counts(t, database, subjectPost)
 	assert.Equal(t, 0, up)
 	assert.Equal(t, 0, down)
@@ -85,18 +88,19 @@ func TestDuplicateActivityIDIsNoOp(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
 	dup := like(activityID(t, 1), voterAlice, subjectPost)
-	require.NoError(t, agg.ApplyVote(ctx, dup, ""))
-	require.NoError(t, agg.ApplyVote(ctx, dup, ""))
+	require.NoError(t, agg.ApplyVote(ctx, dup, testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, dup, testGroupIRI))
 
 	up, down, _ := counts(t, database, subjectPost)
 	assert.Equal(t, 1, up, "a re-delivered vote must not double-count")
 	assert.Equal(t, 0, down)
 
 	// Even a forged reuse of the id (different voter) changes nothing.
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterBob, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterBob, subjectPost), testGroupIRI))
 	up, _, _ = counts(t, database, subjectPost)
 	assert.Equal(t, 1, up)
 }
@@ -105,15 +109,16 @@ func TestUndoBeforeLikeIsNoOp(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
 	// The undo of a vote the bridge never saw must not error or go negative.
-	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	_, _, found := counts(t, database, subjectPost)
 	assert.False(t, found, "an unactionable undo must not create an aggregate")
 
 	// The (out-of-order) like still lands afterwards.
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	up, down, _ := counts(t, database, subjectPost)
 	assert.Equal(t, 1, up)
 	assert.Equal(t, 0, down)
@@ -123,6 +128,7 @@ func TestReplayedUndoDoesNotRetractReLike(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
 	// Like(A), Undo(A), re-Like(B), then Undo(A) REPLAYED (a fresh Announce
@@ -130,10 +136,10 @@ func TestReplayedUndoDoesNotRetractReLike(t *testing.T) {
 	// long since undone — and never B, which merely shares
 	// (voter, subject, direction).
 	likeA := like(activityID(t, 1), voterAlice, subjectPost)
-	require.NoError(t, agg.ApplyVote(ctx, likeA, ""))
-	require.NoError(t, agg.RetractVote(ctx, likeA, ""))
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.RetractVote(ctx, likeA, ""))
+	require.NoError(t, agg.ApplyVote(ctx, likeA, testGroupIRI))
+	require.NoError(t, agg.RetractVote(ctx, likeA, testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.RetractVote(ctx, likeA, testGroupIRI))
 
 	up, down, _ := counts(t, database, subjectPost)
 	assert.Equal(t, 1, up, "the replayed undo of A must not retract the newer like B")
@@ -151,12 +157,13 @@ func TestLemmyClearAfterFlipRetractsLiveVote(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
 	// Like → flip (announced Dislike, no Undo) → clear (Undo{Like} with a fresh id).
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 3), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 3), voterAlice, subjectPost), testGroupIRI))
 
 	up, down, found := counts(t, database, subjectPost)
 	require.True(t, found)
@@ -170,10 +177,11 @@ func TestIDLessUndoRetractsLiveVote(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.RetractVote(ctx, like("", voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.RetractVote(ctx, like("", voterAlice, subjectPost), testGroupIRI))
 
 	up, down, found := counts(t, database, subjectPost)
 	require.True(t, found)
@@ -188,10 +196,11 @@ func TestUndoByOtherVoterRetractsNothing(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 2), voterBob, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
 
 	up, down, _ := counts(t, database, subjectPost)
 	assert.Equal(t, 1, up, "bob's undo must not retract alice's live vote")
@@ -202,14 +211,15 @@ func TestDuplicateActivityIDOnAnotherSubjectMintsNoAggregate(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	bridgeSubject(t, objects, subjectComment, "3jzfcijpj2z3a")
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	// The same activity id aimed at a DIFFERENT bridged subject is a dedupe
 	// no-op that must not mint a spurious 0/0 aggregate row — the XRPC
 	// contract omits never-voted uris.
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectComment), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectComment), testGroupIRI))
 
 	_, _, found := counts(t, database, subjectComment)
 	assert.False(t, found, "a deduped vote must not create an aggregate for its claimed subject")
@@ -222,11 +232,12 @@ func TestReLikeAfterUndoCounts(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterAlice, subjectPost), testGroupIRI))
 
 	up, down, _ := counts(t, database, subjectPost)
 	assert.Equal(t, 1, up)
@@ -236,11 +247,14 @@ func TestReLikeAfterUndoCounts(t *testing.T) {
 func TestVoteOnUnbridgedSubjectDropped(t *testing.T) {
 	database := testDB(t)
 	agg, _ := testAggregator(t, database)
+	// The announcing community is followed, so only the missing subject
+	// mapping can drop the vote.
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
 	// No ap_objects mapping exists: the vote is dropped, not retried.
 	require.NoError(t, agg.ApplyVote(ctx,
-		like(activityID(t, 1), voterAlice, "https://lemmy.world/post/999"), ""))
+		like(activityID(t, 1), voterAlice, "https://lemmy.world/post/999"), testGroupIRI))
 
 	_, _, found := counts(t, database, "https://lemmy.world/post/999")
 	assert.False(t, found)
@@ -253,10 +267,11 @@ func TestVoteOnDeletedSubjectDropped(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 	require.NoError(t, objects.SoftDelete(ctx, subjectPost))
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	_, _, found := counts(t, database, subjectPost)
 	assert.False(t, found, "votes on tombstoned content must not resurrect state")
 }
@@ -265,12 +280,13 @@ func TestVotesAreKeyedPerSubject(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	bridgeSubject(t, objects, subjectComment, "3jzfcijpj2z3a")
 	ctx := context.Background()
 
 	// The same voter holds independent votes on different subjects.
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterAlice, subjectComment), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterAlice, subjectComment), testGroupIRI))
 
 	up, down, _ := counts(t, database, subjectPost)
 	assert.Equal(t, 1, up)
@@ -284,23 +300,24 @@ func TestMalformedVotesAreDroppedNotRetried(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
 	// The LOOP contract: nil/bare refs must be no-ops, never errors (an
 	// error would wedge the community's ordering key on retries).
-	require.NoError(t, agg.ApplyVote(ctx, nil, ""))
-	require.NoError(t, agg.ApplyVote(ctx, &ap.Object{Type: ap.TypeLike}, ""))
+	require.NoError(t, agg.ApplyVote(ctx, nil, testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, &ap.Object{Type: ap.TypeLike}, testGroupIRI))
 	require.NoError(t, agg.ApplyVote(ctx,
-		&ap.Object{ID: activityID(t, 1), Type: ap.TypeLike, Object: &ap.Object{ID: subjectPost}}, ""))
+		&ap.Object{ID: activityID(t, 1), Type: ap.TypeLike, Object: &ap.Object{ID: subjectPost}}, testGroupIRI))
 	require.NoError(t, agg.ApplyVote(ctx, // no activity id
-		&ap.Object{Type: ap.TypeLike, Actor: &ap.Object{ID: voterAlice}, Object: &ap.Object{ID: subjectPost}}, ""))
+		&ap.Object{Type: ap.TypeLike, Actor: &ap.Object{ID: voterAlice}, Object: &ap.Object{ID: subjectPost}}, testGroupIRI))
 	require.NoError(t, agg.ApplyVote(ctx, // not a vote type
-		vote(ap.TypeAnnounce, activityID(t, 2), voterAlice, subjectPost), ""))
+		vote(ap.TypeAnnounce, activityID(t, 2), voterAlice, subjectPost), testGroupIRI))
 
-	require.NoError(t, agg.RetractVote(ctx, nil, ""))
-	require.NoError(t, agg.RetractVote(ctx, &ap.Object{Type: ap.TypeLike}, ""))
+	require.NoError(t, agg.RetractVote(ctx, nil, testGroupIRI))
+	require.NoError(t, agg.RetractVote(ctx, &ap.Object{Type: ap.TypeLike}, testGroupIRI))
 	require.NoError(t, agg.RetractVote(ctx,
-		&ap.Object{ID: activityID(t, 3), Type: ap.TypeLike, Actor: &ap.Object{ID: voterAlice}}, ""))
+		&ap.Object{ID: activityID(t, 3), Type: ap.TypeLike, Actor: &ap.Object{ID: voterAlice}}, testGroupIRI))
 
 	var events int
 	require.NoError(t, database.QueryRow(`SELECT COUNT(*) FROM vote_events`).Scan(&events))
@@ -311,6 +328,7 @@ func TestSeedAggregates(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	atURI := bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
 	require.NoError(t, agg.SeedAggregates(ctx, subjectPost, 40, 3))
@@ -320,7 +338,7 @@ func TestSeedAggregates(t *testing.T) {
 	assert.Equal(t, 3, down)
 
 	// Live votes stack on top of the baseline.
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	up, down, _ = counts(t, database, subjectPost)
 	assert.Equal(t, 41, up)
 	assert.Equal(t, 3, down)
@@ -345,13 +363,14 @@ func TestSeedAggregatesBeforeLiveVotesFoldsThem(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
 	// A live vote lands BEFORE the seed (announce raced the backfill): the
 	// seed must not clobber the live row — and must not count it twice
 	// either. Lemmy counted Alice's vote before announcing it, so the
 	// fetched total (10 up) already includes her.
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	require.NoError(t, agg.SeedAggregates(ctx, subjectPost, 10, 1))
 
 	up, down, _ := counts(t, database, subjectPost)
@@ -361,7 +380,7 @@ func TestSeedAggregatesBeforeLiveVotesFoldsThem(t *testing.T) {
 	// Alice clears her vote: the live row is undone, and her upvote must
 	// leave the served totals exactly once (it is no longer subtracted from
 	// the baseline once it is not live).
-	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	up, down, _ = counts(t, database, subjectPost)
 	assert.Equal(t, 9, up)
 	assert.Equal(t, 1, down)
@@ -377,6 +396,7 @@ func TestReseedDoesNotDoubleCountLiveVotes(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
 	// Initial backfill: the post has 10 up / 0 down of pre-subscribe history.
@@ -384,9 +404,9 @@ func TestReseedDoesNotDoubleCountLiveVotes(t *testing.T) {
 
 	// Live federation since: two upvotes and a downvote. Lemmy's own counts
 	// are now 12 up / 1 down.
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 3), voterCarol, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 3), voterCarol, subjectPost), testGroupIRI))
 	up, down, _ := counts(t, database, subjectPost)
 	require.Equal(t, 12, up)
 	require.Equal(t, 1, down)
@@ -416,6 +436,7 @@ func TestReseedHealsBaselineVoterDrift(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
 	// Alice's pre-subscribe upvote is part of the 10/0 baseline.
@@ -423,7 +444,7 @@ func TestReseedHealsBaselineVoterDrift(t *testing.T) {
 
 	// She flips: an announced Dislike (Announce{Dislike}), no Undo. Known drift — her baseline upvote
 	// lingers next to the live downvote (Lemmy's truth is 9/1).
-	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	up, down, _ := counts(t, database, subjectPost)
 	require.Equal(t, 10, up)
 	require.Equal(t, 1, down)
@@ -443,10 +464,11 @@ func TestSeedAggregatesClampsBaselineAtZero(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
 	require.NoError(t, agg.SeedAggregates(ctx, subjectPost, 1, 0))
 
 	up, down, _ := counts(t, database, subjectPost)
@@ -566,17 +588,71 @@ func TestAnnouncedCommentVoteBindsThreadRootCommunity(t *testing.T) {
 func TestAnnouncedRetractCrossCommunityDropped(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
-	followCommunity(t, database, testGroupIRI, otherCommunityDID)
+	followCommunity(t, database, testGroupIRI, testDID)
+	followCommunity(t, database, otherGroupIRI, otherCommunityDID)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a") // repo DID: testDID
 	ctx := context.Background()
 
-	// The vote lands bare (no announcer binding), then a DIFFERENT community
-	// announces the undo: it must not deflate the score.
+	// The vote lands through the post's own community, then a DIFFERENT
+	// community announces the undo: it must not deflate the score.
 	likeA := like(activityID(t, 1), voterAlice, subjectPost)
-	require.NoError(t, agg.ApplyVote(ctx, likeA, ""))
-	require.NoError(t, agg.RetractVote(ctx, likeA, testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, likeA, testGroupIRI))
+	require.NoError(t, agg.RetractVote(ctx, likeA, otherGroupIRI))
 
 	up, down, _ := counts(t, database, subjectPost)
 	assert.Equal(t, 1, up, "a cross-community announced undo must not retract the vote")
 	assert.Equal(t, 0, down)
+}
+
+// TestEmptyCommunityVoteIsDropped: a vote or an undo with no announcing
+// community ("") cannot be bound to the subject's community, so it is dropped
+// like any other unbound vote — it never counts and never retracts. The
+// subject here belongs to the followed test community, so only the empty
+// community stands between the vote and the count.
+func TestEmptyCommunityVoteIsDropped(t *testing.T) {
+	tests := []struct {
+		name string
+		// liveFirst applies alice's Like through testGroupIRI before the
+		// empty-community call.
+		liveFirst bool
+		call      func(agg *Aggregator, ctx context.Context, vote *ap.Object) error
+		// wantRows, wantLive: alice's vote_events rows (all, and not undone).
+		wantRows, wantLive int
+		wantFound          bool
+		wantUp, wantDown   int
+	}{
+		{name: "apply with no community counts nothing",
+			call: func(agg *Aggregator, ctx context.Context, vote *ap.Object) error {
+				return agg.ApplyVote(ctx, vote, "")
+			},
+			wantRows: 0, wantLive: 0, wantFound: false, wantUp: 0, wantDown: 0},
+		{name: "retract with no community retracts nothing",
+			liveFirst: true,
+			call: func(agg *Aggregator, ctx context.Context, vote *ap.Object) error {
+				return agg.RetractVote(ctx, vote, "")
+			},
+			wantRows: 1, wantLive: 1, wantFound: true, wantUp: 1, wantDown: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			database := testDB(t)
+			agg, objects := testAggregator(t, database)
+			followCommunity(t, database, testGroupIRI, testDID)
+			bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a") // repo DID: testDID
+			ctx := context.Background()
+
+			likeA := like(activityID(t, 1), voterAlice, subjectPost)
+			if tc.liveFirst {
+				require.NoError(t, agg.ApplyVote(ctx, likeA, testGroupIRI))
+			}
+			require.NoError(t, tc.call(agg, ctx, likeA), "an unbound vote is dropped, not an error")
+
+			assert.Equal(t, tc.wantRows, allVotes(t, database, voterAlice), "alice's vote_events rows")
+			assert.Equal(t, tc.wantLive, liveVotes(t, database, voterAlice), "alice's live vote_events rows")
+			up, down, found := counts(t, database, subjectPost)
+			assert.Equal(t, tc.wantFound, found, "vote_aggregates row for the subject")
+			assert.Equal(t, tc.wantUp, up)
+			assert.Equal(t, tc.wantDown, down)
+		})
+	}
 }

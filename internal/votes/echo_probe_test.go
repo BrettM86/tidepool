@@ -133,10 +133,11 @@ func TestOurOwnPersonasNeverEnterVoteEvents(t *testing.T) {
 	agg := probeAggregator(t, database, store.NewAPActors(database))
 	ctx := context.Background()
 	bridgeSubject(t, objects, subjectPost, "3lzprobe000001")
+	followCommunity(t, database, testGroupIRI, testDID)
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), personaActor, subjectPost), ""),
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), personaActor, subjectPost), testGroupIRI),
 		"an echoed vote is dropped, not an error: there is nothing to retry")
-	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), personaActor, subjectPost), ""),
+	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), personaActor, subjectPost), testGroupIRI),
 		"the same holds for a Dislike — direction is not what makes it ours")
 
 	assert.Equal(t, 0, allVotes(t, database, personaActor),
@@ -148,7 +149,7 @@ func TestOurOwnPersonasNeverEnterVoteEvents(t *testing.T) {
 
 	// Control: the very same shape from a genuine Lemmy human IS counted, so
 	// the assertions above cannot pass because the subject is unvotable.
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 3), mirroredVoter, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 3), mirroredVoter, subjectPost), testGroupIRI))
 	up, down, found := counts(t, database, subjectPost)
 	require.True(t, found, "a genuine vote must still create the aggregate")
 	assert.Equal(t, 1, up)
@@ -169,10 +170,11 @@ func TestSuppressionCoversLikeAndUndoSymmetrically(t *testing.T) {
 	agg := probeAggregator(t, database, store.NewAPActors(database))
 	ctx := context.Background()
 	bridgeSubject(t, objects, subjectPost, "3lzprobe000002")
+	followCommunity(t, database, testGroupIRI, testDID)
 
 	// A genuine human's upvote establishes the subject's aggregate row (which
 	// RetractVote locks — without it every retraction is a vacuous no-op).
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), mirroredVoter, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), mirroredVoter, subjectPost), testGroupIRI))
 
 	// The persona's pre-existing live DISLIKE. Direction matters: Lemmy's
 	// reconstructed Undo is typed Like, so a probe keyed on the inner type or
@@ -188,7 +190,7 @@ func TestSuppressionCoversLikeAndUndoSymmetrically(t *testing.T) {
 
 	// (a) Like direction: an echoed re-vote must not insert, and must not
 	//     supersede the row that is already there.
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), personaActor, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), personaActor, subjectPost), testGroupIRI))
 	assert.Equal(t, 1, liveVotes(t, database, personaActor),
 		"an echoed Like must neither add a row nor supersede the persona's existing one")
 	up, down, _ := counts(t, database, subjectPost)
@@ -200,7 +202,7 @@ func TestSuppressionCoversLikeAndUndoSymmetrically(t *testing.T) {
 	//     is a Dislike. This is precisely what an id-keyed probe misses.
 	reconstructed := vote("Like", "https://lemmy.world/activities/like/regenerated-9f2c",
 		personaActor, subjectPost)
-	require.NoError(t, agg.RetractVote(ctx, reconstructed, ""))
+	require.NoError(t, agg.RetractVote(ctx, reconstructed, testGroupIRI))
 	assert.Equal(t, 1, liveVotes(t, database, personaActor),
 		"an echoed Undo must retract NOTHING: suppression that covers Like but not Undo "+
 			"retracts a vote our own suppression stopped us from ever recording")
@@ -211,7 +213,7 @@ func TestSuppressionCoversLikeAndUndoSymmetrically(t *testing.T) {
 	// Control: the identical reconstructed shape from the genuine human DOES
 	// retract — the fallback path is alive, and only the voter decides.
 	require.NoError(t, agg.RetractVote(ctx,
-		vote("Like", "https://lemmy.world/activities/like/regenerated-aaaa", mirroredVoter, subjectPost), ""))
+		vote("Like", "https://lemmy.world/activities/like/regenerated-aaaa", mirroredVoter, subjectPost), testGroupIRI))
 	assert.Equal(t, 0, liveVotes(t, database, mirroredVoter),
 		"a genuine Undo still retracts through the reconstructed-id fallback")
 	up, _, _ = counts(t, database, subjectPost)
@@ -263,7 +265,7 @@ func TestVoterProbeFailureIsRetryable(t *testing.T) {
 		failingProbeActors{APActors: store.NewAPActors(database), err: boom})
 	ctx := context.Background()
 
-	err := agg.ApplyVote(ctx, like(activityID(t, 1), probeMissingPersona, subjectPost), "")
+	err := agg.ApplyVote(ctx, like(activityID(t, 1), probeMissingPersona, subjectPost), testGroupIRI)
 	require.Error(t, err, "a probe that cannot answer must not be treated as 'not ours'")
 	assert.ErrorIs(t, err, boom, "the transient cause must be preserved for the retry classifier")
 	assert.False(t, errors.IsValidation(err),
@@ -275,7 +277,7 @@ func TestVoterProbeFailureIsRetryable(t *testing.T) {
 	assert.False(t, found, "and no aggregate row may be minted on the way to the failure")
 
 	err = agg.RetractVote(ctx,
-		vote("Like", "https://lemmy.world/activities/like/regenerated-cccc", probeMissingPersona, subjectPost), "")
+		vote("Like", "https://lemmy.world/activities/like/regenerated-cccc", probeMissingPersona, subjectPost), testGroupIRI)
 	require.Error(t, err, "the retraction path owes the same contract")
 	assert.ErrorIs(t, err, boom)
 	assert.False(t, errors.IsValidation(err))

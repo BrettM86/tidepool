@@ -374,7 +374,7 @@ func TestDeliveredVoteIsSubtractedUntilItsUndoIsDelivered(t *testing.T) {
 
 	// A Lemmy human's live inbound up-vote, so the fixture is mixed and the two
 	// directions are unequal.
-	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), ""))
+	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), tpCommunityAP))
 
 	// Our persona casts a DOWN-vote, and it is delivered for real.
 	l.castVote(t, "3lztprev00001", directionDown)
@@ -430,7 +430,7 @@ func TestPendingVotesAreNeverSubtracted(t *testing.T) {
 
 	t.Run("first delivery still in flight", func(t *testing.T) {
 		l := newLifecycle(t, 5)
-		require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), ""))
+		require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), tpCommunityAP))
 		l.castVote(t, "3lztprev00001", directionDown)
 		require.Equal(t, string(store.DeliveredStatePending), l.state(t))
 
@@ -445,7 +445,7 @@ func TestPendingVotesAreNeverSubtracted(t *testing.T) {
 
 	t.Run("poisoned delivery, pending forever", func(t *testing.T) {
 		l := newLifecycle(t, 1) // one attempt, so the first failure poisons
-		require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), ""))
+		require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), tpCommunityAP))
 		l.castVote(t, "3lztprev00001", directionDown)
 		l.sender.fail(fmt.Errorf("lemmy is unreachable"))
 		l.deliver(t)
@@ -498,7 +498,7 @@ func TestPendingVotesAreNeverSubtracted(t *testing.T) {
 func TestDeliveredVoteWithPoisonedUndoSubtractsForever(t *testing.T) {
 	l := newLifecycle(t, 1)
 	ctx := context.Background()
-	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), ""))
+	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), tpCommunityAP))
 
 	l.castVote(t, "3lztprev00001", directionDown)
 	l.deliver(t)
@@ -543,7 +543,7 @@ func TestReseedAfterPoisonedUndoThenFlip(t *testing.T) {
 	poisonUndoThenFlip := func(t *testing.T) *lifecycle {
 		t.Helper()
 		l := newLifecycle(t, 1)
-		require.NoError(t, l.agg.ApplyVote(ctx, dislike(activityID(t, 1), voterAlice, tpSubject), ""))
+		require.NoError(t, l.agg.ApplyVote(ctx, dislike(activityID(t, 1), voterAlice, tpSubject), tpCommunityAP))
 
 		l.castVote(t, "3lztprev00001", directionUp)
 		l.deliver(t)
@@ -631,7 +631,7 @@ func TestReseedAfterPoisonedUndoThenFlip(t *testing.T) {
 func TestReseedWithOutboundVoteIsIdempotent(t *testing.T) {
 	l := newLifecycle(t, 5)
 	ctx := context.Background()
-	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), ""))
+	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), tpCommunityAP))
 	l.castVote(t, "3lztprev00001", directionDown)
 	l.deliver(t)
 	require.Equal(t, string(store.DeliveredStateDelivered), l.state(t))
@@ -668,7 +668,7 @@ func TestReseedWithOutboundVoteIsIdempotent(t *testing.T) {
 func TestUndoneRowsAreNotSubtracted(t *testing.T) {
 	l := newLifecycle(t, 5)
 	ctx := context.Background()
-	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), ""))
+	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), tpCommunityAP))
 	l.castVote(t, "3lztprev00001", directionDown)
 	l.deliver(t)
 	require.Equal(t, string(store.DeliveredStateDelivered), l.state(t))
@@ -761,7 +761,7 @@ func TestOutboundUpVoteIsSubtractedFromUpOnly(t *testing.T) {
 
 	// A Lemmy human's live inbound DOWN-vote, so the two directions carry
 	// different populations and cannot be confused for each other.
-	require.NoError(t, l.agg.ApplyVote(ctx, dislike(activityID(t, 1), voterAlice, tpSubject), ""))
+	require.NoError(t, l.agg.ApplyVote(ctx, dislike(activityID(t, 1), voterAlice, tpSubject), tpCommunityAP))
 
 	// Our persona's UP-vote, delivered for real.
 	l.castVote(t, "3lztprev00001", directionUp)
@@ -811,7 +811,7 @@ func TestSubtractionIsScopedToTheSeededSubject(t *testing.T) {
 		CID:            testCID,
 	})
 	require.NoError(t, err)
-	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, other), ""))
+	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, other), tpCommunityAP))
 
 	require.NoError(t, l.agg.SeedAggregates(ctx, other, 5, 3))
 	up, down, found := counts(t, l.db, other)

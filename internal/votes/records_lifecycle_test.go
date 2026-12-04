@@ -59,16 +59,17 @@ func TestScrubDeletesTheVotersRecords(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newRecordsWorld(t, recordsBoth)
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			w.secondSubject(t)
 			// Alice's Dislike on B arrives before she has a repo (stays
 			// aggregate); her Like on A arrives after (recorded). Bob has no
 			// bridged actor.
 			w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
-			require.NoError(t, w.agg.ApplyVote(ctx, dislike(activityID(t, 1), voterAlice, subjectPostB), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, dislike(activityID(t, 1), voterAlice, subjectPostB), testGroupIRI))
 			w.giveRepo(t, aliceDID)
-			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 2), voterAlice, subjectPost), ""))
-			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 3), voterBob, subjectPost), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 2), voterAlice, subjectPost), testGroupIRI))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 3), voterBob, subjectPost), testGroupIRI))
 			require.Len(t, w.voteRecords(t, aliceDID), 1, "alice's Like must be recorded before the scrub")
 			assertServed(t, w.db, subjectPost, 1, 0)
 			assertServed(t, w.db, subjectPostB, 0, 1)
@@ -92,15 +93,16 @@ func TestPruneUndoneEventsKeepsRowsOwedARecordDelete(t *testing.T) {
 		gate = &failFirstCommitter{next: next, failed: true}
 		return gate
 	}))
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.eligibleVoter(t, voterAlice, aliceDID)
 	aliceLike, bobLike := activityID(t, 1), activityID(t, 2)
-	require.NoError(t, w.agg.ApplyVote(ctx, like(aliceLike, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(aliceLike, voterAlice, subjectPost), testGroupIRI))
 	require.Len(t, w.voteRecords(t, aliceDID), 1, "alice's Like must be recorded")
 	gate.failed = false
-	require.NoError(t, w.agg.RetractVote(ctx, like(activityID(t, 98), voterAlice, subjectPost), ""))
-	require.NoError(t, w.agg.ApplyVote(ctx, like(bobLike, voterBob, subjectPost), ""))
-	require.NoError(t, w.agg.RetractVote(ctx, like(activityID(t, 99), voterBob, subjectPost), ""))
+	require.NoError(t, w.agg.RetractVote(ctx, like(activityID(t, 98), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(bobLike, voterBob, subjectPost), testGroupIRI))
+	require.NoError(t, w.agg.RetractVote(ctx, like(activityID(t, 99), voterBob, subjectPost), testGroupIRI))
 	aliceRow := readVoteRow(t, w.db, aliceLike)
 	require.True(t, aliceRow.undone)
 	require.Equal(t, written(), aliceRow.recordState, "alice's undone row is still owed a delete")
@@ -119,15 +121,16 @@ func TestPruneUndoneEventsKeepsRowsOwedARecordDelete(t *testing.T) {
 // 'written' row must survive until a writer can delete its record.
 func TestScrubWithoutARecordWriterKeepsWrittenRows(t *testing.T) {
 	w := newRecordsWorld(t, recordsBoth)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.secondSubject(t)
 	// Alice's Dislike on B arrives before she has a repo (unrecorded); her
 	// Like on A arrives after (written).
 	w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
 	unrecorded, recorded := activityID(t, 1), activityID(t, 2)
-	require.NoError(t, w.agg.ApplyVote(ctx, dislike(unrecorded, voterAlice, subjectPostB), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, dislike(unrecorded, voterAlice, subjectPostB), testGroupIRI))
 	w.giveRepo(t, aliceDID)
-	require.NoError(t, w.agg.ApplyVote(ctx, like(recorded, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(recorded, voterAlice, subjectPost), testGroupIRI))
 	require.Equal(t, written(), readVoteRow(t, w.db, recorded).recordState)
 	plain, _ := testAggregator(t, w.db)
 
@@ -143,12 +146,13 @@ func TestScrubWithoutARecordWriterKeepsWrittenRows(t *testing.T) {
 // in commits of at most 100 ops.
 func TestScrubDeletesMoreRecordsThanOneCommitHolds(t *testing.T) {
 	w := newRecordsWorld(t, recordsBoth)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
 	for i := range 101 {
 		subject := fmt.Sprintf("https://lemmy.world/post/%d", 3000+i)
 		bridgeSubject(t, w.objects, subject, fmt.Sprintf("scrub%03d", i))
-		require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, i), voterAlice, subject), ""))
+		require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, i), voterAlice, subject), testGroupIRI))
 	}
 	w.giveRepo(t, aliceDID)
 	for range 3 {
@@ -184,14 +188,15 @@ func TestSweepScrubsLeftoverRowsOfVotersWhoLeft(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newRecordsWorld(t, recordsBoth)
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			w.secondSubject(t)
 			// Alice's rows as a failed scrub leaves them: one live row whose
 			// record was deleted ('removed') and one plain aggregate row.
 			w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
 			removedID, plainID := activityID(t, 1), activityID(t, 2)
-			require.NoError(t, w.agg.ApplyVote(ctx, like(removedID, voterAlice, subjectPost), ""))
-			require.NoError(t, w.agg.ApplyVote(ctx, like(plainID, voterAlice, subjectPostB), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(removedID, voterAlice, subjectPost), testGroupIRI))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(plainID, voterAlice, subjectPostB), testGroupIRI))
 			_, err := w.db.Exec(`
 				UPDATE vote_events SET record_state = 'removed', record_at_uri = $2 WHERE activity_id = $1`,
 				removedID, "at://"+aliceDID+"/"+voteCollection+"/3mzthokhb5mga")
@@ -199,15 +204,15 @@ func TestSweepScrubsLeftoverRowsOfVotersWhoLeft(t *testing.T) {
 			// Dave left the same way but holds only a plain aggregate row (no
 			// record_at_uri): his vote stays counted and is not scrubbed.
 			w.bridgedVoter(t, voterDave, daveDID, store.ConsentStateOK, false)
-			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 5), voterDave, subjectPost), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 5), voterDave, subjectPost), testGroupIRI))
 			_, err = w.db.Exec(`UPDATE bridged_actors SET consent_state = $3 WHERE ap_actor_id IN ($1, $2)`,
 				voterAlice, voterDave, string(tc.consent))
 			require.NoError(t, err)
 			// Bob was never bridged; carol is bridged with consent ok but no
 			// repo. Neither is scrubbed.
-			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 3), voterBob, subjectPost), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 3), voterBob, subjectPost), testGroupIRI))
 			w.bridgedVoter(t, voterCarol, carolDID, store.ConsentStateOK, false)
-			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 4), voterCarol, subjectPostB), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 4), voterCarol, subjectPostB), testGroupIRI))
 
 			require.NoError(t, w.writer.Sweep(ctx))
 

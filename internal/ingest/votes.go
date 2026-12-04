@@ -19,12 +19,14 @@ type VoteAggregator interface {
 	// announcing community's AP id, and must be the HTTP-signature-verified
 	// signer of the Announce: the aggregator trusts it to vouch for the
 	// vote's origin (community_vouched). Ingest never passes "" (bare votes
-	// are dropped before they reach the aggregator).
+	// are dropped before they reach the aggregator), and the aggregator
+	// drops a vote that arrives with "".
 	ApplyVote(ctx context.Context, vote *ap.Object, communityIRI string) error
 
 	// RetractVote undoes a previously applied vote (Undo{Like|Dislike});
 	// vote is the inner activity being undone. communityIRI is the
 	// announcing community's AP id; ingest never passes "" (bare undos of
-	// votes are dropped before they reach the aggregator).
+	// votes are dropped before they reach the aggregator), and the
+	// aggregator drops a retraction that arrives with "".
 	RetractVote(ctx context.Context, vote *ap.Object, communityIRI string) error
 }

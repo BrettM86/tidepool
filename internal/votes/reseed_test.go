@@ -87,11 +87,12 @@ func TestSeedNetsOurDeliveredVotesPerDirection(t *testing.T) {
 	agg, objects := testAggregator(t, database)
 	ctx := context.Background()
 	subjectATURI := bridgeSubject(t, objects, subjectPost, rsSubjectRKey)
+	followCommunity(t, database, testGroupIRI, testDID)
 
 	// --- Subtrahend 1: a Lemmy human's live inbound UP-vote. It is in the
 	//     origin's total AND in vote_events, so the baseline must net it out or
 	//     the recompute counts it twice. (This half already works.)
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 
 	// --- Subtrahend 2: our own persona's DOWN-vote, delivered. It is in the
 	//     origin's total and nowhere else — Coves counts it in its NATIVE
@@ -154,7 +155,7 @@ func TestSeedNetsOurDeliveredVotesPerDirection(t *testing.T) {
 	//     ApplyVote, so a fix that patched the served columns after the seed
 	//     instead of the baseline would be silently undone by the next vote to
 	//     arrive — minutes later, with nothing to connect the drift to the seed.
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
 	up, down, _ = counts(t, database, subjectPost)
 	assert.Equal(t, 4, up, "a second Lemmy human's up-vote stacks on the baseline")
 	assert.Equal(t, 1, down,

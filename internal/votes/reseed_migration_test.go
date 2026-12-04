@@ -83,7 +83,8 @@ func TestMigration023RemovesOnlyOurOwnLegacyVoteRows(t *testing.T) {
 	// DOWN-vote from before the guard existed.
 	agg, _ := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3lzmigsubject01")
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	followCommunity(t, database, testGroupIRI, testDID)
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	insertLegacyVote(t, database, personaActor, subjectPost, directionDown)
 	// The pre-guard world counted it, so the served totals include it.
 	_, err = database.ExecContext(ctx, `
@@ -94,7 +95,7 @@ func TestMigration023RemovesOnlyOurOwnLegacyVoteRows(t *testing.T) {
 	// The UNAFFECTED subject: genuine votes only. Nothing here may move.
 	other := "https://lemmy.world/post/900"
 	bridgeSubject(t, objects, other, "3lzmigsubject02")
-	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterBob, other), ""))
+	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterBob, other), testGroupIRI))
 	otherStamp := updatedAt(t, database, other)
 	otherUp, otherDown, _ := counts(t, database, other)
 

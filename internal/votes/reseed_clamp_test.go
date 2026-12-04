@@ -53,6 +53,9 @@ func clampWorld(t *testing.T) (*Aggregator, *tpLogBuffer, store.APObjects) {
 		&fakeRecords{records: map[string]map[string]any{}}, probe,
 		slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	require.NoError(t, err)
+	// The clamp tests bridge their subjects into testDID's repo and vote as
+	// that community's announces.
+	followCommunity(t, database, testGroupIRI, testDID)
 	return agg, logs, objects
 }
 
@@ -88,7 +91,7 @@ func TestClampIsObservableAndOnlyWhenItFires(t *testing.T) {
 	ctx := context.Background()
 	subjectATURI := bridgeSubject(t, objects, subjectPost, "3lzclampsubj01")
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 	deliverOutbound(t, agg, subjectPost, subjectATURI, directionDown, 1)
 	deliverOutbound(t, agg, subjectPost, subjectATURI, directionDown, 2)
 
@@ -147,7 +150,7 @@ func TestClampNamesBothBreachedDirections(t *testing.T) {
 		agg, logs, objects := clampWorld(t)
 		ctx := context.Background()
 		subjectATURI := bridgeSubject(t, objects, subjectPost, "3lzclampsubj02")
-		require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+		require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 		deliverOutbound(t, agg, subjectPost, subjectATURI, directionUp, 1)
 
 		// 0 origin up − 1 live − 1 ours = −2; down is 0 − 0 − 0 = 0.
@@ -165,7 +168,7 @@ func TestClampNamesBothBreachedDirections(t *testing.T) {
 		agg, logs, objects := clampWorld(t)
 		ctx := context.Background()
 		subjectATURI := bridgeSubject(t, objects, subjectPost, "3lzclampsubj03")
-		require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+		require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 		deliverOutbound(t, agg, subjectPost, subjectATURI, directionDown, 1)
 
 		// up: 0 − 1 live − 0 = −1. down: 0 − 0 − 1 ours = −1.

@@ -187,9 +187,8 @@ func NewAggregator(db *sql.DB, objects store.APObjects, communities store.Commun
 // communityIRI is the announcing community's AP id: ingest passes the
 // community whose signature verified the Announce. The vote counts only if
 // its subject belongs to that community, and it is stored as the vote's
-// announced_by, which the origin check reads (OriginCommunityVouched). ""
-// skips that binding and stores NULL: only tests pass it, and new callers
-// must not.
+// announced_by, which the origin check reads (OriginCommunityVouched). A
+// vote with an empty communityIRI has no vouching community and is dropped.
 func (a *Aggregator) ApplyVote(ctx context.Context, vote *ap.Object, communityIRI string) error {
 	if vote == nil {
 		return nil
@@ -203,6 +202,11 @@ func (a *Aggregator) ApplyVote(ctx context.Context, vote *ap.Object, communityIR
 	if vote.ID == "" || voter == "" || subject == "" {
 		a.logger.Debug("vote dropped: missing activity id, voter, or subject",
 			"activity", vote.ID, "voter", voter, "subject", subject, "community", communityIRI)
+		return nil
+	}
+	if communityIRI == "" {
+		a.logger.Debug("vote dropped: no announcing community",
+			"activity", vote.ID, "voter", voter, "subject", subject)
 		return nil
 	}
 
@@ -229,16 +233,14 @@ func (a *Aggregator) ApplyVote(ctx context.Context, vote *ap.Object, communityIR
 			"subject", subject, "activity", vote.ID, "community", communityIRI)
 		return nil
 	}
-	if communityIRI != "" {
-		ok, err := a.subjectBelongsToCommunity(ctx, mapping, communityIRI)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			a.logger.Debug("vote dropped: subject not in announcing community",
-				"subject", subject, "activity", vote.ID, "community", communityIRI)
-			return nil
-		}
+	ok, err = a.subjectBelongsToCommunity(ctx, mapping, communityIRI)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		a.logger.Debug("vote dropped: subject not in announcing community",
+			"subject", subject, "activity", vote.ID, "community", communityIRI)
+		return nil
 	}
 
 	// A vote that may become a record is checked at the voter's origin first,
@@ -407,8 +409,8 @@ func markUndone(ctx context.Context, tx *sql.Tx, query string, args ...any) (und
 // announced undo whose subject does not belong to the announcing community.
 //
 // communityIRI is the announcing community's AP id (ingest passes the
-// Announce's verified signer); "" skips the subject-belongs-to-community
-// binding. Only tests pass "", and new callers must not.
+// Announce's verified signer). A retraction with an empty communityIRI has
+// no community to bind its subject to and is dropped.
 func (a *Aggregator) RetractVote(ctx context.Context, vote *ap.Object, communityIRI string) error {
 	if vote == nil {
 		return nil
@@ -422,6 +424,11 @@ func (a *Aggregator) RetractVote(ctx context.Context, vote *ap.Object, community
 	if voter == "" || subject == "" {
 		a.logger.Debug("vote retraction dropped: missing voter or subject",
 			"activity", vote.ID, "voter", voter, "subject", subject, "community", communityIRI)
+		return nil
+	}
+	if communityIRI == "" {
+		a.logger.Debug("vote retraction dropped: no announcing community",
+			"activity", vote.ID, "voter", voter, "subject", subject)
 		return nil
 	}
 
@@ -439,30 +446,28 @@ func (a *Aggregator) RetractVote(ctx context.Context, vote *ap.Object, community
 		return nil
 	}
 
-	if communityIRI != "" {
-		// A soft-deleted mapping still binds: a recorded vote on deleted
-		// content must still be retracted, or its record stays forever.
-		mapping, err := a.objects.GetByAPID(ctx, subject)
-		if errors.IsNotFound(err) {
-			mapping, err = nil, nil
-		}
-		if err != nil {
-			return fmt.Errorf("votes: resolve subject %s: %w", subject, err)
-		}
-		if mapping == nil {
-			a.logger.Debug("vote retraction dropped: subject not bridged",
-				"subject", subject, "activity", vote.ID, "community", communityIRI)
-			return nil
-		}
-		ok, err := a.subjectBelongsToCommunity(ctx, mapping, communityIRI)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			a.logger.Debug("vote retraction dropped: subject not in announcing community",
-				"subject", subject, "activity", vote.ID, "community", communityIRI)
-			return nil
-		}
+	// A soft-deleted mapping still binds: a recorded vote on deleted
+	// content must still be retracted, or its record stays forever.
+	mapping, err := a.objects.GetByAPID(ctx, subject)
+	if errors.IsNotFound(err) {
+		mapping, err = nil, nil
+	}
+	if err != nil {
+		return fmt.Errorf("votes: resolve subject %s: %w", subject, err)
+	}
+	if mapping == nil {
+		a.logger.Debug("vote retraction dropped: subject not bridged",
+			"subject", subject, "activity", vote.ID, "community", communityIRI)
+		return nil
+	}
+	ok, err = a.subjectBelongsToCommunity(ctx, mapping, communityIRI)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		a.logger.Debug("vote retraction dropped: subject not in announcing community",
+			"subject", subject, "activity", vote.ID, "community", communityIRI)
+		return nil
 	}
 
 	var recordWork bool

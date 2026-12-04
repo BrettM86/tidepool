@@ -143,7 +143,10 @@ func TestLiveVoteIsVerifiedAtOrigin(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			w, origin, clock := originWorld(t, recordsBoth, 1, 5)
+			// The announcing community's host (lemmy.world, also alice's)
+			// runs Lemmy, so a missing Like is not_found, never vouched.
+			w, origin, clock := originWorldOn(t, recordsBoth, map[string]string{"lemmy.world": "lemmy"}, 1, 5)
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			w.secondSubject(t)
 			w.eligibleVoter(t, voterAlice, aliceDID)
@@ -151,14 +154,14 @@ func TestLiveVoteIsVerifiedAtOrigin(t *testing.T) {
 			if tc.spendToken {
 				spent := activityID(t, 2)
 				origin.serve(likeClaim(spent, voterAlice, subjectPostB))
-				require.NoError(t, w.agg.ApplyVote(ctx, like(spent, voterAlice, subjectPostB), ""))
+				require.NoError(t, w.agg.ApplyVote(ctx, like(spent, voterAlice, subjectPostB), testGroupIRI))
 				require.Equal(t, written(), readVoteRow(t, w.db, spent).recordState, "the first Like takes the token")
 				wantRecords = 1
 			}
 			id := activityID(t, 1)
 			tc.origin(origin, likeClaim(id, voterAlice, subjectPost))
 
-			require.NoError(t, w.agg.ApplyVote(ctx, like(id, voterAlice, subjectPost), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(id, voterAlice, subjectPost), testGroupIRI))
 
 			if tc.wantRecord {
 				wantRecords++
@@ -193,14 +196,15 @@ func TestLiveVoteIsVerifiedAtOrigin(t *testing.T) {
 // record.
 func TestSweepConvertsOnlyTheVotesVerifiedAtOrigin(t *testing.T) {
 	w, origin, _ := originWorld(t, recordsBoth, 1, 5)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.secondSubject(t)
 	w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
 	honest, forged := activityID(t, 1), activityID(t, 2)
 	origin.serve(likeClaim(honest, voterAlice, subjectPost))
 	origin.serveForged(likeClaim(forged, voterAlice, subjectPostB))
-	require.NoError(t, w.agg.ApplyVote(ctx, like(honest, voterAlice, subjectPost), ""))
-	require.NoError(t, w.agg.ApplyVote(ctx, like(forged, voterAlice, subjectPostB), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(honest, voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(forged, voterAlice, subjectPostB), testGroupIRI))
 	w.giveRepo(t, aliceDID)
 
 	require.NoError(t, w.writer.Sweep(ctx))
@@ -220,6 +224,7 @@ func TestSweepConvertsOnlyTheVotesVerifiedAtOrigin(t *testing.T) {
 // aged out is expired.
 func TestSweepVerifiesOnlyInsideTheWindow(t *testing.T) {
 	w, origin, _ := originWorld(t, recordsBoth, 1, 5)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
 	type vote struct {
@@ -241,7 +246,7 @@ func TestSweepVerifiesOnlyInsideTheWindow(t *testing.T) {
 	for i, v := range votes {
 		ids[i], subjects[i] = activityID(t, i), w.verifySubject(t, i)
 		origin.serve(likeClaim(ids[i], voterAlice, subjects[i]))
-		require.NoError(t, w.agg.ApplyVote(ctx, like(ids[i], voterAlice, subjects[i]), ""))
+		require.NoError(t, w.agg.ApplyVote(ctx, like(ids[i], voterAlice, subjects[i]), testGroupIRI))
 		ageVote(t, w.db, ids[i], v.age)
 		if v.unavailable {
 			setOriginCheck(t, w.db, ids[i], "unavailable", v.age)
@@ -272,6 +277,7 @@ func TestSweepVerifiesOldestFirstWithoutStarvingHealthyHosts(t *testing.T) {
 	// One fetch per host per 100s: only the first fetch on each host fits in
 	// a sweep's budget (80% of a minute).
 	w, origin, _ := originWorld(t, recordsBoth, 0.01, 100)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.bridgedVoter(t, voterDave, daveDID, store.ConsentStateOK, false)
 	w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
@@ -298,7 +304,7 @@ func TestSweepVerifiesOldestFirstWithoutStarvingHealthyHosts(t *testing.T) {
 		} else {
 			origin.serve(claim)
 		}
-		require.NoError(t, w.agg.ApplyVote(ctx, like(v.id, v.voter, subjects[i]), ""))
+		require.NoError(t, w.agg.ApplyVote(ctx, like(v.id, v.voter, subjects[i]), testGroupIRI))
 		ageVote(t, w.db, v.id, v.age)
 	}
 	w.giveRepo(t, daveDID)
@@ -345,6 +351,7 @@ func TestVerificationDrainsFasterThanArrivals(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := RecordWriterOptions{Mode: RecordsBoth, Interval: 10 * time.Second, Batch: 20}
 			w, origin, clock := originWorld(t, opts, 1, 100)
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			w.eligibleVoter(t, voterAlice, aliceDID)
 
@@ -356,7 +363,7 @@ func TestVerificationDrainsFasterThanArrivals(t *testing.T) {
 					for range tc.arrivals {
 						id, subject := activityID(t, n), w.verifySubject(t, n)
 						origin.serve(likeClaim(id, voterAlice, subject))
-						require.NoError(t, w.agg.ApplyVote(ctx, like(id, voterAlice, subject), ""))
+						require.NoError(t, w.agg.ApplyVote(ctx, like(id, voterAlice, subject), testGroupIRI))
 						n++
 					}
 				}
@@ -442,12 +449,13 @@ func TestSweepReportsTheVerificationBacklog(t *testing.T) {
 			clock := newFakeClock()
 			opts := RecordWriterOptions{Mode: RecordsBoth, Interval: time.Second, Batch: 20, Window: 6 * 24 * time.Hour}
 			w := newRecordsWorld(t, opts, withOrigin(deferringVerifier{}, clock), withLogger(logs))
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			w.secondSubject(t)
 			w.eligibleVoter(t, voterAlice, aliceDID)
 			oldest, newer := activityID(t, 1), activityID(t, 2)
-			require.NoError(t, w.agg.ApplyVote(ctx, like(oldest, voterAlice, subjectPost), ""))
-			require.NoError(t, w.agg.ApplyVote(ctx, like(newer, voterAlice, subjectPostB), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(oldest, voterAlice, subjectPost), testGroupIRI))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(newer, voterAlice, subjectPostB), testGroupIRI))
 			ageVote(t, w.db, oldest, tc.oldest)
 			ageVote(t, w.db, newer, 24*time.Hour)
 			warnsBefore := logs.count(slog.LevelWarn)
@@ -484,12 +492,13 @@ func TestVerifiedVoteReturnedToTheAggregateConvertsWithoutRefetch(t *testing.T) 
 					return nil
 				})
 			}))
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			w.eligibleVoter(t, voterAlice, aliceDID)
 			id := activityID(t, 1)
 			origin.serve(likeClaim(id, voterAlice, subjectPost))
 
-			require.NoError(t, w.agg.ApplyVote(ctx, like(id, voterAlice, subjectPost), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(id, voterAlice, subjectPost), testGroupIRI))
 			require.True(t, deleted, "the refresh hook must have soft-deleted the subject")
 			require.Equal(t, sql.NullString{}, readVoteRow(t, w.db, id).recordState, "the vote is back in the aggregate")
 			require.Equal(t, verdict("verified"), readOriginCheck(t, w.db, id).verdict, "returning to the aggregate keeps the verdict")
@@ -530,6 +539,7 @@ func TestSweepVerificationBudgetCountsFetchTime(t *testing.T) {
 	// A one-minute interval is a 48s budget; every fetch takes 10s.
 	opts := RecordWriterOptions{Mode: RecordsBoth, Interval: time.Minute, Batch: 20}
 	w, origin, clock := originWorld(t, opts, 1, 100)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	const hosts = 10
 	dids := make([]string, hosts)
@@ -540,7 +550,7 @@ func TestSweepVerificationBudgetCountsFetchTime(t *testing.T) {
 		w.bridgedVoter(t, voter, did, store.ConsentStateOK, false)
 		id, subject := voteIDOn(t, host, i), w.verifySubject(t, i)
 		origin.serve(likeClaim(id, voter, subject))
-		require.NoError(t, w.agg.ApplyVote(ctx, like(id, voter, subject), ""))
+		require.NoError(t, w.agg.ApplyVote(ctx, like(id, voter, subject), testGroupIRI))
 	}
 	for _, did := range dids {
 		w.giveRepo(t, did)
@@ -569,6 +579,7 @@ func TestSweepVerificationBudgetCountsFetchTime(t *testing.T) {
 func TestSweepSelectsCandidatesAcrossHosts(t *testing.T) {
 	opts := RecordWriterOptions{Mode: RecordsBoth, Interval: time.Minute, Batch: 20, VerifyBatch: 6}
 	w, origin, _ := originWorld(t, opts, 1, 100)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	var dids []string
 	n := 0
@@ -580,7 +591,7 @@ func TestSweepSelectsCandidatesAcrossHosts(t *testing.T) {
 		for j := range 3 {
 			id, subject := voteIDOn(t, host, n), w.verifySubject(t, n)
 			origin.fail(likeClaim(id, voter, subject), ap.HTTPError{URL: id, StatusCode: 503})
-			require.NoError(t, w.agg.ApplyVote(ctx, like(id, voter, subject), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(id, voter, subject), testGroupIRI))
 			ageVote(t, w.db, id, 5*24*time.Hour-time.Duration(i)*time.Hour-time.Duration(j)*time.Minute)
 			n++
 		}
@@ -588,7 +599,7 @@ func TestSweepSelectsCandidatesAcrossHosts(t *testing.T) {
 	w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
 	healthy, subject := activityID(t, n), w.verifySubject(t, n)
 	origin.serve(likeClaim(healthy, voterAlice, subject))
-	require.NoError(t, w.agg.ApplyVote(ctx, like(healthy, voterAlice, subject), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(healthy, voterAlice, subject), testGroupIRI))
 	ageVote(t, w.db, healthy, time.Hour)
 	for _, did := range append(dids, aliceDID) {
 		w.giveRepo(t, did)
@@ -607,6 +618,7 @@ func TestSweepSelectsCandidatesAcrossHosts(t *testing.T) {
 func TestSweepChecksFreshVotesBeforeRetryingUnavailableOnes(t *testing.T) {
 	// One fetch per 25s on the host: two fit a 48s budget.
 	w, origin, _ := originWorld(t, recordsBoth, 0.04, 100)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.bridgedVoter(t, voterDave, daveDID, store.ConsentStateOK, false)
 	type vote struct {
@@ -630,7 +642,7 @@ func TestSweepChecksFreshVotesBeforeRetryingUnavailableOnes(t *testing.T) {
 		} else {
 			origin.serve(claim)
 		}
-		require.NoError(t, w.agg.ApplyVote(ctx, like(v.id, voterDave, subjects[i]), ""))
+		require.NoError(t, w.agg.ApplyVote(ctx, like(v.id, voterDave, subjects[i]), testGroupIRI))
 		ageVote(t, w.db, v.id, v.age)
 		if v.down {
 			setOriginCheck(t, w.db, v.id, "unavailable", time.Minute)
@@ -663,6 +675,7 @@ func TestLiveVerificationHoldsOneInlineFetch(t *testing.T) {
 	}, slog.Default())
 	require.NoError(t, err)
 	w := newRecordsWorld(t, recordsBoth, withOrigin(verifier, clock))
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.secondSubject(t)
 	w.eligibleVoter(t, voterAlice, aliceDID)
@@ -677,7 +690,7 @@ func TestLiveVerificationHoldsOneInlineFetch(t *testing.T) {
 		object: matchingActivity(likeClaim(held, voterAlice, subjectPost)), started: started, release: release,
 	})
 	heldDone := make(chan error, 1)
-	go func() { heldDone <- w.agg.ApplyVote(ctx, like(held, voterAlice, subjectPost), "") }()
+	go func() { heldDone <- w.agg.ApplyVote(ctx, like(held, voterAlice, subjectPost), testGroupIRI) }()
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
@@ -689,7 +702,7 @@ func TestLiveVerificationHoldsOneInlineFetch(t *testing.T) {
 	second := voteIDOn(t, "lemmy.ml", 2)
 	origin.serve(likeClaim(second, voterDave, subjectPostB))
 	secondDone := make(chan error, 1)
-	go func() { secondDone <- w.agg.ApplyVote(ctx, like(second, voterDave, subjectPostB), "") }()
+	go func() { secondDone <- w.agg.ApplyVote(ctx, like(second, voterDave, subjectPostB), testGroupIRI) }()
 	select {
 	case err := <-secondDone:
 		require.NoError(t, err)
@@ -713,7 +726,7 @@ func TestLiveVerificationHoldsOneInlineFetch(t *testing.T) {
 	clock.Advance(time.Second)
 	third, subject := voteIDOn(t, "lemmy.ml", 3), w.verifySubject(t, 3)
 	origin.serve(likeClaim(third, voterDave, subject))
-	require.NoError(t, w.agg.ApplyVote(ctx, like(third, voterDave, subject), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(third, voterDave, subject), testGroupIRI))
 	assert.Equal(t, verdict("verified"), readOriginCheck(t, w.db, third).verdict)
 	assert.Equal(t, written(), readVoteRow(t, w.db, third).recordState)
 }
@@ -722,6 +735,7 @@ func TestLiveVerificationHoldsOneInlineFetch(t *testing.T) {
 // delay has passed, and not before.
 func TestSweepRetriesAnUnavailableVoteAfterItsDelay(t *testing.T) {
 	w, origin, _ := originWorld(t, recordsBoth, 1, 5)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.bridgedVoter(t, voterDave, daveDID, store.ConsentStateOK, false)
 	w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
@@ -729,8 +743,8 @@ func TestSweepRetriesAnUnavailableVoteAfterItsDelay(t *testing.T) {
 	recent, recentSubject := activityID(t, 2), w.verifySubject(t, 2)
 	origin.serve(likeClaim(retried, voterDave, retriedSubject))
 	origin.serve(likeClaim(recent, voterAlice, recentSubject))
-	require.NoError(t, w.agg.ApplyVote(ctx, like(retried, voterDave, retriedSubject), ""))
-	require.NoError(t, w.agg.ApplyVote(ctx, like(recent, voterAlice, recentSubject), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(retried, voterDave, retriedSubject), testGroupIRI))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(recent, voterAlice, recentSubject), testGroupIRI))
 	ageVote(t, w.db, retried, time.Hour)
 	ageVote(t, w.db, recent, time.Hour)
 	setOriginCheck(t, w.db, retried, "unavailable", time.Minute)
@@ -779,13 +793,14 @@ func TestSweepDoesNotCheckVotesThatStayAggregate(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			w, origin, _ := originWorld(t, tc.opts, 1, 5)
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			if tc.eligible {
 				w.eligibleVoter(t, tc.voter, aliceDID)
 			}
 			claim := tc.claim(t, tc.voter, subjectPost)
 			origin.serve(claim)
-			require.NoError(t, w.agg.ApplyVote(ctx, vote(claim.Type, claim.ActivityID, tc.voter, subjectPost), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, vote(claim.Type, claim.ActivityID, tc.voter, subjectPost), testGroupIRI))
 
 			require.NoError(t, w.writer.Sweep(ctx))
 
@@ -811,6 +826,7 @@ func TestSweepFetchDeadlineBoundsATarpitHost(t *testing.T) {
 	require.NoError(t, err)
 	opts := RecordWriterOptions{Mode: RecordsBoth, Interval: 10 * time.Minute, Batch: 20}
 	w := newRecordsWorld(t, opts, withOrigin(verifier, clock))
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	slowVoter, slowDID := voterOn("slow.example", 1)
 	fastVoter, fastDID := voterOn("fast.example", 2)
@@ -820,8 +836,8 @@ func TestSweepFetchDeadlineBoundsATarpitHost(t *testing.T) {
 	w.bridgedVoter(t, fastVoter, fastDID, store.ConsentStateOK, false)
 	origin.answer(slowID, originAnswer{blockUntilCancel: true})
 	origin.serve(likeClaim(fastID, fastVoter, fastSubject))
-	require.NoError(t, w.agg.ApplyVote(ctx, like(slowID, slowVoter, slowSubject), ""))
-	require.NoError(t, w.agg.ApplyVote(ctx, like(fastID, fastVoter, fastSubject), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(slowID, slowVoter, slowSubject), testGroupIRI))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(fastID, fastVoter, fastSubject), testGroupIRI))
 	// The slow host's vote is the oldest: its host is tried first.
 	ageVote(t, w.db, slowID, time.Hour)
 	w.giveRepo(t, slowDID)
@@ -847,20 +863,22 @@ func TestSweepFetchDeadlineBoundsATarpitHost(t *testing.T) {
 // yet) is checked by the sweep with the announcer stored on its row: the Like
 // id answers 404, the voter serves its Person document and piefed.test runs
 // PieFed, so a vote that arrived in piefed.test's own community's Announce is
-// community_vouched and becomes a record. The same vote stored with no
-// announcer (announced_by NULL) stays not_found and aggregate.
+// community_vouched and becomes a record. The same vote on a row with no
+// announcer stored (announced_by NULL, as rows written before the column
+// carry) stays not_found and aggregate.
 func TestSweepVouchesWithTheStoredAnnouncer(t *testing.T) {
 	tests := []struct {
-		name            string
-		communityIRI    string
+		name string
+		// clearAnnouncer nulls the row's announced_by after it is stored.
+		clearAnnouncer  bool
 		wantAnnouncedBy sql.NullString
 		wantVerdict     string
 		wantRecord      bool
 	}{
-		{name: "announced by the voter's own PieFed community", communityIRI: piefedGroupID,
+		{name: "announced by the voter's own PieFed community",
 			wantAnnouncedBy: sql.NullString{String: piefedGroupID, Valid: true},
 			wantVerdict:     "community_vouched", wantRecord: true},
-		{name: "no announcer stored", communityIRI: "",
+		{name: "no announcer stored", clearAnnouncer: true,
 			wantAnnouncedBy: sql.NullString{},
 			wantVerdict:     "not_found", wantRecord: false},
 	}
@@ -874,7 +892,11 @@ func TestSweepVouchesWithTheStoredAnnouncer(t *testing.T) {
 			origin.answer(piefedBobID, originAnswer{object: &ap.Object{ID: piefedBobID, Type: ap.TypePerson}})
 			id := "https://piefed.test/activities/like/Sw1eE2pV3oU4cH5"
 
-			require.NoError(t, w.agg.ApplyVote(ctx, like(id, piefedBobID, subjectPost), tc.communityIRI))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(id, piefedBobID, subjectPost), piefedGroupID))
+			if tc.clearAnnouncer {
+				_, err := w.db.ExecContext(ctx, `UPDATE vote_events SET announced_by = NULL WHERE activity_id = $1`, id)
+				require.NoError(t, err)
+			}
 			require.Equal(t, originCheck{}, readOriginCheck(t, w.db, id), "the live path left the check to the sweep")
 			w.giveRepo(t, bobDID)
 

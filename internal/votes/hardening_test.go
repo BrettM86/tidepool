@@ -49,16 +49,17 @@ func TestScrubVoterErasesRowsAndRecounts(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	bridgeSubject(t, objects, subjectComment, "3jzfcijpj3aaa")
 	ctx := context.Background()
 
 	// A seeded baseline plus live votes from two voters on two subjects;
 	// alice also has an undone (superseded) row from a flip.
 	require.NoError(t, agg.SeedAggregates(ctx, subjectPost, 10, 1))
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterAlice, subjectPost), "")) // flip: supersedes 1
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 3), voterBob, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 4), voterAlice, subjectComment), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterAlice, subjectPost), testGroupIRI)) // flip: supersedes 1
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 3), voterBob, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 4), voterAlice, subjectComment), testGroupIRI))
 
 	require.NoError(t, agg.ScrubVoter(ctx, voterAlice))
 
@@ -95,16 +96,20 @@ func TestScrubVoter_RecomputesEveryDeletedSubject(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
 	// Alice's live upvote creates the post aggregate at up=1.
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 
 	// Force the served upvotes to a phantom value that no longer matches the
 	// live rows — exactly the drift a lost update would leave behind.
-	_, err := database.Exec(
+	result, err := database.Exec(
 		`UPDATE vote_aggregates SET upvotes = 99 WHERE subject_ap_id = $1`, subjectPost)
 	require.NoError(t, err)
+	affected, err := result.RowsAffected()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), affected, "precondition: alice's vote created the post aggregate")
 
 	// Scrubbing alice deletes her row on the post; the recompute set is
 	// driven by DELETE ... RETURNING, so the subject is recomputed back to the
@@ -123,12 +128,13 @@ func TestPruneUndoneEventsKeepsLiveRows(t *testing.T) {
 	database := testDB(t)
 	agg, objects := testAggregator(t, database)
 	bridgeSubject(t, objects, subjectPost, "3jzfcijpj2z2a")
+	followCommunity(t, database, testGroupIRI, testDID)
 	ctx := context.Background()
 
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterAlice, subjectPost), "")) // supersedes 1 → undone
-	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 3), voterBob, subjectPost), ""))
-	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 3), voterBob, subjectPost), "")) // undone
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, agg.ApplyVote(ctx, dislike(activityID(t, 2), voterAlice, subjectPost), testGroupIRI)) // supersedes 1 → undone
+	require.NoError(t, agg.ApplyVote(ctx, like(activityID(t, 3), voterBob, subjectPost), testGroupIRI))
+	require.NoError(t, agg.RetractVote(ctx, like(activityID(t, 3), voterBob, subjectPost), testGroupIRI)) // undone
 
 	// Age alice's undone row past the cutoff; bob's undone row stays fresh.
 	_, err := database.Exec(

@@ -62,7 +62,10 @@ func newHeldVote(t *testing.T) (*lifecycle, *faultyVotes) {
 
 	// A Lemmy human's live up-vote, so the subject has a real score to be wrong
 	// about.
-	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), ""))
+	require.NoError(t, l.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, tpSubject), tpCommunityAP))
+	if up, _, _ := counts(t, l.db, tpSubject); up != 1 {
+		t.Fatalf("precondition: the live inbound up-vote must count, got upvotes=%d", up)
+	}
 
 	l.castVote(t, "3lztprev00001", directionDown)
 	deliverTolerating(t, l)

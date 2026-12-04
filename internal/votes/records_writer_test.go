@@ -189,6 +189,7 @@ func TestSweepConvertsVotesOfAVoterWhoGotARepoLater(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newRecordsWorld(t, tc.opts)
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			w.secondSubject(t)
 			tc.beforeVotes(t, w)
@@ -196,9 +197,9 @@ func TestSweepConvertsVotesOfAVoterWhoGotARepoLater(t *testing.T) {
 			bridgeSubject(t, w.objects, subjectPostC, subjectRKeyC)
 
 			likeA, likeB, likeC := activityID(t, 1), activityID(t, 2), activityID(t, 3)
-			require.NoError(t, w.agg.ApplyVote(ctx, like(likeA, voterAlice, subjectPost), ""))
-			require.NoError(t, w.agg.ApplyVote(ctx, like(likeB, voterAlice, subjectPostB), ""))
-			require.NoError(t, w.agg.ApplyVote(ctx, like(likeC, voterAlice, subjectPostC), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(likeA, voterAlice, subjectPost), testGroupIRI))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(likeB, voterAlice, subjectPostB), testGroupIRI))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(likeC, voterAlice, subjectPostC), testGroupIRI))
 			// A and B are 3 days old (inside the 6-day verification window), C
 			// is 8 days old: its origin has pruned the activity.
 			ageVotes(t, w.db, voterAlice, 3)
@@ -300,6 +301,7 @@ func TestSweepRepinsStatsBeforeCommittingTheVote(t *testing.T) {
 				refresher.w = w
 				return refresher
 			}))
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			w.secondSubject(t)
 			for _, rkey := range []string{subjectRKey, subjectRKeyB} {
@@ -312,10 +314,10 @@ func TestSweepRepinsStatsBeforeCommittingTheVote(t *testing.T) {
 			w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
 
 			likeA, likeB := activityID(t, 1), activityID(t, 2)
-			require.NoError(t, w.agg.ApplyVote(ctx, like(likeA, voterAlice, subjectPost), ""))
-			require.NoError(t, w.agg.ApplyVote(ctx, like(likeB, voterAlice, subjectPostB), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(likeA, voterAlice, subjectPost), testGroupIRI))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(likeB, voterAlice, subjectPostB), testGroupIRI))
 			// Bob stays aggregate: subject A's stats must still show his Like.
-			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 3), voterBob, subjectPost), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 3), voterBob, subjectPost), testGroupIRI))
 			w.giveRepo(t, aliceDID)
 
 			sweepErr := w.writer.Sweep(ctx)
@@ -368,18 +370,19 @@ func TestSweepRepairsAFailedRecordCommit(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newRecordsWorld(t, recordsBoth, withFailingFirstCommit())
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			w.eligibleVoter(t, voterAlice, aliceDID)
 			commits := firehoseEvents(t, w.db, aliceDID)
 
 			likeID := activityID(t, 1)
-			require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), testGroupIRI))
 			assertServed(t, w.db, subjectPost, 0, 0)
 			assert.Empty(t, w.voteRecords(t, aliceDID))
 			assert.Equal(t, sql.NullString{String: "pending", Valid: true}, readVoteRow(t, w.db, likeID).recordState)
 
 			if tc.undo {
-				require.NoError(t, w.agg.RetractVote(ctx, like(activityID(t, 99), voterAlice, subjectPost), ""))
+				require.NoError(t, w.agg.RetractVote(ctx, like(activityID(t, 99), voterAlice, subjectPost), testGroupIRI))
 			}
 			require.NoError(t, w.writer.Sweep(ctx))
 
@@ -411,7 +414,7 @@ type retractFirstCommitter struct {
 func (c *retractFirstCommitter) ApplyOpsTx(ctx context.Context, did string, ops []repo.RecordOp, sideEffect repo.TxSideEffect) (*repo.CommitResult, error) {
 	if !c.done {
 		c.done = true
-		if err := c.retractor.RetractVote(ctx, like(activityID(c.t, 99), voterAlice, subjectPost), ""); err != nil {
+		if err := c.retractor.RetractVote(ctx, like(activityID(c.t, 99), voterAlice, subjectPost), testGroupIRI); err != nil {
 			return nil, err
 		}
 	}
@@ -435,18 +438,19 @@ func TestStaleRecordWorkRollsBackTheWholeBatch(t *testing.T) {
 				retractor, _ := testAggregator(t, w.db)
 				return &retractFirstCommitter{t: t, next: next, retractor: retractor}
 			}))
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			w.secondSubject(t)
 			likeA, likeB := activityID(t, 1), activityID(t, 2)
 			if tc.viaSweep {
 				w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
-				require.NoError(t, w.agg.ApplyVote(ctx, like(likeA, voterAlice, subjectPost), ""))
-				require.NoError(t, w.agg.ApplyVote(ctx, like(likeB, voterAlice, subjectPostB), ""))
+				require.NoError(t, w.agg.ApplyVote(ctx, like(likeA, voterAlice, subjectPost), testGroupIRI))
+				require.NoError(t, w.agg.ApplyVote(ctx, like(likeB, voterAlice, subjectPostB), testGroupIRI))
 				w.giveRepo(t, aliceDID)
 				require.NoError(t, w.writer.Sweep(ctx))
 			} else {
 				w.eligibleVoter(t, voterAlice, aliceDID)
-				require.NoError(t, w.agg.ApplyVote(ctx, like(likeA, voterAlice, subjectPost), ""))
+				require.NoError(t, w.agg.ApplyVote(ctx, like(likeA, voterAlice, subjectPost), testGroupIRI))
 			}
 
 			assertServed(t, w.db, subjectPost, 0, 0)
@@ -491,7 +495,7 @@ func TestRecordSwitches(t *testing.T) {
 	apply := func(n int, build func(id, voter, subject string) *ap.Object, voter, subject string) func(t *testing.T, w *recordsWorld) {
 		return func(t *testing.T, w *recordsWorld) {
 			t.Helper()
-			require.NoError(t, w.agg.ApplyVote(context.Background(), build(activityID(t, n), voter, subject), ""))
+			require.NoError(t, w.agg.ApplyVote(context.Background(), build(activityID(t, n), voter, subject), testGroupIRI))
 		}
 	}
 	likeOf, dislikeOf := like, dislike
@@ -567,7 +571,7 @@ func TestRecordSwitches(t *testing.T) {
 				w.restartWriter(t, recordsOff)
 			},
 			act: func(t *testing.T, w *recordsWorld) {
-				require.NoError(t, w.agg.RetractVote(context.Background(), like(activityID(t, 99), voterAlice, subjectPost), ""))
+				require.NoError(t, w.agg.RetractVote(context.Background(), like(activityID(t, 99), voterAlice, subjectPost), testGroupIRI))
 			},
 			wantStates:  map[int]string{1: "removed"},
 			wantServed:  map[string][2]int{subjectPost: {0, 0}},
@@ -591,6 +595,7 @@ func TestRecordSwitches(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newRecordsWorld(t, tc.opts, tc.options...)
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			tc.setup(t, w)
 			seq := latestSeq(t, w.db)
 
@@ -612,11 +617,12 @@ func TestRecordSwitches(t *testing.T) {
 // B12: Batch bounds voters per sweep.
 func TestSweepConvertsAtMostBatchVotersPerSweep(t *testing.T) {
 	w := newRecordsWorld(t, RecordWriterOptions{Mode: RecordsBoth, Interval: time.Minute, Batch: 1})
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
 	w.bridgedVoter(t, voterBob, bobDID, store.ConsentStateOK, false)
-	require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
-	require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
 	w.giveRepo(t, aliceDID)
 	w.giveRepo(t, bobDID)
 
@@ -636,12 +642,13 @@ func TestSweepConvertsAtMostBatchVotersPerSweep(t *testing.T) {
 // B12: no commit carries more than 100 ops; a larger backlog drains.
 func TestSweepCapsOpsPerCommit(t *testing.T) {
 	w := newRecordsWorld(t, recordsBoth)
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
 	for i := range 101 {
 		subject := fmt.Sprintf("https://lemmy.world/post/%d", 1000+i)
 		bridgeSubject(t, w.objects, subject, fmt.Sprintf("pacing%03d", i))
-		require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, i), voterAlice, subject), ""))
+		require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, i), voterAlice, subject), testGroupIRI))
 	}
 	w.giveRepo(t, aliceDID)
 
@@ -694,11 +701,12 @@ func TestOptOutBeforeTheRecordCommitStopsTheCreate(t *testing.T) {
 	w := newRecordsWorld(t, recordsBoth, withCommitter(func(w *recordsWorld, next RecordCommitter) RecordCommitter {
 		return &optOutFirstCommitter{database: w.db, next: next}
 	}))
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.eligibleVoter(t, voterAlice, aliceDID)
 	likeID := activityID(t, 1)
 
-	require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), testGroupIRI))
 
 	row := readVoteRow(t, w.db, likeID)
 	require.True(t, row.recordATURI.Valid, "the vote was marked for a record while alice was eligible")
@@ -750,17 +758,18 @@ func TestSoftDeletedSubjectReturnsTheVoteToTheAggregate(t *testing.T) {
 					return nil
 				})
 			}))
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			likeID := activityID(t, 1)
 			var seq int64
 			if tc.softDeleteInRefresh {
 				w.eligibleVoter(t, voterAlice, aliceDID)
 				seq = latestSeq(t, w.db)
-				require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), ""))
+				require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), testGroupIRI))
 				require.True(t, deleted, "the refresh hook must have soft-deleted the subject")
 			} else {
 				w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
-				require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), ""))
+				require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), testGroupIRI))
 				ageVotes(t, w.db, voterAlice, 3)
 				require.NoError(t, w.objects.SoftDelete(ctx, subjectPost))
 				w.giveRepo(t, aliceDID)
@@ -817,7 +826,7 @@ func TestSweepFailingVoterDoesNotStarveOthers(t *testing.T) {
 			name: "repair of a later voter",
 			setup: func(t *testing.T, w *recordsWorld) {
 				w.eligibleVoter(t, voterBob, bobDID) // bob's first commit fails: pending
-				require.NoError(t, w.agg.ApplyVote(context.Background(), like(activityID(t, 2), voterBob, subjectPost), ""))
+				require.NoError(t, w.agg.ApplyVote(context.Background(), like(activityID(t, 2), voterBob, subjectPost), testGroupIRI))
 				require.Equal(t, sql.NullString{String: "pending", Valid: true}, readVoteRow(t, w.db, activityID(t, 2)).recordState)
 			},
 			check: func(t *testing.T, w *recordsWorld) {
@@ -829,7 +838,7 @@ func TestSweepFailingVoterDoesNotStarveOthers(t *testing.T) {
 			name: "scrub of a voter no longer eligible",
 			setup: func(t *testing.T, w *recordsWorld) {
 				w.eligibleVoter(t, voterCarol, carolDID)
-				require.NoError(t, w.agg.ApplyVote(context.Background(), like(activityID(t, 2), voterCarol, subjectPost), ""))
+				require.NoError(t, w.agg.ApplyVote(context.Background(), like(activityID(t, 2), voterCarol, subjectPost), testGroupIRI))
 				require.Len(t, w.voteRecords(t, carolDID), 1)
 				_, err := w.db.Exec(`UPDATE bridged_actors SET consent_state = 'nobridge' WHERE ap_actor_id = $1`, voterCarol)
 				require.NoError(t, err)
@@ -843,7 +852,7 @@ func TestSweepFailingVoterDoesNotStarveOthers(t *testing.T) {
 			name: "conversion of an eligible voter",
 			setup: func(t *testing.T, w *recordsWorld) {
 				w.bridgedVoter(t, voterCarol, carolDID, store.ConsentStateOK, false)
-				require.NoError(t, w.agg.ApplyVote(context.Background(), like(activityID(t, 2), voterCarol, subjectPost), ""))
+				require.NoError(t, w.agg.ApplyVote(context.Background(), like(activityID(t, 2), voterCarol, subjectPost), testGroupIRI))
 				w.giveRepo(t, carolDID)
 			},
 			check: func(t *testing.T, w *recordsWorld) {
@@ -865,9 +874,10 @@ func TestSweepFailingVoterDoesNotStarveOthers(t *testing.T) {
 						return did == aliceDID
 					}}
 				}))
+			followCommunity(t, w.db, testGroupIRI, testDID)
 			ctx := context.Background()
 			w.eligibleVoter(t, voterAlice, aliceDID)
-			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), ""))
+			require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, 1), voterAlice, subjectPost), testGroupIRI))
 			require.Equal(t, sql.NullString{String: "pending", Valid: true}, readVoteRow(t, w.db, activityID(t, 1)).recordState)
 			tc.setup(t, w)
 
@@ -895,23 +905,24 @@ func TestFlipIsNeverSplitAcrossCommits(t *testing.T) {
 			return nil
 		})
 	}))
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.eligibleVoter(t, voterAlice, aliceDID)
 	// 99 Likes on distinct subjects stay pending (their refresh fails).
 	for i := range 99 {
 		subject := fmt.Sprintf("https://lemmy.world/post/%d", 2000+i)
 		bridgeSubject(t, w.objects, subject, fmt.Sprintf("split%03d", i))
-		require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, i), voterAlice, subject), ""))
+		require.NoError(t, w.agg.ApplyVote(ctx, like(activityID(t, i), voterAlice, subject), testGroupIRI))
 	}
 	likeZ, dislikeZ := activityID(t, 200), activityID(t, 201)
-	require.NoError(t, w.agg.ApplyVote(ctx, like(likeZ, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(likeZ, voterAlice, subjectPost), testGroupIRI))
 	require.Len(t, w.voteRecords(t, aliceDID), 1, "only the Like on Z is recorded")
 	require.Equal(t, map[string]int{"pending": 99, "written": 1}, recordStates(t, w.db))
 	failOthers = false
 	seq := latestSeq(t, w.db)
 
 	// Work in id order: 99 creates, Z's delete (op 100), Z's create (op 101).
-	require.NoError(t, w.agg.ApplyVote(ctx, dislike(dislikeZ, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, dislike(dislikeZ, voterAlice, subjectPost), testGroupIRI))
 
 	deletePath := recordPath(t, readVoteRow(t, w.db, likeZ).recordATURI.String)
 	createPath := recordPath(t, readVoteRow(t, w.db, dislikeZ).recordATURI.String)
@@ -961,15 +972,17 @@ func TestNativeSubjectVotes(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newRecordsWorld(t, recordsBoth)
+			// The native subject's community announces the vote.
+			followCommunity(t, w.db, testGroupIRI, nativeDID)
 			ctx := context.Background()
 			bridgeSubjectAs(t, w.objects, subjectNative, "3jzfcijpj2n7a", nativeDID, testCollection)
 			likeID := activityID(t, 1)
 			if tc.inline {
 				w.eligibleVoter(t, voterAlice, aliceDID)
-				require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectNative), ""))
+				require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectNative), testGroupIRI))
 			} else {
 				w.bridgedVoter(t, voterAlice, aliceDID, store.ConsentStateOK, false)
-				require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectNative), ""))
+				require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectNative), testGroupIRI))
 				assertServed(t, w.db, subjectNative, 1, 0)
 				if tc.preVerified {
 					setOriginCheck(t, w.db, likeID, "verified", time.Minute)
@@ -1007,15 +1020,16 @@ func TestFlipWithAFailedRefreshCommitsNothingUntilBothLand(t *testing.T) {
 			return nil
 		})
 	}))
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.eligibleVoter(t, voterAlice, aliceDID)
 	likeID, dislikeID := activityID(t, 1), activityID(t, 2)
-	require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), testGroupIRI))
 	require.Len(t, w.voteRecords(t, aliceDID), 1, "the Like must be recorded before the flip")
 	failing = true
 	seq := latestSeq(t, w.db)
 
-	require.NoError(t, w.agg.ApplyVote(ctx, dislike(dislikeID, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, dislike(dislikeID, voterAlice, subjectPost), testGroupIRI))
 
 	assert.Empty(t, firehoseOpsSince(t, w.db, aliceDID, seq), "no commit while the create is held back")
 	records := w.voteRecords(t, aliceDID)
@@ -1047,13 +1061,14 @@ func TestSweepRepairsAFailedRecordDelete(t *testing.T) {
 		gate = &failFirstCommitter{next: next, failed: true}
 		return gate
 	}))
+	followCommunity(t, w.db, testGroupIRI, testDID)
 	ctx := context.Background()
 	w.eligibleVoter(t, voterAlice, aliceDID)
 	likeID := activityID(t, 1)
-	require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.ApplyVote(ctx, like(likeID, voterAlice, subjectPost), testGroupIRI))
 	require.Len(t, w.voteRecords(t, aliceDID), 1, "alice's Like must be recorded")
 	gate.failed = false
-	require.NoError(t, w.agg.RetractVote(ctx, like(activityID(t, 99), voterAlice, subjectPost), ""))
+	require.NoError(t, w.agg.RetractVote(ctx, like(activityID(t, 99), voterAlice, subjectPost), testGroupIRI))
 	row := readVoteRow(t, w.db, likeID)
 	require.True(t, row.undone)
 	require.Equal(t, written(), row.recordState, "the failed delete leaves the undone row written")

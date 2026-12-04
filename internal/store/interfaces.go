@@ -928,6 +928,12 @@ type FederationPrefs interface {
 	// the two block each other (see consume/rev_gate.go's DEADLOCK NOTE).
 	UpsertTx(ctx context.Context, tx *sql.Tx, pref FederationPref) (*FederationPref, error)
 
+	// RecordAccountDeletionRequest atomically records the account tier's
+	// deletion request (enabled=false, delete_remote=true, source=account),
+	// leaving a standing non-account opt-out (source<>account, enabled=false)
+	// untouched.
+	RecordAccountDeletionRequest(ctx context.Context, did string) error
+
 	// Get returns the preference for a DID. A miss is an error satisfying
 	// errors.IsNotFound and MEANS default-on, not "unknown".
 	Get(ctx context.Context, did string) (*FederationPref, error)

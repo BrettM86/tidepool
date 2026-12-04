@@ -252,6 +252,88 @@ func TestFederationPrefs_UpsertNeverTouchesPurgedAt(t *testing.T) {
 	assert.True(t, got.PurgedAt.Equal(*purged.PurgedAt))
 }
 
+// TestFederationPrefs_RecordAccountDeletionRequestKeepsStandingOptOuts pins the
+// conditional upsert's WHERE: the account tier's request replaces any row
+// except a standing opt-out the user expressed through any non-account source.
+// The mutation this kills: a predicate that protects only 'record' rows, after
+// which a probe-sourced opt-out is repainted to 'account', and a failed purge
+// plus a confirmed-live withdrawal then deletes the user's own opt-out.
+// Standing opt-outs are seeded with delete_remote=false so a rewrite shows up
+// as delete_remote=true even if source were somehow kept.
+func TestFederationPrefs_RecordAccountDeletionRequestKeepsStandingOptOuts(t *testing.T) {
+	tests := []struct {
+		name       string
+		seed       *FederationPref
+		wantSource FederationPrefSource
+		wantDelete bool
+	}{
+		{name: "absent row becomes the account request",
+			wantSource: FederationPrefSourceAccount, wantDelete: true},
+		{name: "record opt-in is replaced",
+			seed:       &FederationPref{Enabled: true, Source: FederationPrefSourceRecord},
+			wantSource: FederationPrefSourceAccount, wantDelete: true},
+		{name: "record opt-out is kept",
+			seed:       &FederationPref{Enabled: false, Source: FederationPrefSourceRecord},
+			wantSource: FederationPrefSourceRecord, wantDelete: false},
+		{name: "probe opt-out is kept",
+			seed:       &FederationPref{Enabled: false, Source: FederationPrefSourceProbe},
+			wantSource: FederationPrefSourceProbe, wantDelete: false},
+		{name: "probe opt-in is replaced",
+			seed:       &FederationPref{Enabled: true, Source: FederationPrefSourceProbe},
+			wantSource: FederationPrefSourceAccount, wantDelete: true},
+		{name: "earlier account request is re-recorded",
+			seed:       &FederationPref{Enabled: false, DeleteRemote: true, Source: FederationPrefSourceAccount},
+			wantSource: FederationPrefSourceAccount, wantDelete: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			database := federationPrefsTestDB(t)
+			repo := NewFederationPrefs(database)
+			ctx := context.Background()
+
+			if tt.seed != nil {
+				seed := *tt.seed
+				seed.DID = testDID
+				_, err := repo.Upsert(ctx, seed)
+				require.NoError(t, err, "seed")
+			}
+
+			require.NoError(t, repo.RecordAccountDeletionRequest(ctx, testDID))
+
+			got, err := repo.Get(ctx, testDID)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantSource, got.Source)
+			assert.Equal(t, tt.wantDelete, got.DeleteRemote)
+			assert.False(t, got.Enabled, "every outcome is an opt-out")
+			assert.Nil(t, got.PurgedAt, "recording a request is not a purge")
+		})
+	}
+}
+
+// TestFederationPrefs_RecordAccountDeletionRequestNeverTouchesPurgedAt pins
+// purged_at's absence from the conditional upsert. The mutation this kills:
+// `purged_at = NULL` in its DO UPDATE SET, after which a redelivered deletion
+// blanks a committed purge and ClearRequestedPurge can then delete the row.
+func TestFederationPrefs_RecordAccountDeletionRequestNeverTouchesPurgedAt(t *testing.T) {
+	database := federationPrefsTestDB(t)
+	repo := NewFederationPrefs(database)
+	ctx := context.Background()
+
+	purged := mustPurgedPref(t, repo, testDID, FederationPrefSourceAccount)
+
+	require.NoError(t, repo.RecordAccountDeletionRequest(ctx, testDID))
+
+	got, err := repo.Get(ctx, testDID)
+	require.NoError(t, err)
+	require.NotNil(t, got.PurgedAt, "a redelivered deletion request cannot un-commit a purge")
+	assert.True(t, got.PurgedAt.Equal(*purged.PurgedAt), "the stamp is byte-for-byte the original")
+	assert.Equal(t, FederationPrefSourceAccount, got.Source)
+
+	cleared, err := repo.ClearRequestedPurge(ctx, testDID)
+	require.NoError(t, err)
+	assert.False(t, cleared, "the purged row is still out of ClearRequestedPurge's reach")
+}
+
 // ---------------------------------------------------------------------------
 // The transactional flavors (chunk 3 finding 4)
 // ---------------------------------------------------------------------------

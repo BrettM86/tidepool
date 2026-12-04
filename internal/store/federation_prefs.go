@@ -68,6 +68,27 @@ func (r *postgresFederationPrefs) upsert(ctx context.Context, ex execer, pref Fe
 	return stored, nil
 }
 
+func (r *postgresFederationPrefs) RecordAccountDeletionRequest(ctx context.Context, did string) error {
+	// The standing-opt-out rule lives in the DO UPDATE's WHERE, not in a prior
+	// read: Postgres evaluates it against the locked latest row version, so a
+	// user opt-out committed concurrently is seen and left alone. A skipped
+	// update is success. purged_at is not touched, as in upsert.
+	query := `
+		INSERT INTO federation_prefs (did, enabled, delete_remote, source, updated_at)
+		VALUES ($1, false, true, $2, now())
+		ON CONFLICT (did) DO UPDATE SET
+			enabled = EXCLUDED.enabled,
+			delete_remote = EXCLUDED.delete_remote,
+			source = EXCLUDED.source,
+			updated_at = now()
+		WHERE NOT (federation_prefs.source <> EXCLUDED.source AND federation_prefs.enabled = false)`
+
+	if _, err := r.db.ExecContext(ctx, query, did, string(FederationPrefSourceAccount)); err != nil {
+		return fmt.Errorf("record account deletion request %q: %w", did, err)
+	}
+	return nil
+}
+
 func (r *postgresFederationPrefs) Get(ctx context.Context, did string) (*FederationPref, error) {
 	query := `SELECT ` + federationPrefColumns + ` FROM federation_prefs WHERE did = $1`
 	pref, err := scanFederationPref(r.db.QueryRowContext(ctx, query, did))

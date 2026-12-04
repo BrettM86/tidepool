@@ -39,10 +39,14 @@ RUN git clone --depth 1 --branch ${LEMMY_VERSION} https://github.com/LemmyNet/le
 
 WORKDIR /lemmy
 
-# Debug build (no --release) — see header comment. The cache mount keeps the
-# cargo target dir across image rebuilds.
+# Debug build (no --release) — see header comment. Lemmy's own crates keep the
+# dev profile, so debug_assertions stays on and http federation still works.
+# Dependencies are compiled at opt-level 3: unoptimized, one user registration
+# (password hashing) costs 3-4 s of CPU on an actix worker and stalls other
+# requests on it past actix's 5 s timeout, so the suite saw intermittent 408s.
+# The cache mount keeps the cargo target dir across image rebuilds.
 RUN --mount=type=cache,target=/lemmy/target,sharing=locked \
-    cargo build \
+    cargo build --config 'profile.dev.package."*".opt-level=3' \
     && cp target/debug/lemmy_server /usr/local/bin/lemmy_server
 
 FROM debian:bookworm-slim

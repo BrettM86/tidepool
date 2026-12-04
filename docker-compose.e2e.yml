@@ -1191,6 +1191,9 @@ services:
         condition: service_healthy
       pictrs:
         condition: service_started
+      # Its pictrs url is a handle-tls site (e2e/handle-tls/Caddyfile).
+      handle-tls:
+        condition: service_healthy
     healthcheck:
       # /api/v3/site answers once migrations + setup (admin/site creation) ran.
       test: ["CMD", "curl", "-sf", "http://localhost/api/v3/site"]
@@ -1257,6 +1260,9 @@ services:
       lemmy2-postgres:
         condition: service_healthy
       pictrs2:
+        condition: service_healthy
+      # Its pictrs url is a handle-tls site (e2e/handle-tls/Caddyfile).
+      handle-tls:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost/api/v3/site"]
@@ -1325,6 +1331,9 @@ services:
       lemmy10-postgres:
         condition: service_healthy
       pictrs10:
+        condition: service_healthy
+      # Its pictrs url is a handle-tls site (e2e/handle-tls/Caddyfile).
+      handle-tls:
         condition: service_healthy
       inbox-capture:
         condition: service_healthy

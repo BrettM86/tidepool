@@ -19,7 +19,8 @@
     uri: "postgres://lemmy:lemmy@lemmy2-postgres:5432/lemmy"
   }
   pictrs: {
-    url: "http://pictrs2:8080/"
+    # Through handle-tls: Lemmy reusing an idle connection pict-rs is closing fails uploads (see e2e/handle-tls/Caddyfile).
+    url: "http://handle-tls:8551/"
     api_key: "e2e-pictrs-key"
   }
 }

@@ -138,7 +138,8 @@ func composeNetworkAliases(t *testing.T, serviceName string, node yaml.Node) []s
 }
 
 // caddySiteProxiesTo reports whether the Caddyfile text has a site block
-// opened by `<address> {` whose body has `reverse_proxy <upstream>`.
+// opened by `<address> {` whose body has `reverse_proxy <upstream>`, with or
+// without its own `{` block.
 func caddySiteProxiesTo(caddyfile, address, upstream string) bool {
 	lines := strings.Split(caddyfile, "\n")
 	for i, line := range lines {
@@ -148,7 +149,7 @@ func caddySiteProxiesTo(caddyfile, address, upstream string) bool {
 		depth := 1
 		for _, bodyLine := range lines[i+1:] {
 			trimmed := strings.TrimSpace(bodyLine)
-			if depth == 1 && trimmed == "reverse_proxy "+upstream {
+			if depth == 1 && (trimmed == "reverse_proxy "+upstream || trimmed == "reverse_proxy "+upstream+" {") {
 				return true
 			}
 			depth += strings.Count(trimmed, "{") - strings.Count(trimmed, "}")

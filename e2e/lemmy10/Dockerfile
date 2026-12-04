@@ -32,9 +32,12 @@ RUN git clone --depth 1 --branch ${LEMMY_VERSION} https://github.com/LemmyNet/le
 
 WORKDIR /lemmy
 
-# Debug build (no --release); see the header comment.
+# Debug build (no --release); see the header comment. As in the 0.19 build,
+# dependencies are compiled at opt-level 3 so a registration's password hashing
+# does not stall an actix worker past its 5 s request timeout (408s); Lemmy's
+# own crates keep the dev profile, so http federation still works.
 RUN --mount=type=cache,id=lemmy10-target,target=/lemmy/target,sharing=locked \
-    cargo build \
+    cargo build --config 'profile.dev.package."*".opt-level=3' \
     && cp target/debug/lemmy_server /usr/local/bin/lemmy_server
 
 FROM debian:trixie-slim

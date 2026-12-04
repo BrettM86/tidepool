@@ -6,11 +6,25 @@
 	skip_install_trust
 }
 
+# Imported into every reverse_proxy below. Lemmy and pict-rs (actix-web)
+# close an idle keep-alive connection after 5 seconds, while Caddy keeps idle
+# upstream connections for 2 minutes. Under CPU load Caddy sends a request on
+# a connection the upstream is closing at that moment and answers 502 or 408.
+# Opening a fresh connection per request avoids the race; the other peers get
+# the same transport so every proxy here follows one rule.
+(upstream_no_keepalive) {
+	transport http {
+		keepalive off
+	}
+}
+
 # HTTPS well-known for the reference PDS's native handle, signed by Caddy's
 # local CA (the bridge's only trust store).
 native-alice.pds.test {
 	tls internal
-	reverse_proxy relay:3001
+	reverse_proxy relay:3001 {
+		import upstream_no_keepalive
+	}
 }
 
 # The same for every other account the e2e suite creates on the reference
@@ -21,7 +35,9 @@ native-alice.pds.test {
 # passes through unchanged.
 *.pds.test {
 	tls internal
-	reverse_proxy relay:3001
+	reverse_proxy relay:3001 {
+		import upstream_no_keepalive
+	}
 }
 
 # The same for accounts in the native handle space (<label>.coves-users.test,
@@ -31,14 +47,18 @@ native-alice.pds.test {
 # not this site: a wildcard certificate does not cover the apex.
 *.coves-users.test {
 	tls internal
-	reverse_proxy relay:3001
+	reverse_proxy relay:3001 {
+		import upstream_no_keepalive
+	}
 }
 
 # HTTPS for the Coves AppView's instance did:web host: Tidepool's label
 # consumer reads https://coves-appview.test/.well-known/did.json here.
 coves-appview.test {
 	tls internal
-	reverse_proxy relay:8081
+	reverse_proxy relay:8081 {
+		import upstream_no_keepalive
+	}
 }
 
 # PieFed (profile piefed) federates as https://piefed.test: the bridge and
@@ -46,14 +66,18 @@ coves-appview.test {
 # which Flask's SERVER_NAME needs.
 piefed.test {
 	tls internal
-	reverse_proxy piefed:5000
+	reverse_proxy piefed:5000 {
+		import upstream_no_keepalive
+	}
 }
 
 # PyLova (profile pylova) federates as https://pylova.test, as PieFed does
 # above.
 pylova.test {
 	tls internal
-	reverse_proxy pylova:5000
+	reverse_proxy pylova:5000 {
+		import upstream_no_keepalive
+	}
 }
 
 # Mbin (profile mbin) federates as https://mbin.test. Mbin serves plain http
@@ -64,6 +88,7 @@ pylova.test {
 mbin.test {
 	tls internal
 	reverse_proxy mbin:80 {
+		import upstream_no_keepalive
 		header_up Host mbin.test
 	}
 }
@@ -91,15 +116,21 @@ fixtures.test {
 # Later peer lanes add their own site here. The Host header passes through
 # unchanged, as it did when Lemmy published 8541 itself.
 http://:8541 {
-	reverse_proxy lemmy:80
+	reverse_proxy lemmy:80 {
+		import upstream_no_keepalive
+	}
 }
 
 http://:8542 {
-	reverse_proxy lemmy2:80
+	reverse_proxy lemmy2:80 {
+		import upstream_no_keepalive
+	}
 }
 
 http://:8543 {
-	reverse_proxy lemmy10:80
+	reverse_proxy lemmy10:80 {
+		import upstream_no_keepalive
+	}
 }
 
 # PieFed's API for the host, over https because its SERVER_NAME and
@@ -111,6 +142,7 @@ http://:8543 {
 https://piefed.test:8544 {
 	tls internal
 	reverse_proxy piefed:5000 {
+		import upstream_no_keepalive
 		header_up Host piefed.test
 	}
 }
@@ -119,6 +151,7 @@ https://piefed.test:8544 {
 https://pylova.test:8545 {
 	tls internal
 	reverse_proxy pylova:5000 {
+		import upstream_no_keepalive
 		header_up Host pylova.test
 	}
 }
@@ -128,6 +161,32 @@ https://pylova.test:8545 {
 https://mbin.test:8546 {
 	tls internal
 	reverse_proxy mbin:80 {
+		import upstream_no_keepalive
 		header_up Host mbin.test
+	}
+}
+
+# Each Lemmy reaches its pict-rs here (pictrs url in e2e/lemmy/*.hjson and
+# e2e/lemmy10/lemmy10.hjson) instead of directly. Lemmy's HTTP client keeps
+# idle connections for 90 seconds, longer than pict-rs's 5, so it would hit
+# the same race; Caddy's 5-minute idle timeout means Lemmy closes its side
+# first, and the upstream_no_keepalive import above means Caddy never reuses
+# a pict-rs connection. Reached on the tidepool-e2e-peers network only; not
+# published on the host.
+http://:8550 {
+	reverse_proxy pictrs:8080 {
+		import upstream_no_keepalive
+	}
+}
+
+http://:8551 {
+	reverse_proxy pictrs2:8080 {
+		import upstream_no_keepalive
+	}
+}
+
+http://:8552 {
+	reverse_proxy pictrs10:8080 {
+		import upstream_no_keepalive
 	}
 }

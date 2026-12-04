@@ -158,6 +158,22 @@ func (r *postgresAPObjects) DeletedInTx(ctx context.Context, tx *sql.Tx, apID st
 	return deletedAt.Valid, nil
 }
 
+func (r *postgresAPObjects) ATURIInTx(ctx context.Context, tx *sql.Tx, apID string) (string, error) {
+	if tx == nil {
+		return "", errors.NewValidationError("tx", "must not be nil")
+	}
+	var atURI string
+	err := tx.QueryRowContext(ctx,
+		`SELECT at_uri FROM ap_objects WHERE ap_id = $1`, apID).Scan(&atURI)
+	if stderrors.Is(err, sql.ErrNoRows) {
+		return "", errors.NewNotFoundError("ap_object", apID)
+	}
+	if err != nil {
+		return "", fmt.Errorf("read at_uri for ap_object %q: %w", apID, err)
+	}
+	return atURI, nil
+}
+
 func (r *postgresAPObjects) GetByATURI(ctx context.Context, atURI string) (*APObjectMapping, error) {
 	query := `SELECT` + apObjectColumns + ` FROM ap_objects WHERE at_uri = $1`
 	mapping, err := scanAPObject(r.db.QueryRowContext(ctx, query, atURI))

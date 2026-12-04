@@ -864,6 +864,177 @@ func TestPartiallyStaleRaceKeepsRecordAndMapping(t *testing.T) {
 	}
 }
 
+// TestSameCommunityRaceAtAnotherPositionKeepsRecordAndMapping: two first
+// materializations of one post or comment, both bound to D, both read "no
+// mapping", but the loser's delivery places the record somewhere else — a
+// `published` with real microseconds where the winner's had none (so
+// DeterministicTID hash-fills the winner's micros and the rkeys differ), or
+// attributedTo another lemmy.zip user (so the repo differs). The community
+// check cannot tell them apart, yet committing would sign a second record for
+// the id and repoint the mapping at it, orphaning the winner's.
+//
+// The loser's commit is refused and writes nothing, but it is not a skip: it
+// is the same object in the same community, so a retry finds the winner's
+// mapping, pins the record to the winner's coordinates and applies the
+// delivery as an edit there. A skip would be acked and never retried, losing
+// the delivery's content. The error names both at-uris.
+//
+// staleReads is 0: every read of the id, the commit's own mapping read
+// included, says "unmapped", so the loser reaches its commit as a create and
+// only commitRecord's in-transaction re-read of the mapping (ATURIInTx, under
+// the global commit lock) can meet the winner. That is the widest window; a
+// narrower one (1, as in TestPartiallyStaleRaceKeepsRecordAndMapping) would
+// send the commit down the edit path at the loser's own position.
+func TestSameCommunityRaceAtAnotherPositionKeepsRecordAndMapping(t *testing.T) {
+	const (
+		racedPost  = "https://lemmy.zip/post/98301"
+		threadPost = "https://lemmy.zip/post/98302"
+		racedNote  = "https://lemmy.zip/comment/98303"
+	)
+	communityD := testDIDFor("elsewhere", "lemmy.world")
+	materializePost := func(ctx context.Context, t *testing.T, m *Materializer, doc map[string]any) (*Result, error) {
+		return m.MaterializePost(ctx, mustObject(t, doc), bindingCommunityD)
+	}
+	materializeComment := func(ctx context.Context, t *testing.T, m *Materializer, doc map[string]any) (*Result, error) {
+		return m.MaterializeComment(ctx, mustObject(t, doc), bindingCommunityD)
+	}
+
+	cases := []struct {
+		name        string
+		apID        string
+		path        string
+		winner      map[string]any
+		loser       map[string]any
+		loserAuthor string
+		// field is the record field carrying the delivery's text.
+		field       string
+		winnerText  string
+		loserText   string
+		materialize func(ctx context.Context, t *testing.T, m *Materializer, doc map[string]any) (*Result, error)
+	}{
+		{
+			name:        "post with a different published, so a different rkey",
+			apID:        racedPost,
+			path:        "/post/98301",
+			winner:      page(racedPost, bindingAuthor, bindingCommunityD, "a post in D", "2026-10-01T16:10:00Z"),
+			loser:       page(racedPost, bindingAuthor, bindingCommunityD, "a post in D, re-served", "2026-10-01T16:10:00.123456Z"),
+			loserAuthor: bindingAuthor,
+			field:       "title",
+			winnerText:  "a post in D",
+			loserText:   "a post in D, re-served",
+			materialize: materializePost,
+		},
+		{
+			name:        "post with a different same-authority author, so a different repo",
+			apID:        racedPost,
+			path:        "/post/98301",
+			winner:      page(racedPost, bindingAuthor, bindingCommunityD, "a post in D", "2026-10-01T16:10:00Z"),
+			loser:       page(racedPost, bindingReplier, bindingCommunityD, "a post in D, re-attributed", "2026-10-01T16:10:00Z"),
+			loserAuthor: bindingReplier,
+			field:       "title",
+			winnerText:  "a post in D",
+			loserText:   "a post in D, re-attributed",
+			materialize: materializePost,
+		},
+		{
+			name:        "comment with a different published, so a different rkey",
+			apID:        racedNote,
+			path:        "/comment/98303",
+			winner:      noteIn(racedNote, bindingAuthor, threadPost, bindingCommunityD, "a comment in D", "2026-10-01T16:11:00Z"),
+			loser:       noteIn(racedNote, bindingAuthor, threadPost, bindingCommunityD, "a comment in D, re-served", "2026-10-01T16:11:00.123456Z"),
+			loserAuthor: bindingAuthor,
+			field:       "content",
+			winnerText:  "a comment in D",
+			loserText:   "a comment in D, re-served",
+			materialize: materializeComment,
+		},
+		{
+			name:        "comment with a different same-authority author, so a different repo",
+			apID:        racedNote,
+			path:        "/comment/98303",
+			winner:      noteIn(racedNote, bindingAuthor, threadPost, bindingCommunityD, "a comment in D", "2026-10-01T16:11:00Z"),
+			loser:       noteIn(racedNote, bindingReplier, threadPost, bindingCommunityD, "a comment in D, re-attributed", "2026-10-01T16:11:00Z"),
+			loserAuthor: bindingReplier,
+			field:       "content",
+			winnerText:  "a comment in D",
+			loserText:   "a comment in D, re-attributed",
+			materialize: materializeComment,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			serveBindingWorld(h)
+			ensureCommunities(t, h, bindingCommunityD)
+			ctx := context.Background()
+			// The loser's author is already bridged, so a refusal that comes
+			// after author placement still leaves the state unchanged.
+			_, err := h.m.EnsureActor(ctx, &ap.Object{ID: bindingReplier})
+			require.NoError(t, err)
+			// The thread the comment cases reply in.
+			thread := page(threadPost, bindingAuthor, bindingCommunityD, "a thread", "2026-10-01T16:00:00Z")
+			h.serveObject("/post/98302", thread)
+			_, err = h.m.MaterializePost(ctx, mustObject(t, thread), bindingCommunityD)
+			require.NoError(t, err)
+
+			first, err := tc.materialize(ctx, t, h.m, tc.winner)
+			require.NoError(t, err)
+			won, err := h.objects.GetByAPID(ctx, tc.apID)
+			require.NoError(t, err)
+			h.serveObject(tc.path, tc.loser)
+
+			// The at-uri the loser computes for itself: its author's repo and
+			// the rkey its own `published` derives.
+			loserActor, err := h.actors.GetByAPActorID(ctx, tc.loserAuthor)
+			require.NoError(t, err)
+			loserRKey, err := recordRKey(mustObject(t, tc.loser))
+			require.NoError(t, err)
+			loserURI := "at://" + loserActor.DID + "/" + won.Collection + "/" + loserRKey
+			require.NotEqual(t, first.ATURI, loserURI, "precondition: the loser computes another position")
+			before := captureContentState(t, h)
+
+			racing := *h.m
+			racing.objects = &staleMappingObjects{APObjects: h.objects, staleAPID: tc.apID}
+			res, err := tc.materialize(ctx, t, &racing, tc.loser)
+			require.Error(t, err, "the losing delivery must not commit a second record for the id")
+			assert.Nil(t, res)
+			assert.False(t, IsSkip(err), "a position race is retryable, not a skip: got %v", err)
+			assert.ErrorIs(t, err, errPositionRaced)
+			assert.Contains(t, err.Error(), first.ATURI, "the error names the winner's at-uri")
+			assert.Contains(t, err.Error(), loserURI, "the error names the at-uri this delivery computed")
+
+			assert.Equal(t, before, captureContentState(t, h), "the losing delivery writes nothing")
+			mapping, err := h.objects.GetByAPID(ctx, tc.apID)
+			require.NoError(t, err)
+			assert.Equal(t, first.ATURI, mapping.ATURI, "the mapping still names the winner's record")
+			assert.Equal(t, first.CID, mapping.CID)
+			assert.Equal(t, communityD, mapping.CommunityDID)
+			record, recordCID, err := h.manager.GetRecord(ctx, won.DID, won.Collection, won.RKey)
+			require.NoError(t, err)
+			assert.Equal(t, first.CID, recordCID, "the winner's record still stands")
+			assert.Equal(t, tc.winnerText, record[tc.field])
+
+			// The retry sees the winner's mapping and lands as an edit at the
+			// winner's position.
+			retried, err := tc.materialize(ctx, t, h.m, tc.loser)
+			require.NoError(t, err, "a retry of the losing delivery applies as an edit")
+			assert.Equal(t, first.ATURI, retried.ATURI, "the retry commits at the winner's position")
+			mapping, err = h.objects.GetByAPID(ctx, tc.apID)
+			require.NoError(t, err)
+			assert.Equal(t, first.ATURI, mapping.ATURI)
+			assert.Equal(t, won.DID, mapping.DID)
+			assert.Equal(t, won.Collection, mapping.Collection)
+			assert.Equal(t, won.RKey, mapping.RKey)
+			assert.Equal(t, retried.CID, mapping.CID)
+			record, _, err = h.manager.GetRecord(ctx, won.DID, won.Collection, won.RKey)
+			require.NoError(t, err)
+			assert.Equal(t, tc.loserText, record[tc.field], "the winner's record carries the retried delivery's content")
+			_, _, err = h.manager.GetRecord(ctx, loserActor.DID, won.Collection, loserRKey)
+			assert.True(t, errors.IsNotFound(err), "no record exists at the loser's computed position (err=%v)", err)
+		})
+	}
+}
+
 // TestDeletedLegacyCommentKeepsItsCommunityForRestore: a pre-016 comment
 // mapping has no community_did, and its community is derived from the records.
 // Deleting the comment deletes the very record that derivation reads, so the

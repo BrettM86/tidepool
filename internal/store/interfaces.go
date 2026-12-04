@@ -138,6 +138,13 @@ type APObjects interface {
 	// error satisfying errors.IsNotFound.
 	DeletedInTx(ctx context.Context, tx *sql.Tx, apID string) (bool, error)
 
+	// ATURIInTx returns the at-uri the mapping for apID currently names
+	// (soft-deleted rows included), read ON THE GIVEN TRANSACTION so a
+	// commit's side effect sees a mapping a concurrent commit stored after
+	// its own pre-commit read. A missing mapping is an error satisfying
+	// errors.IsNotFound.
+	ATURIInTx(ctx context.Context, tx *sql.Tx, apID string) (string, error)
+
 	// GetByATURI returns the mapping for an at-uri, including soft-deleted
 	// rows.
 	GetByATURI(ctx context.Context, atURI string) (*APObjectMapping, error)

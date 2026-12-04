@@ -140,6 +140,18 @@ func skip(apID, reason string) error { return &SkipError{APID: apID, Reason: rea
 // as a skip.
 var errCommunityBindingRaced = stderrors.New("materialize: content was bound to another community concurrently")
 
+// errPositionRaced marks a content commit that found, inside its transaction,
+// the AP id already mapped to a record at another at-uri: a concurrent first
+// materialization placed it elsewhere (another rkey from a restated
+// `published`, or another author's repo) after this commit's mapping read.
+// Committing would sign a second record for the id and repoint the mapping at
+// it, orphaning the first. Returned from inside the commit transaction so the
+// record write rolls back with it. commitRecord returns it as a retryable
+// error, not a skip: the loser is the same object in the same community, so a
+// retry finds the winner's mapping, pins the record to its coordinates and
+// applies the delivery as an edit there.
+var errPositionRaced = stderrors.New("materialize: content was placed at another position concurrently")
+
 // isContentCollection reports whether collection holds community content —
 // posts of either era and comments — as opposed to profiles.
 func isContentCollection(collection string) bool {
@@ -546,6 +558,22 @@ func (m *Materializer) commitRecord(ctx context.Context, did, collection, rkey s
 		// The parent edge too: what the committed record replies to, which a
 		// withReplies removal walks down.
 		mapping.ParentATURI = mappingParentATURI(collection, record)
+		// Content keeps the position its first materialization gave it: an
+		// edit or re-delivery is pinned to the stored coordinates before it
+		// gets here, so a mapping naming another at-uri can only be a racer
+		// that committed after this delivery read "unmapped". Read on the
+		// commit's transaction, under the global commit lock, so that racer
+		// is seen. Profiles are left out: their position is their actor's.
+		if isContentCollection(collection) {
+			current, err := m.objects.ATURIInTx(ctx, tx, obj.ID)
+			if err != nil && !errors.IsNotFound(err) {
+				return fmt.Errorf("materialize: re-check mapping for %s: %w", obj.ID, err)
+			}
+			if err == nil && current != subjectURI {
+				return fmt.Errorf("%w: %s is mapped at %s, this delivery computed %s",
+					errPositionRaced, obj.ID, current, subjectURI)
+			}
+		}
 		var mapErr error
 		stored, mapErr = m.objects.PutMappingTx(ctx, tx, mapping)
 		if mapErr != nil {
@@ -618,6 +646,9 @@ func (m *Materializer) commitRecord(ctx context.Context, did, collection, rkey s
 		if stderrors.Is(err, errCommunityBindingRaced) {
 			return nil, skip(obj.ID, "a concurrent materialization bound it to another community first")
 		}
+		if stderrors.Is(err, errPositionRaced) {
+			return nil, err
+		}
 		if err != nil {
 			return nil, fmt.Errorf("materialize: put %s/%s/%s for %s: %w", did, collection, rkey, obj.ID, err)
 		}
@@ -650,6 +681,9 @@ func (m *Materializer) commitRecord(ctx context.Context, did, collection, rkey s
 		}
 		if stderrors.Is(err, errCommunityBindingRaced) {
 			return nil, skip(obj.ID, "a concurrent materialization bound it to another community first")
+		}
+		if stderrors.Is(err, errPositionRaced) {
+			return nil, err
 		}
 		if err != nil {
 			return nil, fmt.Errorf("materialize: put %s/%s/%s for %s: %w", did, collection, rkey, obj.ID, err)

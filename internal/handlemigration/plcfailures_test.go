@@ -264,27 +264,39 @@ func TestRunner_FinalizesPLCAcceptedWhenContextCancelledAfterResponse(t *testing
 	assertFinalizedRename(t, h, plcFailureDID, plcOldHandle, plcNewHandle)
 }
 
-func TestRunner_PLC400RejectedKeepsReservationAndContinues(t *testing.T) {
-	h := newRenameHarness(t)
-	first := h.insertOldActor(t, plcFailureDID, "https://example.com/u/alice", plcOldHandle, "alice")
-	h.insertOldActor(t, plcNextDID, "https://example.com/u/bob", "bob.example-com.tidepool.test", "bob")
-	h.plc.postStatuses = map[string]int{"/" + plcFailureDID: http.StatusBadRequest}
-	h.plc.postBodies = map[string]string{"/" + plcFailureDID: `{"message":"Invalid signature"}`}
-	require.NoError(t, h.runner.Run(t.Context(), []string{plcFailureDID, plcNextDID}))
-	requests, _ := h.plc.snapshot()
-	require.Len(t, plcRequestsFor(requests, http.MethodPost, "/"+plcFailureDID), 1)
-	assertPendingRename(t, h, plcFailureDID, plcOldHandle, plcNewHandle, first.ID)
-	code, message := migrationFailure(t, h, plcFailureDID)
-	require.Equal(t, sql.NullString{String: "plc_rejected", Valid: true}, code)
-	require.True(t, message.Valid)
-	require.Contains(t, message.String, "Invalid signature")
-	resolver := identity.NewStoreResolver(h.actors, "tidepool.test", "")
-	for _, handle := range []string{plcOldHandle, plcNewHandle} {
-		resolved, err := resolver.ResolveHandle(t.Context(), handle)
-		require.NoError(t, err)
-		require.Equal(t, plcFailureDID, resolved)
+func TestRunner_PLCRejectedKeepsReservationAndContinues(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		body        string
+		wantMessage string
+	}{
+		{name: "400 invalid signature", status: http.StatusBadRequest, body: `{"message":"Invalid signature"}`, wantMessage: "Invalid signature"},
+		{name: "412 DID not registered", status: http.StatusPreconditionFailed, body: `{"message":"DID not registered"}`, wantMessage: "DID not registered"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRenameHarness(t)
+			first := h.insertOldActor(t, plcFailureDID, "https://example.com/u/alice", plcOldHandle, "alice")
+			h.insertOldActor(t, plcNextDID, "https://example.com/u/bob", "bob.example-com.tidepool.test", "bob")
+			h.plc.postStatuses = map[string]int{"/" + plcFailureDID: tc.status}
+			h.plc.postBodies = map[string]string{"/" + plcFailureDID: tc.body}
+			require.NoError(t, h.runner.Run(t.Context(), []string{plcFailureDID, plcNextDID}))
+			requests, _ := h.plc.snapshot()
+			require.Len(t, plcRequestsFor(requests, http.MethodPost, "/"+plcFailureDID), 1)
+			assertPendingRename(t, h, plcFailureDID, plcOldHandle, plcNewHandle, first.ID)
+			code, message := migrationFailure(t, h, plcFailureDID)
+			require.Equal(t, sql.NullString{String: "plc_rejected", Valid: true}, code)
+			require.True(t, message.Valid)
+			require.Contains(t, message.String, tc.wantMessage)
+			resolver := identity.NewStoreResolver(h.actors, "tidepool.test", "")
+			for _, handle := range []string{plcOldHandle, plcNewHandle} {
+				resolved, err := resolver.ResolveHandle(t.Context(), handle)
+				require.NoError(t, err)
+				require.Equal(t, plcFailureDID, resolved)
+			}
+			assertFinalizedRename(t, h, plcNextDID, "bob.example-com.tidepool.test", "bob.example.com.ap.tidepool.test")
+		})
 	}
-	assertFinalizedRename(t, h, plcNextDID, "bob.example-com.tidepool.test", "bob.example.com.ap.tidepool.test")
 }
 
 type plcTimeout struct{}

@@ -132,9 +132,11 @@ Details:
 - Reconciliation: the job reads PLC `/log/last` again before submitting and
   after an unclear result. If the head already lists the target, it
   finalizes the actor without a second operation.
+- Handle-update POSTs send `If-Match: *`, so PLC refuses an update for a
+  DID it has no record of. Genesis POSTs never send `If-Match`.
 - Error codes in `handle_migration_error`:
-  - `plc_rejected`: PLC answered 400. The body is kept in
-    `handle_migration_message`.
+  - `plc_rejected`: PLC answered 400, or 412 (DID not registered) to the
+    `If-Match: *` update. The body is kept in `handle_migration_message`.
   - `plc_not_controlled`: the escrow key is not in `rotationKeys`, or the
     head is a tombstone or a legacy create.
   - `handle_invalid`

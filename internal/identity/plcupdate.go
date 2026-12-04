@@ -290,6 +290,10 @@ func (m *Minter) postHandleUpdate(ctx context.Context, did, newHandle, rotationD
 		}
 		request.Header.Set("Content-Type", "application/json")
 		request.Header.Set("User-Agent", m.userAgent)
+		// If-Match: * marks this POST as an update of an existing DID, so
+		// plc.directory applies its generous per-IP update limit. A 412 then
+		// means the DID is not registered. The genesis POST must not carry it.
+		request.Header.Set("If-Match", "*")
 		if err := beforeSubmit(ctx); err != nil {
 			return HandleUpdateResult{}, fmt.Errorf("identity: before PLC handle update for %s: %w", did, err)
 		}
@@ -312,6 +316,8 @@ func (m *Minter) postHandleUpdate(ctx context.Context, did, newHandle, rotationD
 			return HandleUpdateResult{Outcome: HandleUpdateApplied}, nil
 		case status == http.StatusBadRequest:
 			return m.reconcileHandleUpdate(ctx, did, newHandle, rotationDIDKey, signed, status, strings.TrimSpace(string(message)))
+		case status == http.StatusPreconditionFailed:
+			return HandleUpdateResult{Outcome: HandleUpdateRejected, Message: strings.TrimSpace(string(message))}, nil
 		case status == http.StatusTooManyRequests || status >= 500:
 			if attempt == maxPLCUpdateAttempts {
 				return HandleUpdateResult{}, fmt.Errorf("identity: POST PLC handle update for %s: %w: status %d after %d attempts", did, transient, status, attempt)

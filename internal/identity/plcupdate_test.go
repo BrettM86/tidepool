@@ -578,12 +578,14 @@ func TestUpdateHandle_NilHookHoldsEachPOSTForTheBudget(t *testing.T) {
 		postsHeld     int
 		hold          time.Duration
 		wantPostTimes []time.Time
+		wantIfMatch   [][]string
 	}{
 		{
 			name:          "first POST waits for its slot",
 			spendSlot:     true,
 			hold:          12 * time.Second,
 			wantPostTimes: []time.Time{clockStart.Add(12 * time.Second)},
+			wantIfMatch:   [][]string{{"*"}},
 		},
 		{
 			name:          "retry after a 429 waits for the pause end",
@@ -591,6 +593,7 @@ func TestUpdateHandle_NilHookHoldsEachPOSTForTheBudget(t *testing.T) {
 			postsHeld:     1,
 			hold:          120 * time.Second,
 			wantPostTimes: []time.Time{clockStart, clockStart.Add(120 * time.Second)},
+			wantIfMatch:   [][]string{{"*"}, {"*"}},
 		},
 		{
 			name:          "retry after a 5xx waits for its slot",
@@ -598,6 +601,7 @@ func TestUpdateHandle_NilHookHoldsEachPOSTForTheBudget(t *testing.T) {
 			postsHeld:     1,
 			hold:          12 * time.Second,
 			wantPostTimes: []time.Time{clockStart, clockStart.Add(12 * time.Second)},
+			wantIfMatch:   [][]string{{"*"}, {"*"}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -623,8 +627,33 @@ func TestUpdateHandle_NilHookHoldsEachPOSTForTheBudget(t *testing.T) {
 			require.NoError(t, update.result(t))
 			require.Equal(t, HandleUpdateApplied, result.Outcome)
 			require.Equal(t, tc.wantPostTimes, fixture.plc.postTimes())
+			require.Equal(t, tc.wantIfMatch, fixture.plc.postIfMatch(), "every POST, retries included, must carry If-Match: *")
 		})
 	}
+}
+
+func TestUpdateHandle_POSTCarriesIfMatchStar(t *testing.T) {
+	fixture := newBudgetFixture(t, budgetFixtureOptions{})
+
+	result, err := fixture.minter.UpdateHandle(t.Context(), budgetTestDID, budgetTestHandle, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, HandleUpdateApplied, result.Outcome)
+	require.Equal(t, [][]string{{"*"}}, fixture.plc.postIfMatch(), "an update POST must flag the DID as existing")
+}
+
+func TestUpdateHandle_PreconditionFailedIsRejectedWithoutRetry(t *testing.T) {
+	fixture := newBudgetFixture(t, budgetFixtureOptions{
+		post: func(string, int) plcResponse {
+			return plcResponse{status: http.StatusPreconditionFailed, body: "DID not registered"}
+		},
+	})
+
+	result, err := fixture.minter.UpdateHandle(t.Context(), budgetTestDID, budgetTestHandle, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, HandleUpdateResult{Outcome: HandleUpdateRejected, Message: "DID not registered"}, result)
+	require.Equal(t, 1, fixture.plc.postCount(), "a 412 is final and must not be retried")
 }
 
 func TestUpdateHandle_EveryHeadReadRateLimitedPausesWithoutPOST(t *testing.T) {

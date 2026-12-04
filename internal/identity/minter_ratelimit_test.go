@@ -43,6 +43,7 @@ var plcRateLimited120 = plcResponse{
 type plcResponse struct {
 	status  int
 	headers map[string]string
+	body    string
 }
 
 func (r plcResponse) write(w http.ResponseWriter) {
@@ -50,11 +51,14 @@ func (r plcResponse) write(w http.ResponseWriter) {
 		w.Header().Set(name, value)
 	}
 	w.WriteHeader(r.status)
+	_, _ = io.WriteString(w, r.body)
 }
 
 type plcPost struct {
 	path string
 	at   time.Time
+	// ifMatch holds every If-Match value the POST carried; nil when absent.
+	ifMatch []string
 }
 
 // scriptedPLC is an httptest PLC directory stamping POST arrival with the
@@ -92,7 +96,7 @@ func (p *scriptedPLC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.mutex.Lock()
 		p.attempts[r.URL.Path]++
 		attempt := p.attempts[r.URL.Path]
-		p.posts = append(p.posts, plcPost{path: r.URL.Path, at: p.clock.Now()})
+		p.posts = append(p.posts, plcPost{path: r.URL.Path, at: p.clock.Now(), ifMatch: r.Header.Values("If-Match")})
 		p.mutex.Unlock()
 		if p.post != nil {
 			if response := p.post(r.URL.Path, attempt); response.status != 0 {
@@ -121,6 +125,17 @@ func (p *scriptedPLC) postTimes() []time.Time {
 		times = append(times, post.at)
 	}
 	return times
+}
+
+// postIfMatch lists each POST's If-Match values in arrival order.
+func (p *scriptedPLC) postIfMatch() [][]string {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	values := make([][]string, 0, len(p.posts))
+	for _, post := range p.posts {
+		values = append(values, post.ifMatch)
+	}
+	return values
 }
 
 func (p *scriptedPLC) awaitPosts(t *testing.T, count int) {
@@ -258,6 +273,15 @@ func TestMintActor_ServerErrorKeepsOrphanLogAndDoesNotPause(t *testing.T) {
 	require.Contains(t, fixture.logs.String(), orphanLogText, "a 5xx may have registered the op")
 	fixture.clock.Advance(12 * time.Second)
 	require.True(t, fixture.budget.Allow(), "a 5xx must not pause the budget")
+}
+
+func TestMintActor_GenesisPOSTCarriesNoIfMatch(t *testing.T) {
+	fixture := newBudgetFixture(t, budgetFixtureOptions{})
+
+	_, err := fixture.minter.MintActor(t.Context(), budgetMintRequest)
+
+	require.NoError(t, err)
+	require.Equal(t, [][]string{nil}, fixture.plc.postIfMatch(), "a genesis POST creates the DID and must not send If-Match")
 }
 
 func TestMintActor_BeforeSubmitErrorSendsNothing(t *testing.T) {

@@ -360,15 +360,26 @@ func RenderObject(userOrigin, mediaBaseURL string, snapshot []byte) (map[string]
 // object carries the same `updated` the Update delivered.
 const SnapshotEditedKey = "edited"
 
+// SnapshotPreviousUpdatedKey holds the `updated` (RFC 3339) last delivered for
+// the object, so the next edit's `updated` can be kept strictly after it.
+const SnapshotPreviousUpdatedKey = "previousUpdated"
+
 // SetUpdated sets object["updated"] to the edit's time: the snapshot's rev as a
 // TID, else its Jetstream timeUs. Lemmy 0.19.20 applies an Update only when its
 // updated is strictly later than the copy it holds (its stored updated, else
-// published, which is record.createdAt). A time at or before record.createdAt,
-// or no time at all, becomes createdAt + 1 ms. That clears published for the
-// first edit, but every later floored edit repeats the same time, so Lemmy
-// applies only the first of them. Nothing is set when neither the rev, timeUs
-// nor createdAt yields a time.
+// published, which is record.createdAt). So a time at or before the later of
+// record.createdAt and the snapshot's previousUpdated, or no time at all,
+// becomes that later time + 1 ms, and repeated floored edits keep advancing.
+// Nothing is set when neither the rev, timeUs, createdAt nor previousUpdated
+// yields a time.
 func SetUpdated(object, snapshot map[string]any) {
+	if edited, ok := updatedTime(snapshot); ok {
+		object["updated"] = edited.UTC().Format(time.RFC3339Nano)
+	}
+}
+
+// updatedTime is the `updated` SetUpdated renders for snapshot, if any.
+func updatedTime(snapshot map[string]any) (time.Time, bool) {
 	var edited time.Time
 	rev, _ := snapshot["rev"].(string)
 	if tid, err := syntax.ParseTID(rev); err == nil {
@@ -376,15 +387,47 @@ func SetUpdated(object, snapshot map[string]any) {
 	} else if timeUs, ok := snapshot["timeUs"].(float64); ok && timeUs > 0 {
 		edited = time.UnixMicro(int64(timeUs))
 	}
+	var floor time.Time
 	record, _ := snapshot["record"].(map[string]any)
 	createdAt, _ := record["createdAt"].(string)
-	if published, err := time.Parse(time.RFC3339, createdAt); err == nil && !edited.After(published) {
-		edited = published.Add(time.Millisecond)
+	if published, err := time.Parse(time.RFC3339, createdAt); err == nil {
+		floor = published
 	}
-	if edited.IsZero() {
-		return
+	previous, _ := snapshot[SnapshotPreviousUpdatedKey].(string)
+	if delivered, err := time.Parse(time.RFC3339Nano, previous); err == nil && delivered.After(floor) {
+		floor = delivered
 	}
-	object["updated"] = edited.UTC().Format(time.RFC3339Nano)
+	if !floor.IsZero() && !edited.After(floor) {
+		edited = floor.Add(time.Millisecond)
+	}
+	return edited, !edited.IsZero()
+}
+
+// PreviousUpdated is the SnapshotPreviousUpdatedKey value a new snapshot for
+// the commit (cid, rev) records, given the object's stored snapshot prior. A
+// redelivery of the same commit (prior's cid and rev both non-empty and equal
+// to the commit's) keeps prior's own value, so it renders the `updated`
+// already delivered. Any other commit, including the same cid under a new
+// rev, is a new activity: after an edit it is the `updated` that edit
+// delivered; otherwise prior's value carries forward. It is "" when prior is
+// empty or unparseable, or records none.
+func PreviousUpdated(prior []byte, cid, rev string) string {
+	snap, err := ParseSnapshot(prior)
+	if err != nil {
+		return ""
+	}
+	carried, _ := snap[SnapshotPreviousUpdatedKey].(string)
+	priorCID, _ := snap["cid"].(string)
+	priorRev, _ := snap["rev"].(string)
+	if cid != "" && rev != "" && priorCID == cid && priorRev == rev {
+		return carried
+	}
+	if edited, _ := snap[SnapshotEditedKey].(bool); edited {
+		if updated, ok := updatedTime(snap); ok {
+			return updated.UTC().Format(time.RFC3339Nano)
+		}
+	}
+	return carried
 }
 
 // ParseSnapshot decodes the consumer's durable snapshot into a generic map so

@@ -578,6 +578,9 @@ type resolvedThread struct {
 	// holds a comment for an undeterminable thread names something an operator
 	// can open, instead of a thread nobody can look up.
 	RootUnresolved *unresolvedThread
+	// PreviousUpdated is the `updated` an edit's snapshot records under
+	// apobject.SnapshotPreviousUpdatedKey; empty for a create.
+	PreviousUpdated string
 }
 
 // commentThread resolves the thread context for a create or an update.
@@ -615,13 +618,14 @@ func (d *Dispatcher) commentThread(ctx context.Context, atURI string, commit *Co
 			}
 		}
 		return &resolvedThread{
-			ParentATURI:    parent.ATURI,
-			ParentAPID:     parent.APID,
-			CommunityDID:   stored.CommunityDID,
-			CommunityAPID:  stored.CommunityAPID,
-			Depth:          stored.Depth,
-			RootATURI:      rootATURI,
-			RootUnresolved: unresolved,
+			ParentATURI:     parent.ATURI,
+			ParentAPID:      parent.APID,
+			CommunityDID:    stored.CommunityDID,
+			CommunityAPID:   stored.CommunityAPID,
+			Depth:           stored.Depth,
+			RootATURI:       rootATURI,
+			RootUnresolved:  unresolved,
+			PreviousUpdated: apobject.PreviousUpdated(stored.TranslatedSnapshot, commit.CID, commit.Rev),
 		}, nil
 	}
 	return d.resolveParent(ctx, commit)
@@ -729,6 +733,9 @@ func commentSnapshot(atURI string, commit *CommitEvent, thread *resolvedThread) 
 	// The comment's activity op is the commit's, so an update is an Update.
 	if commit.Operation == operationUpdate {
 		fields[apobject.SnapshotEditedKey] = true
+	}
+	if thread.PreviousUpdated != "" {
+		fields[apobject.SnapshotPreviousUpdatedKey] = thread.PreviousUpdated
 	}
 	snapshot, err := json.Marshal(fields)
 	if err != nil {

@@ -25,6 +25,9 @@ import (
 //	3mzakoskms22b = 2026-11-01T10:05:00Z
 //	3mzakseyqc22b = 2026-11-01T10:07:00Z
 //	3mzaku67s222b = 2026-11-01T10:08:00Z
+//	3mzakcbzak22b = 2026-11-01T09:58:00Z
+//	3mzake3acc22b = 2026-11-01T09:59:00Z
+//	3mzakextt622b = 2026-11-01T09:59:30Z
 const (
 	euCreatedAt = "2026-11-01T10:00:00Z"
 
@@ -34,6 +37,12 @@ const (
 	euRevRestore = "3mzaku67s222b"
 	// Not a TID, and it sorts after every TID above, so the rev gate admits it.
 	euRevNotATID = "zz-not-a-tid"
+
+	// Revs from a client whose clock runs behind the record's createdAt: all
+	// three precede euCreatedAt, in increasing order.
+	euRevSkewCreate = "3mzakcbzak22b" // 2026-11-01T09:58:00Z
+	euRevSkewEdit1  = "3mzake3acc22b" // 2026-11-01T09:59:00Z
+	euRevSkewEdit2  = "3mzakextt622b" // 2026-11-01T09:59:30Z
 
 	euCreateTimeUS = int64(1_793_527_200_000_000) // 2026-11-01T10:00:00Z
 	euEditTimeUS   = int64(1_793_527_560_500_000) // 2026-11-01T10:06:00.5Z
@@ -97,6 +106,16 @@ func TestEditFederatesUpdatedAndServesTheSameValue(t *testing.T) {
 			steps: []euStep{
 				{op: "create", rev: euRevCreate, cid: acPostCID, timeUS: euCreateTimeUS, wantKind: "Create"},
 				{op: "create", rev: euRevCreate, cid: acPostCID, timeUS: euCreateTimeUS, redelivered: true},
+			},
+		},
+		{
+			name: "f: two edits whose rev times precede createdAt each carry a strictly later updated",
+			steps: []euStep{
+				{op: "create", rev: euRevSkewCreate, cid: acPostCID, timeUS: euCreateTimeUS, wantKind: "Create"},
+				{op: "update", rev: euRevSkewEdit1, cid: acPostCID2, timeUS: euEditTimeUS,
+					wantKind: "Update", wantUpdated: "2026-11-01T10:00:00.001Z"},
+				{op: "update", rev: euRevSkewEdit2, cid: crPostCID3, timeUS: euEditTimeUS + 1,
+					wantKind: "Update", wantUpdated: "2026-11-01T10:00:00.002Z"},
 			},
 		},
 	}

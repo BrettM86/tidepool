@@ -703,6 +703,10 @@ func (e *Engine) accept(ctx context.Context, did, communityDID, postURI string, 
 		return fmt.Errorf("accept: read outbound state for %s: %w", postURI, priorErr)
 	}
 	wasLive := priorErr == nil && !priorRow.IsTombstoned()
+	var previousUpdated string
+	if priorErr == nil {
+		previousUpdated = apobject.PreviousUpdated(priorRow.TranslatedSnapshot, commit.CID, commit.Rev)
+	}
 
 	rkey := acceptrec.SubjectRKey(postURI)
 	apObjectID := e.userOrigin + "/ap/object/" + did + "/" + commit.Collection + "/" + commit.RKey
@@ -735,7 +739,7 @@ func (e *Engine) accept(ctx context.Context, did, communityDID, postURI string, 
 		}
 		// The snapshot marks an edit only when an Update goes out (see op below).
 		// It is written assuming a live copy means an Update.
-		snapshot, err := postSnapshot(postURI, community.APGroupID, commit, wasLive)
+		snapshot, err := postSnapshot(postURI, community.APGroupID, commit, wasLive, previousUpdated)
 		if err != nil {
 			return err
 		}
@@ -787,7 +791,7 @@ func (e *Engine) accept(ctx context.Context, did, communityDID, postURI string, 
 		if wasLive && op == operationCreate {
 			// A redelivered first Create: rewrite the snapshot without the edit
 			// marker. Same cid and rev, so the seq does not move.
-			if snapshot, err = postSnapshot(postURI, community.APGroupID, commit, false); err != nil {
+			if snapshot, err = postSnapshot(postURI, community.APGroupID, commit, false, previousUpdated); err != nil {
 				return err
 			}
 			row.TranslatedSnapshot = snapshot
@@ -849,7 +853,8 @@ func (e *Engine) accept(ctx context.Context, did, communityDID, postURI string, 
 
 // postSnapshot is the outbound snapshot a post federates from. edited marks the
 // snapshot of an Update, so RenderObject serves the Update's `updated`.
-func postSnapshot(postURI, communityAPID string, commit *consume.CommitEvent, edited bool) ([]byte, error) {
+// previousUpdated, when set, is recorded under apobject.SnapshotPreviousUpdatedKey.
+func postSnapshot(postURI, communityAPID string, commit *consume.CommitEvent, edited bool, previousUpdated string) ([]byte, error) {
 	fields := map[string]any{
 		"atUri":         postURI,
 		"cid":           commit.CID,
@@ -861,6 +866,9 @@ func postSnapshot(postURI, communityAPID string, commit *consume.CommitEvent, ed
 	}
 	if edited {
 		fields[apobject.SnapshotEditedKey] = true
+	}
+	if previousUpdated != "" {
+		fields[apobject.SnapshotPreviousUpdatedKey] = previousUpdated
 	}
 	snapshot, err := json.Marshal(fields)
 	if err != nil {

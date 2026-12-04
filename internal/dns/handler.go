@@ -315,6 +315,7 @@ func (h *Handler) addAddressAnswer(response *miekgdns.Msg, owner string, recordT
 // writeResponse sends response and logs a failure. A response that cannot be
 // packed is replaced by a record-free SERVFAIL so the client is not left to time out.
 func (h *Handler) writeResponse(writer miekgdns.ResponseWriter, response *miekgdns.Msg) {
+	response.Compress = true
 	err := writer.WriteMsg(response)
 	if err == nil {
 		return
@@ -332,6 +333,7 @@ func (h *Handler) writeResponse(writer miekgdns.ResponseWriter, response *miekgd
 	if opt := response.IsEdns0(); opt != nil {
 		failure.Extra = []miekgdns.RR{opt}
 	}
+	failure.Compress = true
 	if err := writer.WriteMsg(failure); err != nil {
 		h.logger.Warn("DNS SERVFAIL write failed", "error", err)
 	}
@@ -496,6 +498,9 @@ type udpResponseWriter struct {
 
 func (writer udpResponseWriter) WriteMsg(response *miekgdns.Msg) error {
 	response.Truncate(writer.size)
+	// Truncate clears Compress whenever the uncompressed message fits, so
+	// re-assert it; Truncate already measured with compression otherwise.
+	response.Compress = true
 	return writer.ResponseWriter.WriteMsg(response)
 }
 

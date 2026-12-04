@@ -3,8 +3,10 @@ package dns
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"strings"
@@ -668,4 +670,89 @@ func TestAcceptBackoffListener(t *testing.T) {
 			t.Fatal("Close must interrupt the accept backoff")
 		}
 	})
+}
+
+// rawTCPQuery sends one length-prefixed query and returns the exact reply
+// bytes the server wrote, without re-packing them.
+func rawTCPQuery(t *testing.T, address string, request *miekgdns.Msg) []byte {
+	t.Helper()
+	packed, err := request.Pack()
+	require.NoError(t, err)
+	conn, err := net.Dial("tcp", address)
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(time.Second)))
+	frame := make([]byte, 2+len(packed))
+	binary.BigEndian.PutUint16(frame, uint16(len(packed)))
+	copy(frame[2:], packed)
+	_, err = conn.Write(frame)
+	require.NoError(t, err)
+	var length [2]byte
+	_, err = io.ReadFull(conn, length[:])
+	require.NoError(t, err)
+	reply := make([]byte, binary.BigEndian.Uint16(length[:]))
+	_, err = io.ReadFull(conn, reply)
+	require.NoError(t, err)
+	return reply
+}
+
+func TestServeResponsesAreCompressed(t *testing.T) {
+	handler, err := NewHandler(handlerOptions(&recordingResolver{}))
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	address, done := serveOnFreeDNSAddress(t, ctx, handler)
+	t.Cleanup(func() {
+		cancel()
+		requireClosedWithoutError(t, done)
+	})
+
+	wantAnswer := []string{
+		"lemmy-world.tdpl.example.\t3600\tIN\tNS\tns1.tdpl.example.",
+		"lemmy-world.tdpl.example.\t3600\tIN\tNS\tns2.tdpl.example.",
+	}
+	for _, tc := range []struct {
+		name  string
+		query func(t *testing.T, request *miekgdns.Msg) []byte
+	}{
+		{"UDP reply that fits without truncation", func(t *testing.T, request *miekgdns.Msg) []byte {
+			packed, err := request.Pack()
+			require.NoError(t, err)
+			conn, err := net.Dial("udp", address)
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(time.Second)))
+			_, err = conn.Write(packed)
+			require.NoError(t, err)
+			buffer := make([]byte, 65535)
+			count, err := conn.Read(buffer)
+			require.NoError(t, err)
+			require.LessOrEqual(t, count, 512, "precondition: reply must fit legacy UDP without truncation")
+			return buffer[:count]
+		}},
+		{"TCP reply", func(t *testing.T, request *miekgdns.Msg) []byte {
+			return rawTCPQuery(t, address, request)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := new(miekgdns.Msg)
+			request.SetQuestion("lemmy-world.tdpl.example.", miekgdns.TypeNS)
+			wire := tc.query(t, request)
+
+			response := new(miekgdns.Msg)
+			require.NoError(t, response.Unpack(wire))
+			require.Equal(t, miekgdns.RcodeSuccess, response.Rcode)
+			require.False(t, response.Truncated)
+			gotAnswer := make([]string, len(response.Answer))
+			for index, record := range response.Answer {
+				gotAnswer[index] = record.String()
+			}
+			require.Equal(t, wantAnswer, gotAnswer)
+
+			response.Compress = false
+			uncompressed, err := response.Pack()
+			require.NoError(t, err)
+			require.Less(t, len(wire), len(uncompressed),
+				"reply must be packed with name compression: got %d bytes, uncompressed form is %d bytes", len(wire), len(uncompressed))
+		})
+	}
 }

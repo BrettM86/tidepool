@@ -50,7 +50,15 @@ x-logging: &journald-logging
 
 services:
   postgres:
-    image: postgres:16
+    # Pinned by digest so `docker compose pull` never silently changes the
+    # running Postgres. Bump tag and digest together; resolve the digest with
+    # `docker buildx imagetools inspect postgres:<tag>`.
+    #
+    # WARNING: changing this line makes the next `up -d` of any service that
+    # depends_on postgres (tidepool, tidepool-migrate) recreate this container
+    # too, unless that `up -d` passes --no-deps. Plan a DB restart window when
+    # you bump it.
+    image: postgres:16.16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
     container_name: tidepool-prod-postgres
     logging: *journald-logging
     restart: unless-stopped
@@ -388,7 +396,7 @@ services:
   # ownership from it), which would EACCES jetstream's first write. This
   # one-shot hands the volume to that uid before jetstream starts.
   jetstream-init:
-    image: alpine:3.22
+    image: alpine:3.24.4
     container_name: tidepool-prod-jetstream-init
     logging: *journald-logging
     command: ["chown", "-R", "65532:65532", "/data"]

@@ -10,7 +10,7 @@ COPY go.mod main.go ./
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/plc-fixture .
 
-FROM alpine:3.24.1
+FROM alpine:3.24.4
 
 COPY --from=build /out/plc-fixture /usr/local/bin/plc-fixture
 

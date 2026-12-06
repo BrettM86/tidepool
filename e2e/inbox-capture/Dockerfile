@@ -2,7 +2,7 @@
 # shape as e2e/plc-fixture: a static binary on alpine, which keeps busybox
 # wget for the compose healthcheck.
 
-FROM golang:1.27.3-alpine3.24 AS build
+FROM golang:1.27.4-alpine3.24 AS build
 
 WORKDIR /src
 
@@ -10,7 +10,7 @@ COPY go.mod main.go ./
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/inbox-capture .
 
-FROM alpine:3.24.1
+FROM alpine:3.24.4
 
 COPY --from=build /out/inbox-capture /usr/local/bin/inbox-capture
 

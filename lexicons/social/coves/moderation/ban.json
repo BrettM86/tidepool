@@ -30,6 +30,11 @@
             "type": "string",
             "format": "datetime",
             "description": "When the ban was issued or last changed"
+          },
+          "moderator": {
+            "type": "string",
+            "format": "did",
+            "description": "DID of the account that made the decision. Absent for instance-authority and automatic writes."
           }
         }
       }

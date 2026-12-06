@@ -22,6 +22,11 @@
             "maxLength": 64,
             "description": "The role granted. When a community holds more than one owner record, the one with the latest createdAt is the owner (ties go to the lexically greatest record key) and the others read as moderator. An unknown value grants nothing."
           },
+          "moderator": {
+            "type": "string",
+            "format": "did",
+            "description": "DID of the account whose decision made the role: the creator on community creation and on the owner back-fill (the community's createdBy), the inviter on an accepted moderator invitation, the offerer on both records of an ownership transfer"
+          },
           "createdAt": {
             "type": "string",
             "format": "datetime",

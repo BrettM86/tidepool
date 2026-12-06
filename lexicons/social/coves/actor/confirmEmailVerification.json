@@ -1,0 +1,63 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.actor.confirmEmailVerification",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Verify the authenticated account's email with the code requestEmailVerification sent, and record the verification in Coves. Five wrong codes void the pending code. Only for accounts hosted on this instance's PDS. Returns an empty object.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "description": "The 6-digit code from the email.",
+              "maxLength": 64
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidRequest",
+          "description": "The code is missing or empty, or the body is not valid JSON."
+        },
+        {
+          "name": "AuthenticationRequired",
+          "description": "The request is not authenticated with an OAuth session."
+        },
+        {
+          "name": "AccountNotHosted",
+          "description": "The account is not hosted on this instance's PDS."
+        },
+        {
+          "name": "EmailAlreadyVerified",
+          "description": "The account's email is already verified."
+        },
+        {
+          "name": "InvalidEmailCode",
+          "description": "The code does not match the pending code."
+        },
+        {
+          "name": "ExpiredEmailCode",
+          "description": "There is no pending code, or it has expired or been voided by wrong attempts; request a new one."
+        },
+        {
+          "name": "UpstreamFailure",
+          "description": "The verification could not be recorded."
+        }
+      ]
+    }
+  }
+}

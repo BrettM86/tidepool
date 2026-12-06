@@ -17,7 +17,7 @@
             "name": {
               "type": "string",
               "maxLength": 63,
-              "description": "Short community name used as the local part of the handle (e.g., 'gaming'). Must be a valid DNS label: ASCII letters, digits, and hyphens only."
+              "description": "Short community name used as the local part of the handle (e.g., 'gaming'). Must be a valid DNS label: ASCII letters, digits, and hyphens only. Communities provisioned on this instance's PDS accept at most 16 characters, because the PDS limits the handle's first label to 18 characters including the 'c-' prefix."
             },
             "displayName": {
               "type": "string",

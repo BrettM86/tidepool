@@ -1,0 +1,43 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.actor.requestEmailVerification",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Email a 6-digit verification code to the address on the authenticated account's PDS record. Coves sends the code itself and replaces any pending code; the code is valid for 15 minutes. Only for accounts hosted on this instance's PDS. Each send spends the instance's email budget; an already verified account is refused without spending it. Takes no input and returns an empty object.",
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "errors": [
+        {
+          "name": "AuthenticationRequired",
+          "description": "The request is not authenticated with an OAuth session."
+        },
+        {
+          "name": "AccountNotHosted",
+          "description": "The account is not hosted on this instance's PDS."
+        },
+        {
+          "name": "EmailAlreadyVerified",
+          "description": "The account's email is already verified; no email is sent."
+        },
+        {
+          "name": "EmailBudgetExhausted",
+          "description": "The instance has sent its daily email allowance; try again tomorrow."
+        },
+        {
+          "name": "RateLimitExceeded",
+          "description": "Too many verification emails for this account; try again later."
+        },
+        {
+          "name": "UpstreamFailure",
+          "description": "The PDS could not supply the address, or the code could not be stored or sent."
+        }
+      ]
+    }
+  }
+}

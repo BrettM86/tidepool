@@ -40,6 +40,11 @@
             "type": "string",
             "format": "datetime",
             "description": "Timestamp when the subject was removed"
+          },
+          "moderator": {
+            "type": "string",
+            "format": "did",
+            "description": "DID of the account that made the decision. Absent for instance-authority and automatic writes."
           }
         }
       }

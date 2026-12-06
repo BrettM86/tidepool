@@ -1,0 +1,59 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.actor.getFirstSignIn",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Report whether the first-sign-in flow is shown to the authenticated user: true for an account created after the flow shipped that has not completed or skipped it.",
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "show"
+          ],
+          "properties": {
+            "show": {
+              "type": "boolean",
+              "description": "Whether the client shows the first-sign-in flow."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AuthenticationRequired",
+          "description": "The request is not authenticated."
+        },
+        {
+          "name": "ServiceUnavailable",
+          "description": "The session store is temporarily unavailable; retry."
+        },
+        {
+          "name": "AccountNotFound",
+          "description": "The authenticated user has no Coves account record."
+        },
+        {
+          "name": "InvalidDID",
+          "description": "The authenticated user's DID is not valid."
+        },
+        {
+          "name": "Timeout",
+          "description": "The request timed out."
+        },
+        {
+          "name": "RequestCanceled",
+          "description": "The request was canceled."
+        },
+        {
+          "name": "InternalServerError",
+          "description": "The first-sign-in state could not be read."
+        },
+        {
+          "name": "MethodNotAllowed",
+          "description": "The request method is not GET."
+        }
+      ]
+    }
+  }
+}

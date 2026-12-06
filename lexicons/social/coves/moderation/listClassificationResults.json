@@ -318,6 +318,10 @@
         },
         "externalTitle": {
           "type": "string"
+        },
+        "communityName": {
+          "type": "string",
+          "description": "Short name of the post's community, sent to the classifier as context"
         }
       }
     },
@@ -327,6 +331,14 @@
       "properties": {
         "body": {
           "type": "string"
+        },
+        "communityName": {
+          "type": "string",
+          "description": "Short name of the comment's community, sent to the classifier as context"
+        },
+        "postTitle": {
+          "type": "string",
+          "description": "Title of the comment's root post, sent to the classifier as context"
         }
       }
     },

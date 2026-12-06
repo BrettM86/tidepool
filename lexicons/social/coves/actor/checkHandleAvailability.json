@@ -1,0 +1,60 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.actor.checkHandleAvailability",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Check whether a handle can be registered on this instance's PDS. Unauthenticated and limited per client IP. Advisory only: account creation stays authoritative. Internal call between the AppView and a first-party Coves client; not published.",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "handle"
+        ],
+        "properties": {
+          "handle": {
+            "type": "string",
+            "description": "The full handle to check, including this instance's handle domain (for example alice.coves.social). Compared case-insensitively. Not constrained to the handle format here so that malformed input gets an invalid answer with a reason."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#output"
+        }
+      },
+      "errors": [
+        {
+          "name": "UpstreamFailure",
+          "description": "The PDS could not be asked whether the handle exists; retry later. Never means the handle is available."
+        }
+      ]
+    },
+    "output": {
+      "type": "object",
+      "description": "Whether the handle can be registered",
+      "required": [
+        "available"
+      ],
+      "properties": {
+        "available": {
+          "type": "boolean",
+          "description": "Whether the handle passes this instance's handle rules and no PDS account holds it."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Present only when available is false. invalid: the handle breaks this instance's handle rules. taken: an account on the PDS already holds it.",
+          "knownValues": [
+            "invalid",
+            "taken"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "description": "Present only when reason is invalid: which handle rule the handle breaks, readable by the person signing up."
+        }
+      }
+    }
+  }
+}

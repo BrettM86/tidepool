@@ -34,7 +34,7 @@
             "type": "string",
             "maxGraphemes": 1000,
             "maxLength": 10000,
-            "description": "Human-readable explanation of the removal. For a post subject it is shown to the author and in the moderation log. For a comment subject Coves does not store or show it."
+            "description": "Human-readable explanation of the removal. Coves shows it to the author in their removal notification, and for a post subject also in the moderation log."
           },
           "createdAt": {
             "type": "string",

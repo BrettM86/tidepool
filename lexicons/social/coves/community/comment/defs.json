@@ -288,12 +288,14 @@
         },
         "communityModeration": {
           "type": "array",
-          "description": "Community moderation actions the viewer may take on this comment in its community, as the viewer's community authority (moderator, owner, or an instance admin acting for the community) allows. remove and restore are the modlog action tokens; ban-author bans the comment's author from the community and is omitted when the author holds a role there. Omitted when there are none.",
+          "description": "Community moderation actions the viewer may take on this comment in its community, as the viewer's community authority (moderator, owner, or an instance admin acting for the community) allows. remove and restore are the modlog action tokens; ban-author bans the comment's author from the community and is omitted when the author holds a role there. label marks the comment nsfw in the community and is offered only on an unmarked live comment that no community or instance removed; retract-label is offered whenever the community's nsfw mark on the comment is active, including on removed and author-deleted placeholders (an author-deleted comment offers nothing else). Omitted when there are none.",
           "items": {
             "type": "string",
             "knownValues": [
               "remove",
               "restore",
+              "label",
+              "retract-label",
               "ban-author"
             ],
             "maxLength": 64

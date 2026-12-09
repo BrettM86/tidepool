@@ -1,0 +1,99 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.community.appealContentLabel",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Appeal a community content label (nsfw) on the caller's own post or comment. The appeal goes to the moderators of the community whose mark stands on the subject, which this instance must host and must not have removed; it is listed in that community's social.coves.community.listReports and never reaches the instance admins. Retracting the mark grants the appeal; social.coves.community.denyAppeal denies it. One appeal of a community's mark on a subject is open at a time, and a version of the subject is appealed to the community at most once. Appeals of an instance label use com.atproto.moderation.createReport and are independent of this one. The appellant is the authenticated account, from a Coves session only.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#input"
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#output"
+        }
+      },
+      "errors": [
+        {
+          "name": "AuthRequired",
+          "description": "Authentication with a Coves session is required; sign in before retrying."
+        },
+        {
+          "name": "InvalidRequest",
+          "description": "subject is not a strongRef to a post or comment this instance has indexed, or reason is too long; correct the request before retrying."
+        },
+        {
+          "name": "NotSubjectAuthor",
+          "description": "Only the subject's author may appeal its community mark; do not retry."
+        },
+        {
+          "name": "NoActiveLabel",
+          "description": "No community content label stands on the subject; do not retry."
+        },
+        {
+          "name": "NotAppealable",
+          "description": "The community whose mark stands on the subject is not hosted here or is removed; do not retry."
+        },
+        {
+          "name": "SubjectChanged",
+          "description": "subject.cid is not the subject's indexed version; refetch the subject before retrying."
+        },
+        {
+          "name": "AppealAlreadyOpen",
+          "description": "An appeal of the community's mark on the subject is already open; do not retry."
+        },
+        {
+          "name": "AlreadyAppealed",
+          "description": "This version of the subject was already appealed to the community; do not retry."
+        }
+      ]
+    },
+    "input": {
+      "type": "object",
+      "description": "Request to appeal a community content label",
+      "required": [
+        "subject"
+      ],
+      "properties": {
+        "subject": {
+          "type": "ref",
+          "ref": "com.atproto.repo.strongRef",
+          "description": "The appealed post or comment and the version the caller saw"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 20000,
+          "maxGraphemes": 2000,
+          "description": "Why the mark should be retracted"
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "description": "The filed appeal",
+      "required": [
+        "appealId",
+        "createdAt"
+      ],
+      "properties": {
+        "appealId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Identifier of the appeal"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "When the appeal was filed"
+        }
+      }
+    }
+  }
+}

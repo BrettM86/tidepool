@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "Get a subject's community moderation state and its version, as indexed by this AppView. Requires authentication; the caller must be an owner or moderator of the subject's community, or an instance admin, and the community must be hosted by this instance and not removed. A post or comment subject is read in the community its index names, never the request community. The version starts at 0 and advances on every indexed community record change for the subject (acceptance, removal, ban and role records and their deletes). A post's status can also move through AppView-local states (pending, pending_reacceptance, rejected), and a ban stops being in force at its expiresAt; neither changes the version.",
+      "description": "Get a subject's community moderation state and its version, as indexed by this AppView. Requires authentication; the caller must be an owner or moderator of the subject's community, or an instance admin, and the community must be hosted by this instance and not removed. A post or comment subject is read in the community its index names, never the request community. The version starts at 0 and advances on every indexed community record change for the subject (acceptance, removal, ban and role records and their deletes) and on every change to an effective community content label decision (apply, retract, demote, re-apply); holding a content label record or rewriting only its metadata does not change it. A post's status can also move through AppView-local states (pending, pending_reacceptance, rejected), and a ban stops being in force at its expiresAt; neither changes the version.",
       "parameters": {
         "type": "params",
         "description": "Subject whose community moderation state is requested",
@@ -85,7 +85,7 @@
         "version": {
           "type": "integer",
           "minimum": 0,
-          "description": "Number of indexed community record changes for the subject (acceptance, removal, ban and role records and their deletes); 0 when there have been none. AppView-local post statuses and a ban reaching its expiresAt do not change it"
+          "description": "Number of indexed community record changes for the subject (acceptance, removal, ban and role records and their deletes) plus changes to its effective community content label decisions; 0 when there have been none. AppView-local post statuses and a ban reaching its expiresAt do not change it"
         },
         "post": {
           "type": "ref",
@@ -123,6 +123,13 @@
             "removed"
           ],
           "description": "Admission status of the post in the community; none when the community has no admission for it"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Active community content-label values on the post, such as nsfw; empty when there are none"
         }
       }
     },
@@ -136,6 +143,13 @@
         "removed": {
           "type": "boolean",
           "description": "Whether the community has removed the comment"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Active community content-label values on the comment, such as nsfw; empty when there are none"
         }
       }
     },

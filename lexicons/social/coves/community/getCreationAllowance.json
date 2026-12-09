@@ -1,0 +1,51 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.community.getCreationAllowance",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Get whether the authenticated viewer may create a community on this instance and, when a per-account limit applies to them, how many more they can create now. Actor identity comes from the authenticated session, never request fields.",
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#output"
+        }
+      },
+      "errors": [
+        {
+          "name": "AuthenticationRequired",
+          "description": "Authentication is required; sign in before retrying."
+        }
+      ]
+    },
+    "output": {
+      "type": "object",
+      "description": "The viewer's community creation allowance on this instance.",
+      "required": [
+        "canCreate"
+      ],
+      "properties": {
+        "canCreate": {
+          "type": "boolean",
+          "description": "Whether the instance's COMMUNITY_CREATION setting lets the viewer create communities at all. False when creation is restricted to instance admins and the viewer is not one. May be true while remaining is 0."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many communities one account may create in a rolling 7 days. Absent when canCreate is false or no per-account limit applies to the viewer."
+        },
+        "remaining": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many more communities the per-account limit lets the viewer create now. Unfinished creates count. Other instance-wide limits can still refuse a create when this is above 0. Present whenever limit is."
+        },
+        "nextAvailableAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "When the viewer can create one more community than they can now, as an earlier create leaves the 7-day window. Present only when limit is and the viewer has creates in the window."
+        }
+      }
+    }
+  }
+}

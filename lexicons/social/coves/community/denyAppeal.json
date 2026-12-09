@@ -1,0 +1,112 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.community.denyAppeal",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Deny an undecided (open or reviewing) appeal of a community content label (nsfw): the appeal is resolved denied and the mark stays. The appealed version of the subject cannot be appealed to the community again. A replay with the same idempotency key returns the stored result. Only the owner and moderators of the appeal's community, which this instance must host and must not have removed, and instance admins may deny it. An appeal of an instance label is not found here.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#input"
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#output"
+        }
+      },
+      "errors": [
+        {
+          "name": "AuthRequired",
+          "description": "Authentication is required; sign in before retrying."
+        },
+        {
+          "name": "Forbidden",
+          "description": "The caller is neither a moderator of the appeal's community nor an instance admin, or the community is not hosted here or is removed; do not retry."
+        },
+        {
+          "name": "InvalidRequest",
+          "description": "appealId is not a positive integer or idempotencyKey is missing or too long; correct the request before retrying."
+        },
+        {
+          "name": "AppealNotFound",
+          "description": "No community appeal has the given appealId."
+        },
+        {
+          "name": "AppealAlreadyResolved",
+          "description": "The appeal was already granted, or denied with a different idempotency key; refetch listReports."
+        },
+        {
+          "name": "ModerationUnavailable",
+          "description": "The moderation service is temporarily unavailable; retry later with the same idempotency key."
+        }
+      ]
+    },
+    "input": {
+      "type": "object",
+      "description": "Request to deny an undecided community appeal",
+      "required": [
+        "appealId",
+        "idempotencyKey"
+      ],
+      "properties": {
+        "appealId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Identifier of the appeal from listReports"
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Caller-chosen key; a replay with the same key returns the stored result"
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "description": "The decided appeal",
+      "required": [
+        "appealId",
+        "status",
+        "outcome",
+        "resolvedAt"
+      ],
+      "properties": {
+        "appealId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Identifier of the appeal"
+        },
+        "status": {
+          "type": "string",
+          "knownValues": [
+            "resolved"
+          ],
+          "maxLength": 32,
+          "description": "The appeal's status"
+        },
+        "outcome": {
+          "type": "string",
+          "knownValues": [
+            "granted",
+            "denied"
+          ],
+          "maxLength": 32,
+          "description": "The appeal's outcome"
+        },
+        "resolvedAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "When the appeal was decided"
+        }
+      }
+    }
+  }
+}

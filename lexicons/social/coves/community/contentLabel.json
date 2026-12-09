@@ -1,0 +1,38 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.community.contentLabel",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "A community's mark on a post or comment, such as nsfw. The record key is deterministic: the unpadded lowercase base32 encoding of the SHA-256 digest of the bytes of '<subject AT-URI>#<val>' (fixed 52 characters, always rkey-safe; the '#' appears only in the hash input), so each subject has exactly one record per value per community. A record under any other key, or an update that changes subject or val under an existing key, is not indexed. A post mark applies when the post is indexed in the community whose repo holds the record. A comment mark applies when the comment's parent chain reaches a post indexed in that community. The mark applies to the subject URI across later edits. Deleting the record retracts the mark.",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": ["subject", "val", "createdAt"],
+        "properties": {
+          "subject": {
+            "type": "ref",
+            "ref": "com.atproto.repo.strongRef",
+            "description": "Strong reference to the marked post or comment. The pinned CID records the version the moderator saw; the mark applies to the subject URI."
+          },
+          "val": {
+            "type": "string",
+            "knownValues": ["nsfw"],
+            "maxLength": 128,
+            "description": "The label value. knownValues is an open set: other values validate and are stored, but only nsfw has an effect in this release."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "datetime",
+            "description": "Timestamp when the subject was marked"
+          },
+          "moderator": {
+            "type": "string",
+            "format": "did",
+            "description": "DID of the account that made the decision. Absent for instance-authority writes. Never used for authorization or attribution."
+          }
+        }
+      }
+    }
+  }
+}

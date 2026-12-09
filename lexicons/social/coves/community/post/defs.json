@@ -146,6 +146,10 @@
           "type": "string",
           "maxLength": 64,
           "description": "Bridge-written home instance software; display only. maxLength counts UTF-8 bytes."
+        },
+        "aggregator": {
+          "type": "boolean",
+          "description": "True when this account has a registered aggregator service declaration (social.coves.aggregator.service). Clients may show it as an automated account."
         }
       }
     },
@@ -261,15 +265,16 @@
     },
     "removedPostViewerState": {
       "type": "object",
-      "description": "Viewer state on a removedPost tombstone. Carries only community moderation actions; the tombstone has no content or author to act on beyond restoring it.",
+      "description": "Viewer state on a removedPost tombstone. Carries only community moderation actions; the tombstone has no content or author to act on beyond restoring it and retracting the community's nsfw mark.",
       "properties": {
         "communityModeration": {
           "type": "array",
-          "description": "Community moderation actions the viewer may take on the community-removed post, using the modlog action tokens. Omitted when there are none.",
+          "description": "Community moderation actions the viewer may take on the community-removed post, using the modlog action tokens: restore, and retract-label when the community's nsfw mark on the post is active. Omitted when there are none.",
           "items": {
             "type": "string",
             "knownValues": [
-              "restore"
+              "restore",
+              "retract-label"
             ],
             "maxLength": 64
           }
@@ -460,12 +465,14 @@
         },
         "communityModeration": {
           "type": "array",
-          "description": "Community moderation actions the viewer may take on this post in its community, as the viewer's community authority (moderator, owner, or an instance admin acting for the community) allows. remove and restore are the modlog action tokens; ban-author bans the post's author from the community and is omitted when the author holds a role there. Omitted when there are none.",
+          "description": "Community moderation actions the viewer may take on this post in its community, as the viewer's community authority (moderator, owner, or an instance admin acting for the community) allows. remove and restore are the modlog action tokens; ban-author bans the post's author from the community and is omitted when the author holds a role there. label marks the post nsfw in the community and is offered only on an unmarked post that is accepted, pending or pending reacceptance and not removed by the instance; retract-label is offered whenever the community's nsfw mark on the post is active, removed or not. Omitted when there are none.",
           "items": {
             "type": "string",
             "knownValues": [
               "remove",
               "restore",
+              "label",
+              "retract-label",
               "ban-author"
             ],
             "maxLength": 64
@@ -493,12 +500,13 @@
         },
         "communityModeration": {
           "type": "array",
-          "description": "Community moderation actions the viewer may take on the post in its community, decided by the post's community admission status and the viewer's community authority. remove and restore are the modlog action tokens; ban-author bans the post's author from the community and is omitted when the author holds a role there. Omitted when there are none.",
+          "description": "Community moderation actions the viewer may take on the post in its community, decided by the post's community admission status and the viewer's community authority. remove and restore are the modlog action tokens; ban-author bans the post's author from the community and is omitted when the author holds a role there. The tombstone is an instance removal, so label is not offered; retract-label is offered whenever the community's nsfw mark on the post is active. Omitted when there are none.",
           "items": {
             "type": "string",
             "knownValues": [
               "remove",
               "restore",
+              "retract-label",
               "ban-author"
             ],
             "maxLength": 64

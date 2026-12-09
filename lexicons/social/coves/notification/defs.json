@@ -13,12 +13,16 @@
         "communityInvitation",
         "communityReport",
         "contentLabeled",
-        "appealResolved"
+        "appealResolved",
+        "communityBanned",
+        "communityUnbanned",
+        "contentRemoved",
+        "contentRestored"
       ]
     },
     "notificationView": {
       "type": "object",
-      "description": "One notification in the authenticated account's list. Every reason but communityInvitation, communityReport, contentLabeled and appealResolved has rootPost; contentLabeled and appealResolved have it only when the subject is a comment.",
+      "description": "One notification in the authenticated account's list. Every reason but communityInvitation, communityReport, contentLabeled, appealResolved, communityBanned, communityUnbanned, contentRemoved and contentRestored has rootPost; contentLabeled, appealResolved, contentRemoved and contentRestored have it only when the subject is a comment.",
       "required": ["reason", "sortAt", "isRead"],
       "properties": {
         "reason": {
@@ -41,6 +45,7 @@
             "status": {"type": "string", "description": "Read-time status when the root post is unavailable: deleted by its author, removed by its community's moderators, or removed by the server admin.", "knownValues": ["deleted", "removedByModerator", "removedByServerAdmin"]},
             "title": {"type": "string", "maxGraphemes": 300, "maxLength": 3000},
             "labels": {"type": "ref", "ref": "com.atproto.label.defs#selfLabels", "description": "Self-labels the referenced record's author applied; absent when none or when the reference has a status."},
+            "moderation": {"type": "ref", "ref": "social.coves.moderation.defs#moderationView", "description": "Active moderator and instance content labels on the referenced record, with state clear; absent when none or when the reference has a status."},
             "thumbnail": {"type": "string", "format": "uri", "description": "Preview image URL for a post (link-card thumbnail or first image), served through the AppView's image proxy; never set for comments or references with a status."},
             "thumbnailAlt": {"type": "string", "maxLength": 10000, "maxGraphemes": 1000, "description": "Alt text of the image in thumbnail, from the post author's first image; set only alongside an image post's thumbnail, never for link-card thumbnails."},
             "community": {
@@ -59,9 +64,10 @@
             "uri": {"type": "string", "format": "at-uri"},
             "cid": {"type": "string", "format": "cid"},
             "status": {"type": "string", "description": "Read-time status when the subject is unavailable: deleted by its author, removed by its community's moderators, or removed by the server admin.", "knownValues": ["deleted", "removedByModerator", "removedByServerAdmin"]},
-            "preview": {"type": "string", "description": "The post's title, or the first 1,000 graphemes of the post body or comment text when there is no title; absent when the reference has a status."},
-            "labels": {"type": "ref", "ref": "com.atproto.label.defs#selfLabels", "description": "Self-labels the referenced record's author applied; absent when none or when the reference has a status."},
-            "thumbnail": {"type": "string", "format": "uri", "description": "Preview image URL for a post (link-card thumbnail or first image), served through the AppView's image proxy; never set for comments or references with a status."},
+            "preview": {"type": "string", "description": "The post's title, or the first 1,000 graphemes of the post body or comment text when there is no title; absent when the reference has a status, except on a contentRemoved or contentRestored row, where the author still sees it while the subject is removed by its community. Absent on every row while the subject is deleted, has an active instance removal, or has an active removal for doxing or illegal content."},
+            "labels": {"type": "ref", "ref": "com.atproto.label.defs#selfLabels", "description": "Self-labels the referenced record's author applied; absent when none or when the reference has a status, except on a contentRemoved or contentRestored row while the author still sees the subject's preview."},
+            "moderation": {"type": "ref", "ref": "social.coves.moderation.defs#moderationView", "description": "Active moderator and instance content labels on the referenced record, with state clear; absent when none or when the reference has a status, except on a contentRemoved or contentRestored row while the author still sees the subject's preview."},
+            "thumbnail": {"type": "string", "format": "uri", "description": "Preview image URL for a post (link-card thumbnail or first image), served through the AppView's image proxy; never set for comments or references with a status, except to the author on a contentRemoved or contentRestored row, under the same rules as preview."},
             "thumbnailAlt": {"type": "string", "maxLength": 10000, "maxGraphemes": 1000, "description": "Alt text of the image in thumbnail, from the post author's first image; set only alongside an image post's thumbnail, never for link-card thumbnails."}
           }
         },
@@ -75,6 +81,7 @@
             "excerpt": {"type": "string", "maxGraphemes": 1000, "description": "The first 1,000 graphemes of the triggering record's text; absent when the record has a status."},
             "createdAt": {"type": "string", "format": "datetime"},
             "labels": {"type": "ref", "ref": "com.atproto.label.defs#selfLabels", "description": "Self-labels the referenced record's author applied; absent when none or when the reference has a status."},
+            "moderation": {"type": "ref", "ref": "social.coves.moderation.defs#moderationView", "description": "Active moderator and instance content labels on the referenced record, with state clear; absent when none or when the reference has a status."},
             "thumbnail": {"type": "string", "format": "uri", "description": "Preview image URL for a post (link-card thumbnail or first image), served through the AppView's image proxy; never set for comments or references with a status."},
             "thumbnailAlt": {"type": "string", "maxLength": 10000, "maxGraphemes": 1000, "description": "Alt text of the image in thumbnail, from the post author's first image; set only alongside an image post's thumbnail, never for link-card thumbnails."}
           }
@@ -91,17 +98,54 @@
         "community": {
           "type": "ref",
           "ref": "social.coves.community.post.defs#communityRef",
-          "description": "The community a communityInvitation invites the account to a role in, whose author is the inviter, or the community whose report queue a communityReport announces; present only for those reasons."
+          "description": "The community a communityInvitation invites the account to a role in, whose author is the inviter, the community whose report queue a communityReport announces, the community that banned (communityBanned) or unbanned (communityUnbanned) the account, the subject's community at the time of a contentRemoved or contentRestored, for both removal scopes, or the community whose moderators labeled the content (contentLabeled) or decided the appeal (appealResolved) when labelScope is community; present only for those reasons."
         },
         "reportCount": {
           "type": "integer",
           "minimum": 1,
-          "description": "Open reports in the community's moderation queue that its moderators can act on; present only for communityReport, which names no reporter."
+          "description": "Open reports and undecided community appeals in the community's moderation queue that its moderators can act on; present only for communityReport, which names no reporter."
         },
         "appealOutcome": {
           "type": "string",
           "description": "The outcome of the account's label appeal: granted (the label was retracted) or denied (the label stays); present only for appealResolved.",
           "knownValues": ["granted", "denied"]
+        },
+        "banReason": {
+          "type": "string",
+          "maxGraphemes": 2000,
+          "maxLength": 20000,
+          "description": "The reason the community gave for the ban; present only for communityBanned, and only when the ban has a reason."
+        },
+        "banExpiresAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "When the ban expires; present only for communityBanned, and absent for a ban without expiry."
+        },
+        "removalScope": {
+          "type": "string",
+          "description": "Who removed or restored the content: its community's moderators (community) or the server admins (instance); present only for contentRemoved and contentRestored. Community and instance removals are independent, so a restore lifts only its own scope's removal; subject.status shows whether the content is visible now.",
+          "knownValues": ["community", "instance"]
+        },
+        "removalCode": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Machine-readable reason for the removal: a community removal record's code (such as spam or doxing) or an instance reason (such as social.coves.moderation.defs#reasonSpam); present only for contentRemoved and contentRestored when the removal had one. Codes from other hosts are free-form; show a generic label for an unknown code."
+        },
+        "removalReason": {
+          "type": "string",
+          "maxGraphemes": 1000,
+          "maxLength": 10000,
+          "description": "The human-readable reason given for the removal; present only for contentRemoved and contentRestored when the removal had one, and absent while the subject has an active removal for doxing or illegal content."
+        },
+        "labelScope": {
+          "type": "string",
+          "description": "Who labeled the content (contentLabeled) or decided the appeal (appealResolved): a community's moderators (community) or the server admins (instance); present only for those reasons.",
+          "knownValues": ["instance", "community"]
+        },
+        "moderator": {
+          "type": "ref",
+          "ref": "social.coves.actor.defs#profileView",
+          "description": "The community moderator who banned or unbanned the account, removed or restored its content, labeled its content, or decided its appeal; present only for communityBanned, communityUnbanned, community-scope contentRemoved and contentRestored, and contentLabeled and appealResolved with labelScope community, and absent when the change came from the community's repository with no moderator on this AppView or the moderator has no indexed profile. An instance-scope row never names the admin."
         },
         "recentUpvoters": {
           "type": "array",

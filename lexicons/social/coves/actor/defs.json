@@ -47,6 +47,10 @@
           "type": "string",
           "maxLength": 64,
           "description": "Bridge-written home instance software; display only. maxLength counts UTF-8 bytes."
+        },
+        "aggregator": {
+          "type": "boolean",
+          "description": "True when this account has a registered aggregator service declaration (social.coves.aggregator.service). Clients may show it as an automated account."
         }
       }
     },
@@ -119,6 +123,10 @@
           "type": "string",
           "maxLength": 64,
           "description": "Bridge-written home instance software; display only. maxLength counts UTF-8 bytes."
+        },
+        "aggregator": {
+          "type": "boolean",
+          "description": "True when this account has a registered aggregator service declaration (social.coves.aggregator.service). Clients may show it as an automated account."
         },
         "descriptionFacets": {
           "type": "array",

@@ -17,7 +17,7 @@
             "name": {
               "type": "string",
               "maxLength": 63,
-              "description": "Short community name used as the local part of the handle (e.g., 'gaming'). Must be a valid DNS label: ASCII letters, digits, and hyphens only. Communities provisioned on this instance's PDS accept at most 16 characters, because the PDS limits the handle's first label to 18 characters including the 'c-' prefix."
+              "description": "Short community name used as the local part of the handle (e.g., 'gaming'). Must be a valid DNS label: ASCII letters, digits, and hyphens only. Communities provisioned on this instance's PDS accept 3 to 18 characters, the PDS limits on the handle's first label, and the handle is '{name}.{instance domain}'."
             },
             "displayName": {
               "type": "string",
@@ -142,7 +142,11 @@
         },
         {
           "name": "TooManyCommunities",
-          "description": "User has reached the maximum number of communities they can create"
+          "description": "The account has reached the number of communities it may create in a rolling 7 days; try again later, or retry an earlier failed create with the same name"
+        },
+        {
+          "name": "RateLimitExceeded",
+          "description": "The instance has reached its hourly community creation limit; try again later"
         }
       ]
     }

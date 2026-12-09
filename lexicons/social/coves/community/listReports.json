@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "List a community's report queue: the posts and comments in the community with open reports, one entry per reported subject, most recently reported first. A subject its author deleted or the community has removed is not listed. A report's community is the indexed community of its content, never a request field. Reports with the reason csam or illegal are handled by instance admins only and are never listed. Reporters are never named. Only the community's owner and moderators and instance admins may list it.",
+      "description": "List a community's report queue: the posts and comments in the community with open reports, one entry per reported subject, and one entry per open appeal of the community's content label (nsfw) on a subject, most recent first. A subject its author deleted or the community has removed is not listed. A report's community is the indexed community of its content, never a request field. Reports with the reason csam or illegal are handled by instance admins only and are never listed. Reporters are never named; an appeal entry names its appellant, the subject's author. Only the community's owner and moderators and instance admins may list it.",
       "parameters": {
         "type": "params",
         "required": [
@@ -26,7 +26,7 @@
           "cursor": {
             "type": "string",
             "maxLength": 500,
-            "description": "Pagination cursor from the previous page"
+            "description": "Pagination cursor from the previous page; it orders report and appeal entries together"
           }
         }
       },
@@ -79,7 +79,7 @@
     },
     "reportQueueEntry": {
       "type": "object",
-      "description": "One reported subject in the community's queue, with its open community-visible reports grouped together",
+      "description": "One entry in the community's queue: a reported subject with its open community-visible reports grouped together (entryType report), or an open appeal of the community's content label on a subject (entryType appeal)",
       "required": [
         "subject",
         "subjectType",
@@ -89,10 +89,24 @@
         "lastReportedAt"
       ],
       "properties": {
+        "entryType": {
+          "type": "string",
+          "knownValues": [
+            "report",
+            "appeal"
+          ],
+          "maxLength": 32,
+          "description": "report for a subject's grouped open reports, appeal for an open appeal of the community's content label. A report and an appeal on the same subject are separate entries."
+        },
+        "appeal": {
+          "type": "ref",
+          "ref": "#appealView",
+          "description": "The appeal; present only on an appeal entry"
+        },
         "subject": {
           "type": "string",
           "format": "at-uri",
-          "description": "AT-URI of the reported post or comment"
+          "description": "AT-URI of the reported or appealed post or comment"
         },
         "subjectType": {
           "type": "string",
@@ -134,7 +148,7 @@
         },
         "reasons": {
           "type": "array",
-          "description": "The distinct reasons of the open reports, in ascending order",
+          "description": "The distinct reasons of the open reports, in ascending order; empty on an appeal entry",
           "items": {
             "type": "string",
             "knownValues": [
@@ -148,18 +162,51 @@
         },
         "reportCount": {
           "type": "integer",
-          "minimum": 1,
-          "description": "Number of open reports on the subject"
+          "minimum": 0,
+          "description": "Number of open reports on the subject; 0 on an appeal entry"
         },
         "firstReportedAt": {
           "type": "string",
           "format": "datetime",
-          "description": "When the oldest open report was filed"
+          "description": "When the oldest open report was filed; on an appeal entry, when the appeal was filed"
         },
         "lastReportedAt": {
           "type": "string",
           "format": "datetime",
-          "description": "When the newest open report was filed"
+          "description": "When the newest open report was filed; on an appeal entry, when the appeal was filed"
+        }
+      }
+    },
+    "appealView": {
+      "type": "object",
+      "description": "An open appeal by the subject's author of the community's content label",
+      "required": [
+        "appealId",
+        "appellant",
+        "createdAt"
+      ],
+      "properties": {
+        "appealId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Identifier of the appeal, for social.coves.community.denyAppeal"
+        },
+        "appellant": {
+          "type": "string",
+          "format": "did",
+          "description": "DID of the subject's author who filed the appeal"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 20000,
+          "maxGraphemes": 2000,
+          "description": "The appellant's explanation; absent when none was given"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "When the appeal was filed"
         }
       }
     }

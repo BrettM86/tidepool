@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "query",
-      "description": "List public moderation actions. Authentication is optional and changes nothing: an authenticated caller receives the same public shape with no personalization or extra fields. Hidden subjects are not identifiable through filters, counts, cursors, or errors.",
+      "description": "List public moderation actions. Authentication is optional and changes nothing: an authenticated caller receives the same public shape with no personalization or extra fields. Hidden subjects are not identifiable through filters, counts, cursors, or errors. Community-scope nsfw label and retract-label actions are listed like other community actions, including actorless inherited and system demote and re-apply entries, which have no actor; instance-scope label and retract-label actions are not listed.",
       "parameters": {
         "type": "params",
         "description": "Optional public moderation action filters and pagination controls",
@@ -39,11 +39,13 @@
               "restore",
               "apply-removal",
               "retract-removal",
+              "label",
+              "retract-label",
               "grant-role",
               "remove-role",
               "transfer-ownership"
             ],
-            "description": "Return actions with this moderation transition"
+            "description": "Return actions with this moderation transition. label and retract-label are accepted only together with a community filter, and then return that community's community-scope label actions; without one the request is invalid."
           },
           "origin": {
             "type": "string",

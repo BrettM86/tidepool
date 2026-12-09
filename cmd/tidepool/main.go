@@ -471,11 +471,19 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	// One budget gates every PLC POST: the minter, the mint gate and the
-	// rename runner all share this instance.
+	// One budget gates every genesis PLC POST: the minter and the mint gate
+	// share this instance. Handle updates (the rename runner) have their own,
+	// because plc.directory limits If-Match updates separately from creates.
 	plcWriteBudget, err := identity.NewPLCWriteBudget(identity.PLCWriteBudgetOptions{
 		WritesPerMinute: cfg.PLCWritesPerMinute,
 		Logger:          logger,
+	})
+	if err != nil {
+		return err
+	}
+	plcUpdateBudget, err := identity.NewPLCWriteBudget(identity.PLCWriteBudgetOptions{
+		WritesPerMinute: cfg.PLCUpdatesPerMinute,
+		Logger:          logger.With("plc_budget", "update"),
 	})
 	if err != nil {
 		return err
@@ -492,6 +500,7 @@ func run(logger *slog.Logger) error {
 		UserAgent:       cfg.UserAgent,
 		Logger:          logger,
 		Budget:          plcWriteBudget,
+		UpdateBudget:    plcUpdateBudget,
 	})
 	if err != nil {
 		return err
@@ -824,7 +833,7 @@ func run(logger *slog.Logger) error {
 	admin.Routes(router)
 	renameRunner, err := handlemigration.NewRunner(handlemigration.Options{
 		Actors: actors, Identity: minter, ActorFetcher: apClient, BridgeHostname: cfg.BridgeHostname,
-		HandleZoneRoot: cfg.HandleZoneRoot, Logger: logger, Budget: plcWriteBudget,
+		HandleZoneRoot: cfg.HandleZoneRoot, Logger: logger, Budget: plcUpdateBudget,
 	})
 	if err != nil {
 		return err

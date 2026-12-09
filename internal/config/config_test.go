@@ -29,7 +29,7 @@ func clearConfigEnv(t *testing.T) {
 		"PLC_DIRECTORY_URL", "BRIDGE_SERVICE_DID", "USER_AGENT", "BRIDGE_KEK",
 		"BRIDGE_KEK_PREVIOUS",
 		"ADMIN_TOKEN", "BACKFILL_MAX_POSTS", "MINT_RATE_PER_MINUTE",
-		"MINT_BURST", "PLC_WRITES_PER_MINUTE", "INGEST_WORKERS", "INGEST_PARK_DELAY", "BRIDGE_SCHEME",
+		"MINT_BURST", "PLC_WRITES_PER_MINUTE", "PLC_UPDATES_PER_MINUTE", "INGEST_WORKERS", "INGEST_PARK_DELAY", "BRIDGE_SCHEME",
 		"ALLOW_PRIVATE_FETCH", "ALLOW_DEV_REQUEST_CRAWL", "RELAY_HOSTS",
 		"AP_USER_ORIGIN", "AP_HOST_FALLTHROUGH_DEV",
 		"CONSUMER_ENABLED", "JETSTREAM_URL", "COVES_MEDIA_BASE_URL",
@@ -1397,6 +1397,38 @@ func TestLoad_TrustedProxyCIDRs(t *testing.T) {
 				return
 			}
 			assert.Equal(t, tt.want, cfg.TrustedProxyCIDRs)
+		})
+	}
+}
+
+func TestLoad_PLCUpdatesPerMinute(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		writes     string
+		updates    string
+		wantRate   int
+		wantWrites int
+		wantError  bool
+	}{
+		{name: "unset follows the default write rate", wantRate: 5, wantWrites: 5},
+		{name: "unset follows a custom write rate", writes: "3", wantRate: 3, wantWrites: 3},
+		{name: "custom rate leaves mints alone", writes: "3", updates: "30", wantRate: 30, wantWrites: 3},
+		{name: "zero", updates: "0", wantError: true},
+		{name: "not numeric", updates: "abc", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearConfigEnv(t)
+			t.Setenv("PLC_WRITES_PER_MINUTE", tc.writes)
+			t.Setenv("PLC_UPDATES_PER_MINUTE", tc.updates)
+			cfg, err := Load(discardLogger())
+			if tc.wantError {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "PLC_UPDATES_PER_MINUTE")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantRate, cfg.PLCUpdatesPerMinute)
+			require.Equal(t, tc.wantWrites, cfg.PLCWritesPerMinute)
 		})
 	}
 }

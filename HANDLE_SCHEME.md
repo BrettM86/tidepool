@@ -161,8 +161,10 @@ Details:
   404 (Mastodon) can still be renamed through this fallback. A 410 cannot.
   A 410, a refused redirect, a document that fails validation, or a name
   that fails the check records `username_unavailable`.
-- Bulk runs: a body without `dids` selects every candidate. PLC POSTs share
-  one `PLC_WRITES_PER_MINUTE` budget (default 5, burst 1) with DID mints. The
+- Bulk runs: a body without `dids` selects every candidate. PLC POSTs go
+  through the `PLC_UPDATES_PER_MINUTE` budget (burst 1; default the
+  `PLC_WRITES_PER_MINUTE` value), separate from DID mints. A 429 on an update
+  pauses updates only. The
   run is stored in `handle_migration_runs`, one active row at a time. A run
   interrupted by shutdown resumes in the same mode at boot.
 - PLC rate limits: each 429 from plc.directory (POST or `/log/last`) logs a

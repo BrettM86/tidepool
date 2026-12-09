@@ -581,8 +581,9 @@ afterwards.
 
 ### Announcement throttling
 
-`PLC_WRITES_PER_MINUTE` paces PLC writes for inbound mints and the rename job
-(default 5 a minute). A PLC 429 pauses all of them for Retry-After or an hour.
+`PLC_WRITES_PER_MINUTE` paces PLC mints (default 5 a minute) and
+`PLC_UPDATES_PER_MINUTE` paces the rename job (default the same value). A PLC
+429 pauses the writes of its kind for Retry-After or an hour.
 It does not limit outbound delivery.
 
 `internal/outbound` has no rate limiter, sleep or throttle. The only levers on
@@ -718,8 +719,8 @@ host, at most 20 new ones a sweep. There are two ways to stop it:
   What is already bridged is kept.
 - **Lower `PLC_WRITES_PER_MINUTE`** in `.env` and run `up -d tidepool`. The host
   stays followed, and new communities arrive at a slower pace. The minimum is
-  1; 0 fails boot. The budget is shared, so this slows every PLC write, not
-  only this host's onboarding. A restart ends any active PLC 429 pause; during
+  1; 0 fails boot. This slows every mint, not only this host's
+  onboarding; handle updates have their own budget. A restart ends any active PLC 429 pause; during
   a 429, use the first way instead.
 
 ---

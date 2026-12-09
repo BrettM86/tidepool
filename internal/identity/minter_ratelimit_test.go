@@ -158,6 +158,9 @@ type budgetFixtureOptions struct {
 	retried func(*PLCWriteBudget)
 	// transport, when set, wraps the HTTP client's transport.
 	transport func(http.RoundTripper) http.RoundTripper
+	// updatesPerMinute, when positive, gives the Minter a separate
+	// UpdateBudget at that pace. Zero leaves UpdateBudget nil (shared).
+	updatesPerMinute int
 }
 
 // budgetFixture is a Minter on a 5 a minute budget and a manual clock, against
@@ -165,10 +168,13 @@ type budgetFixtureOptions struct {
 type budgetFixture struct {
 	clock  *manualClock
 	budget *PLCWriteBudget
-	plc    *scriptedPLC
-	actors *countingActors
-	minter *Minter
-	logs   *bytes.Buffer
+	// updateBudget is the Minter's update budget: budget itself unless
+	// updatesPerMinute was set.
+	updateBudget *PLCWriteBudget
+	plc          *scriptedPLC
+	actors       *countingActors
+	minter       *Minter
+	logs         *bytes.Buffer
 }
 
 func newBudgetFixture(t *testing.T, options budgetFixtureOptions) *budgetFixture {
@@ -201,10 +207,19 @@ func newBudgetFixture(t *testing.T, options budgetFixtureOptions) *budgetFixture
 		client.Transport = options.transport(client.Transport)
 	}
 	actors := new(countingActors)
+	updateBudget := budget
+	var separateUpdateBudget *PLCWriteBudget
+	if options.updatesPerMinute > 0 {
+		separateUpdateBudget, err = NewPLCWriteBudget(PLCWriteBudgetOptions{
+			WritesPerMinute: options.updatesPerMinute, Logger: logger, Now: clock.Now, Wait: clock.Wait,
+		})
+		require.NoError(t, err)
+		updateBudget = separateUpdateBudget
+	}
 	minter, err := NewMinter(MinterOptions{
 		PLCDirectoryURL: server.URL, BridgeHostname: "tidepool.test", HandleZoneRoot: "ap.tidepool.test",
 		RotationKey: rotationKey, Custodian: testCustodian(t), Actors: actors,
-		HTTPClient: client, Logger: logger, Budget: budget,
+		HTTPClient: client, Logger: logger, Budget: budget, UpdateBudget: separateUpdateBudget,
 		PLCRetryWait: func(context.Context, time.Duration) error {
 			if options.retried != nil {
 				options.retried(budget)
@@ -213,16 +228,18 @@ func newBudgetFixture(t *testing.T, options budgetFixtureOptions) *budgetFixture
 		},
 	})
 	require.NoError(t, err)
-	return &budgetFixture{clock: clock, budget: budget, plc: plc, actors: actors, minter: minter, logs: logs}
+	return &budgetFixture{
+		clock: clock, budget: budget, updateBudget: updateBudget, plc: plc, actors: actors, minter: minter, logs: logs,
+	}
 }
 
 // startUpdate runs UpdateHandle with the hook the migration runner uses for
-// pacing, budget.Wait. The result is valid once the call has returned.
+// pacing, updateBudget.Wait. The result is valid once the call has returned.
 func (f *budgetFixture) startUpdate(ctx context.Context) (*blockingCall, *HandleUpdateResult) {
 	result := new(HandleUpdateResult)
 	call := startCall("UpdateHandle", func() error {
 		var err error
-		*result, err = f.minter.UpdateHandle(ctx, budgetTestDID, budgetTestHandle, f.budget.Wait)
+		*result, err = f.minter.UpdateHandle(ctx, budgetTestDID, budgetTestHandle, f.updateBudget.Wait)
 		return err
 	})
 	return call, result

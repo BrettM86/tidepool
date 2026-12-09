@@ -88,7 +88,7 @@ var errPLCHeadNotOperation = errors.New("identity: PLC head is not a plc_operati
 
 // UpdateHandle submits a signed PLC update operation setting newHandle.
 // beforeSubmit runs right before each POST attempt and takes the budget token
-// for that POST; nil means Budget.Wait. An error from it aborts the update
+// for that POST; nil means UpdateBudget.Wait. An error from it aborts the update
 // without sending that POST. A request whose final attempt is answered 429
 // returns an error wrapping *PLCRateLimitedError.
 func (m *Minter) UpdateHandle(ctx context.Context, did, newHandle string, beforeSubmit func(context.Context) error) (HandleUpdateResult, error) {
@@ -205,7 +205,7 @@ func (m *Minter) readLastOperation(ctx context.Context, did string) (map[string]
 		}
 		transient := ErrPLCTransient
 		if status == http.StatusTooManyRequests {
-			transient = m.observePLCRateLimit(did, "get", response.Header)
+			transient = m.observePLCRateLimit(m.updateBudget, did, "get", response.Header)
 		}
 		_ = response.Body.Close()
 		if attempt == maxPLCUpdateAttempts {
@@ -276,7 +276,7 @@ func (m *Minter) buildHandleUpdate(last map[string]any, newHandle string) (map[s
 
 func (m *Minter) postHandleUpdate(ctx context.Context, did, newHandle, rotationDIDKey string, signed map[string]any, beforeSubmit func(context.Context) error) (HandleUpdateResult, error) {
 	if beforeSubmit == nil {
-		beforeSubmit = m.budget.Wait
+		beforeSubmit = m.updateBudget.Wait
 	}
 	body, err := json.Marshal(signed)
 	if err != nil {
@@ -307,7 +307,7 @@ func (m *Minter) postHandleUpdate(ctx context.Context, did, newHandle, rotationD
 		status := response.StatusCode
 		transient := ErrPLCTransient
 		if status == http.StatusTooManyRequests {
-			transient = m.observePLCRateLimit(did, "post", response.Header)
+			transient = m.observePLCRateLimit(m.updateBudget, did, "post", response.Header)
 		}
 		message, _ := io.ReadAll(io.LimitReader(response.Body, maxPLCErrorBody))
 		_ = response.Body.Close()

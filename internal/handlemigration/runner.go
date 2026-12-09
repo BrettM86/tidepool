@@ -31,6 +31,17 @@ const (
 // errActorTombstoned stops a PLC update whose actor was tombstoned before the POST.
 var errActorTombstoned = stderrors.New("handle migration: actor tombstoned")
 
+// ErrDisplacementFailed is wrapped by a displacement refused because PLC
+// already rejected the person's update (plc_rejected) or Tidepool does not
+// control its PLC head (plc_not_controlled). Only an explicit community-bare
+// run sends such a person another PLC update.
+var ErrDisplacementFailed = stderrors.New("handle migration: person displacement failed earlier")
+
+// testHookBeforePersonLock, when set, runs in CommunityBareRollback before
+// it takes the displacement mutex for a listed person, so a test can order
+// the rollback against a displacement in flight.
+var testHookBeforePersonLock func(did string)
+
 // Identity is the PLC side of a rename.
 type Identity interface {
 	HandleFor(ctx context.Context, actorType store.ActorType, preferredUsername, instance string) (string, error)
@@ -205,7 +216,7 @@ func (r *Runner) Run(ctx context.Context, dids []string) error {
 					// The group's bare label is held by a person: move the
 					// person to u- first, then build the target again.
 					target = ""
-					if err = r.displacePerson(ctx, held.PersonDID, held.Handle, true); err != nil {
+					if err = r.displacePerson(ctx, held.PersonDID, held.Handle, displaceOptions{wait: true}); err != nil {
 						break
 					}
 					continue
@@ -481,7 +492,12 @@ func originGaveNoAnswer(err error) bool {
 	}
 }
 
+// recordError writes the outcome even if ctx is cancelled: callers record
+// after a step has already committed (such as a reservation release), and
+// losing the record would leave that outcome unexplained.
 func (r *Runner) recordError(ctx context.Context, did string, code store.HandleMigrationErrorCode, message string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeTimeout)
+	defer cancel()
 	if err := r.actors.RecordHandleMigrationError(ctx, did, code, message); err != nil {
 		r.logger.Error("record handle migration error failed", "did", did, "code", code, "message", message, "error", err)
 	}

@@ -52,8 +52,8 @@ example `alice.lemmy.world.ap.tdpl.io`. `HANDLE_ZONE_ROOT` defaults to
   front (`c_tech` becomes `u-c-tech`; a person `c` whose `c` is taken by
   another person becomes `u-c-2`). A person named `u_foo` keeps `u-foo`.
 - Communities have priority. A label L is group-reserved when a group holds
-  L, or when a group holds the legacy `c-L` and L does not start with `c-`
-  or `u-`. A person whose first label is group-reserved gets `u-L`
+  L, or when a live (not deleted) group holds the legacy `c-L` and L does
+  not start with `c-` or `u-`. A person whose first label is group-reserved gets `u-L`
   (`u-L-2`, ... when taken). A new group whose bare label a live person
   holds as its current handle moves that person to `u-` plus the person's
   current label first (`foo` becomes `u-foo`, `foo-2` becomes `u-foo-2`),
@@ -237,10 +237,17 @@ person, the minter refuses the mint (`identity.HandleHeldByPersonError`).
 The materializer then has the rename runner move the person to `u-` (one
 PLC update) and mints again. This displacement never waits: when another
 displacement is running, PLC writes are paused, or no update-budget token
-is free right now, it refuses before any PLC request
+is free right now, it refuses before any PLC write
 (`identity.ErrPLCWritesPaused`) and the ingest queue parks the activity as
 throttled and retries it later. A failed displacement mints nothing and the
-activity is retried. The legacy forward
+activity is retried.
+
+After PLC rejects a person's displacement (`plc_rejected`) or Tidepool does
+not control the person's PLC head (`plc_not_controlled`), group mints and
+forward runs stop sending that person PLC updates: the displacement fails
+with the recorded error still in place and sends nothing. Only an explicit
+`{"mode":"community-bare"}` run retries it. Either failure releases the
+person's `u-` reservation. The legacy forward
 run does the same for an old-format community whose bare label a person
 holds.
 

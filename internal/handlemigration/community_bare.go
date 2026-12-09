@@ -39,11 +39,27 @@ type PlannedRename struct {
 // DisplacePerson moves the person did, holding expectedHandle, to its u-
 // handle so a community can take expectedHandle. It is the group mint's
 // entry and never waits: when another displacement is running, PLC writes
-// are paused, or no PLC update token is free right now, it returns an error
-// wrapping identity.ErrPLCWritesPaused before any PLC request, and the
-// caller retries later. Otherwise it behaves as displacePerson.
+// are paused, or no PLC update token is free, it returns an error wrapping
+// identity.ErrPLCWritesPaused before any PLC write, and the caller retries
+// later. PLC reads can already have run by then, and a stored u-
+// reservation is kept for a later attempt to resume. A person whose PLC
+// update failed earlier (plc_rejected, plc_not_controlled) is refused with
+// an error wrapping ErrDisplacementFailed and sent nothing. Otherwise it
+// behaves as displacePerson.
 func (r *Runner) DisplacePerson(ctx context.Context, did, expectedHandle string) error {
-	return r.displacePerson(ctx, did, expectedHandle, false)
+	return r.displacePerson(ctx, did, expectedHandle, displaceOptions{})
+}
+
+// displaceOptions are how a caller of displacePerson runs it.
+type displaceOptions struct {
+	// wait waits for the displacement mutex and the PLC update budget, as
+	// the admin runs do; without it, displacePerson refuses as
+	// DisplacePerson describes.
+	wait bool
+	// retryRecordedFailure sends a person whose PLC update failed earlier
+	// (plc_rejected, plc_not_controlled) another one. Only the explicit
+	// community-bare run sets it.
+	retryRecordedFailure bool
 }
 
 // displacePerson moves the person did, holding expectedHandle, to its u-
@@ -51,12 +67,12 @@ func (r *Runner) DisplacePerson(ctx context.Context, did, expectedHandle string)
 // (already displaced) and resumes a stored u- pending handle instead of
 // computing a second target. It succeeds only when the person ends at the
 // target; a failure the PLC update records (plc_rejected,
-// plc_not_controlled) stays recorded and is returned as an error, and a
-// rejected update also releases the u- reservation. With wait
-// it waits for the displacement mutex and the PLC update budget, as the
-// admin runs do; without it, it refuses as DisplacePerson describes.
-func (r *Runner) displacePerson(ctx context.Context, did, expectedHandle string, wait bool) error {
-	if wait {
+// plc_not_controlled) stays recorded, releases the u- reservation, and is
+// returned as an error. Without options.retryRecordedFailure, a person with
+// such a failure recorded is refused with ErrDisplacementFailed before any
+// PLC request.
+func (r *Runner) displacePerson(ctx context.Context, did, expectedHandle string, options displaceOptions) error {
+	if options.wait {
 		r.displaceMutex.Lock()
 	} else if !r.displaceMutex.TryLock() {
 		return fmt.Errorf("displace person %s: another displacement is running: %w", did, identity.ErrPLCWritesPaused)
@@ -72,30 +88,37 @@ func (r *Runner) displacePerson(ctx context.Context, did, expectedHandle string,
 	if actor.ActorType != store.ActorTypePerson {
 		return errors.NewValidationError("actor_type", fmt.Sprintf("actor %s is not a person", did))
 	}
+	if !options.retryRecordedFailure && (actor.HandleMigrationError == store.HandleMigrationPLCRejected ||
+		actor.HandleMigrationError == store.HandleMigrationPLCNotControlled) {
+		return fmt.Errorf("displace person %s: %s recorded: %w", did, actor.HandleMigrationError, ErrDisplacementFailed)
+	}
 	target := actor.PendingHandle
-	if target != "" && !strings.HasPrefix(target, displacedPrefix) {
+	if target != "" && !r.isDisplacedHandle(target) {
 		return fmt.Errorf("displace person %s: another rename is pending", did)
 	}
-	if !wait && !r.budget.Free() {
+	if !options.wait && !r.budget.Free() {
 		return fmt.Errorf("displace person %s: no PLC update token free: %w", did, identity.ErrPLCWritesPaused)
 	}
 	if target == "" {
-		target, err = r.identity.DisplacedPersonHandle(ctx, did, actor.Handle)
-		if err != nil {
+		if target, err = r.reserveDisplacedHandle(ctx, did, actor.Handle); err != nil {
 			if errors.IsValidation(err) {
 				r.recordError(ctx, did, store.HandleMigrationHandleInvalid, err.Error())
 			}
 			return fmt.Errorf("displace person %s: %w", did, err)
 		}
-		if err := r.actors.SetPendingHandle(ctx, did, target); err != nil {
-			return fmt.Errorf("displace person %s: reserve %q: %w", did, target, err)
-		}
 	}
+	// PLC kept the person's head, so the u- reservation is released and the
+	// person is left as it was, apart from the recorded error.
+	release := func(ctx context.Context) error { return r.abandon(ctx, did, target) }
 	hooks := plcHooks{
-		// PLC kept the person's head, so the u- reservation is released and
-		// the person is left as it was, apart from the recorded error.
-		rejected:     func(ctx context.Context) error { return r.abandon(ctx, did, target) },
-		refuseToWait: !wait,
+		rejected: release,
+		// Replaces the default recording, so it records the error itself.
+		notControlled: func(ctx context.Context) error {
+			releaseErr := release(ctx)
+			r.recordError(ctx, did, store.HandleMigrationPLCNotControlled, "")
+			return releaseErr
+		},
+		refuseToWait: !options.wait,
 	}
 	if err := r.processPLC(ctx, did, target, hooks, func(ctx context.Context) error {
 		return r.finalize(ctx, did, target)
@@ -110,6 +133,34 @@ func (r *Runner) displacePerson(ctx context.Context, did, expectedHandle string,
 		return fmt.Errorf("displace person %s: handle was not renamed to %q", did, target)
 	}
 	return nil
+}
+
+// reserveDisplacedHandle computes the person's u- handle and reserves it as
+// its pending handle, computing it again when another actor claims it
+// first, up to maxReservationAttempts times.
+func (r *Runner) reserveDisplacedHandle(ctx context.Context, did, handle string) (string, error) {
+	var err error
+	for attempt := 0; attempt < maxReservationAttempts; attempt++ {
+		var target string
+		target, err = r.identity.DisplacedPersonHandle(ctx, did, handle)
+		if err != nil {
+			return "", err
+		}
+		err = r.actors.SetPendingHandle(ctx, did, target)
+		if err == nil {
+			return target, nil
+		}
+		if !errors.IsAlreadyExists(err) {
+			return "", fmt.Errorf("reserve %q: %w", target, err)
+		}
+	}
+	return "", fmt.Errorf("reserve u- handle: still taken after %d attempts: %w", maxReservationAttempts, err)
+}
+
+// isDisplacedHandle reports whether handle is a person's u- handle under the
+// handle zone, the target of a displacement.
+func (r *Runner) isDisplacedHandle(handle string) bool {
+	return strings.HasPrefix(handle, displacedPrefix) && r.inHandleZone(handle)
 }
 
 // bareLabelBlock says why a community-bare run must leave a group at c-L
@@ -129,7 +180,7 @@ func (r *Runner) bareLabelBlock(ctx context.Context, holder *store.HandleHolder)
 	if err != nil {
 		return "", fmt.Errorf("read person holding the bare handle: %w", err)
 	}
-	if person.PendingHandle != "" && !strings.HasPrefix(person.PendingHandle, displacedPrefix) {
+	if person.PendingHandle != "" && !r.isDisplacedHandle(person.PendingHandle) {
 		return "person holding the bare handle has another rename pending", nil
 	}
 	return "", nil
@@ -143,6 +194,8 @@ func (r *Runner) bareLabelBlock(ctx context.Context, holder *store.HandleHolder)
 // handle_invalid and keeps its c- handle; a failed person is not sent a
 // second PLC write.
 func (r *Runner) CommunityBare(ctx context.Context, dids []string) error {
+	// The explicit run waits, and retries a person whose PLC update failed.
+	communityBareDisplace := displaceOptions{wait: true, retryRecordedFailure: true}
 	if len(dids) == 0 {
 		dids = nil
 	}
@@ -161,7 +214,7 @@ func (r *Runner) CommunityBare(ctx context.Context, dids []string) error {
 		if actor == nil {
 			continue
 		}
-		if err := r.displacePerson(ctx, did, actor.Handle, true); err != nil {
+		if err := r.displacePerson(ctx, did, actor.Handle, communityBareDisplace); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -214,7 +267,7 @@ func (r *Runner) CommunityBare(ctx context.Context, dids []string) error {
 				r.recordError(ctx, did, store.HandleMigrationHandleInvalid, personNotDisplaced)
 				continue
 			}
-			if err := r.displacePerson(ctx, holder.DID, target, true); err != nil {
+			if err := r.displacePerson(ctx, holder.DID, target, communityBareDisplace); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
@@ -286,28 +339,38 @@ func (r *Runner) CommunityBareRollback(ctx context.Context, dids []string) error
 		return fmt.Errorf("list community-bare rollback persons: %w", err)
 	}
 	for _, did := range persons {
-		actor, err := r.readCandidate(ctx, did)
-		if err != nil {
+		if err := r.rollbackPerson(ctx, did); err != nil {
 			return err
 		}
-		if actor == nil {
-			continue
-		}
-		displaced := strings.HasPrefix(actor.Handle, displacedPrefix)
-		// A forward displacement in flight is reverted even when its pending
-		// u- handle is also the previous handle (displaced again after an
-		// earlier rollback), so it is checked before the finish case.
-		switch {
-		case !displaced && strings.HasPrefix(actor.PendingHandle, displacedPrefix):
-			err = r.revertPending(ctx, did, actor.Handle, actor.PendingHandle)
-		case displaced && actor.PendingHandle != "" && actor.PendingHandle == actor.PreviousHandle && r.inHandleZone(actor.PendingHandle):
-			err = r.finishPending(ctx, did, actor.PendingHandle)
-		case displaced && actor.PendingHandle == "" && actor.PreviousHandle != "":
-			err = r.restorePrevious(ctx, did, actor.PreviousHandle)
-		}
-		if err != nil {
-			return err
-		}
+	}
+	return nil
+}
+
+// rollbackPerson returns one listed person from its u- handle, or finishes
+// or reverts its rename in flight. It holds the displacement mutex and
+// re-reads the person under it, so a displacement in flight lands first and
+// PLC and the database agree. An error stops the run.
+func (r *Runner) rollbackPerson(ctx context.Context, did string) error {
+	if testHookBeforePersonLock != nil {
+		testHookBeforePersonLock(did)
+	}
+	r.displaceMutex.Lock()
+	defer r.displaceMutex.Unlock()
+	actor, err := r.readCandidate(ctx, did)
+	if err != nil || actor == nil {
+		return err
+	}
+	displaced := r.isDisplacedHandle(actor.Handle)
+	// A forward displacement in flight is reverted even when its pending u-
+	// handle is also the previous handle (displaced again after an earlier
+	// rollback), so it is checked before the finish case.
+	switch {
+	case !displaced && r.isDisplacedHandle(actor.PendingHandle):
+		return r.revertPending(ctx, did, actor.Handle, actor.PendingHandle)
+	case displaced && actor.PendingHandle != "" && actor.PendingHandle == actor.PreviousHandle && r.inHandleZone(actor.PendingHandle):
+		return r.finishPending(ctx, did, actor.PendingHandle)
+	case displaced && actor.PendingHandle == "" && actor.PreviousHandle != "":
+		return r.restorePrevious(ctx, did, actor.PreviousHandle)
 	}
 	return nil
 }

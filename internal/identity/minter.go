@@ -472,7 +472,8 @@ func displaceable(holder *store.HandleHolder) bool {
 
 // labelHolder returns the actor holding <name>.<hostAndZone> and whether the
 // label is group-reserved: held by a group, or, for a label not starting
-// with "c-" or "u-", held by a group in its legacy "c-" form.
+// with "c-" or "u-", held by a live (not deleted) group in its legacy "c-"
+// form.
 func (m *Minter) labelHolder(ctx context.Context, name, hostAndZone string) (*store.HandleHolder, bool, error) {
 	handle := name + "." + hostAndZone
 	holder, err := m.actors.HandleHolder(ctx, handle)
@@ -490,7 +491,7 @@ func (m *Minter) labelHolder(ctx context.Context, name, hostAndZone string) (*st
 	if err != nil {
 		return nil, false, fmt.Errorf("identity: check handle availability for %q: %w", legacyHandle, err)
 	}
-	return holder, legacy != nil && legacy.ActorType == store.ActorTypeGroup, nil
+	return holder, legacy != nil && legacy.ActorType == store.ActorTypeGroup && !legacy.Deleted, nil
 }
 
 // fitUserLabel builds <prefix><base label><suffix> within maxUserLength

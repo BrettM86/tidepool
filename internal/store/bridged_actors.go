@@ -26,7 +26,8 @@ func NewBridgedActors(db *sql.DB) BridgedActors {
 const bridgedActorColumns = `
 	id, ap_actor_id, actor_type, did, COALESCE(handle, ''),
 	COALESCE(preferred_username, ''), signing_key, consent_state, profile_synced_at, created_at,
-	COALESCE(pending_handle, ''), COALESCE(previous_handle, ''), handle_migrated_at`
+	COALESCE(pending_handle, ''), COALESCE(previous_handle, ''), handle_migrated_at,
+	COALESCE(handle_migration_error, '')`
 
 func (r *postgresBridgedActors) UpsertActor(ctx context.Context, actor BridgedActor) (*BridgedActor, error) {
 	return r.UpsertActorOnInsert(ctx, actor, nil)
@@ -336,13 +337,13 @@ func scanBridgedActor(row rowScanner) (*BridgedActor, error) {
 
 func scanBridgedActorRow(row rowScanner, includeInserted bool) (*BridgedActor, bool, error) {
 	var actor BridgedActor
-	var actorType, consentState string
+	var actorType, consentState, handleMigrationError string
 	var inserted bool
 	fields := []any{
 		&actor.ID, &actor.APActorID, &actorType, &actor.DID, &actor.Handle,
 		&actor.PreferredUsername, &actor.SigningKeyEncrypted, &consentState,
 		&actor.ProfileSyncedAt, &actor.CreatedAt, &actor.PendingHandle,
-		&actor.PreviousHandle, &actor.HandleMigratedAt,
+		&actor.PreviousHandle, &actor.HandleMigratedAt, &handleMigrationError,
 	}
 	if includeInserted {
 		fields = append(fields, &inserted)
@@ -353,6 +354,7 @@ func scanBridgedActorRow(row rowScanner, includeInserted bool) (*BridgedActor, b
 	}
 	actor.ActorType = ActorType(actorType)
 	actor.ConsentState = ConsentState(consentState)
+	actor.HandleMigrationError = HandleMigrationErrorCode(handleMigrationError)
 	return &actor, inserted, nil
 }
 
@@ -557,9 +559,9 @@ func (r *postgresBridgedActors) SetPendingHandle(ctx context.Context, did, handl
 
 	var actorID int64
 	var consentState ConsentState
-	var currentHandle string
-	if err := tx.QueryRowContext(ctx, `SELECT id, consent_state, COALESCE(handle, '')
-		FROM bridged_actors WHERE did = $1 FOR UPDATE`, did).Scan(&actorID, &consentState, &currentHandle); err != nil {
+	var currentHandle, pendingHandle string
+	if err := tx.QueryRowContext(ctx, `SELECT id, consent_state, COALESCE(handle, ''), COALESCE(pending_handle, '')
+		FROM bridged_actors WHERE did = $1 FOR UPDATE`, did).Scan(&actorID, &consentState, &currentHandle, &pendingHandle); err != nil {
 		if stderrors.Is(err, sql.ErrNoRows) {
 			return errors.NewNotFoundError("bridged_actor", did)
 		}
@@ -570,6 +572,11 @@ func (r *postgresBridgedActors) SetPendingHandle(ctx context.Context, did, handl
 	}
 	if handle == currentHandle {
 		return errors.NewValidationError("pending_handle", "must differ from the current handle")
+	}
+	// The pending handle is the actor's one in-flight reservation; replacing
+	// it would orphan its claim.
+	if pendingHandle != "" && pendingHandle != handle {
+		return errors.NewConflictError("bridged_actor", "pending_handle", pendingHandle)
 	}
 	var holderID int64
 	err = tx.QueryRowContext(ctx, `SELECT id FROM bridged_actors WHERE handle = $1 AND id <> $2 FOR UPDATE`, handle, actorID).Scan(&holderID)

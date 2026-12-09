@@ -176,6 +176,9 @@ type BridgedActor struct {
 	PendingHandle       string
 	PreviousHandle      string
 	HandleMigratedAt    *time.Time
+	// HandleMigrationError is the recorded failure of the current rename
+	// attempt; empty when none is recorded.
+	HandleMigrationError HandleMigrationErrorCode
 }
 
 // UnrecordedFollowActivityID is the follow_activity_id migration 074 gives a

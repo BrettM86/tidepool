@@ -280,7 +280,9 @@ type BridgedActors interface {
 
 	// SetPendingHandle claims handle for the actor and stores it as
 	// pending_handle in one transaction. Success starts a new attempt and
-	// clears any recorded handle migration error.
+	// clears any recorded handle migration error. Re-reserving the actor's
+	// current pending handle is idempotent; reserving a different one while
+	// a pending handle is set returns a conflict error and claims nothing.
 	SetPendingHandle(ctx context.Context, did, handle string) error
 
 	// RecordHandleMigrationError records the last definitive failure of the

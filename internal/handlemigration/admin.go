@@ -1,6 +1,7 @@
 package handlemigration
 
 import (
+	"bufio"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -86,6 +87,23 @@ func (a *Admin) requireBearer(next http.Handler) http.Handler {
 	})
 }
 
+// objectOrEmpty reports whether the body in reader is empty or starts, after
+// JSON whitespace, with an object. It leaves reader at the first non-space
+// byte.
+func objectOrEmpty(reader *bufio.Reader) bool {
+	for {
+		character, err := reader.ReadByte()
+		if err != nil {
+			return stderrors.Is(err, io.EOF)
+		}
+		switch character {
+		case ' ', '\t', '\n', '\r':
+			continue
+		}
+		return character == '{' && reader.UnreadByte() == nil
+	}
+}
+
 func (a *Admin) handleMigrate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		DIDs     *[]string       `json:"dids"`
@@ -94,7 +112,14 @@ func (a *Admin) handleMigrate(w http.ResponseWriter, r *http.Request) {
 		DryRun   json.RawMessage `json:"dry_run"`
 	}
 	// A mistyped or null mode key must not silently start a forward run.
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<16))
+	// An empty body is a forward run of every candidate; any other body must
+	// be a JSON object (a top-level null would decode as an empty one).
+	reader := bufio.NewReader(io.LimitReader(r.Body, 1<<16))
+	if !objectOrEmpty(reader) {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+	decoder := json.NewDecoder(reader)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&body); err != nil && !stderrors.Is(err, io.EOF) {
 		http.Error(w, "invalid request body", http.StatusBadRequest)

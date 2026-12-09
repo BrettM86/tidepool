@@ -50,6 +50,14 @@ func (h holdings) deletedPerson(handles ...string) holdings {
 	return h
 }
 
+// deletedGroup marks handles held by the group schemeGroupDID, tombstoned.
+func (h holdings) deletedGroup(handles ...string) holdings {
+	for _, handle := range handles {
+		h[handle] = store.HandleHolder{DID: schemeGroupDID, ActorType: store.ActorTypeGroup, Deleted: true}
+	}
+	return h
+}
+
 // pendingPerson marks handles the person schemePersonDID holds only as its
 // pending handle, not as its current handle.
 func (h holdings) pendingPerson(handles ...string) holdings {
@@ -478,6 +486,9 @@ func TestMintActor_SchemePersonLabelsYieldToCommunities(t *testing.T) {
 			holdings{}.group("technology.lemmy.world.ap.tdpl.io")},
 		{"label reserved by a legacy c- group", "technology", "u-technology.lemmy.world.ap.tdpl.io",
 			holdings{}.group("c-technology.lemmy.world.ap.tdpl.io")},
+		// Only a live legacy c- group reserves the bare label.
+		{"label beside a deleted legacy c- group stays bare", "technology", "technology.lemmy.world.ap.tdpl.io",
+			holdings{}.deletedGroup("c-technology.lemmy.world.ap.tdpl.io")},
 		{"u- label also taken", "technology", "u-technology-2.lemmy.world.ap.tdpl.io",
 			holdings{}.group("technology.lemmy.world.ap.tdpl.io").person("u-technology.lemmy.world.ap.tdpl.io")},
 		{"label held by a person suffixes", "technology", "technology-2.lemmy.world.ap.tdpl.io",

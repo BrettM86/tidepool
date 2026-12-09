@@ -957,3 +957,35 @@ func TestBridgedActors_PendingHandleMustDifferFromHandle(t *testing.T) {
 	assert.Contains(t, err.Error(), "check constraint")
 	assert.Equal(t, 1, pendingClaimCount(t, db, actor.Handle), "the live handle claim must be kept")
 }
+
+// A pending handle is the actor's one in-flight reservation: reserving a
+// different one while it is set must conflict and keep the first claim,
+// not overwrite it and orphan its handle_claims row.
+func TestBridgedActors_SetPendingHandleWhilePending(t *testing.T) {
+	for _, tc := range []struct {
+		name, second string
+		wantConflict bool
+	}{
+		{"a different pending handle conflicts", "alice-2.lemmy.world.ap.tidepool.example", true},
+		{"re-reserving the same pending handle succeeds", testPendingHandle, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := testDB(t)
+			repo := NewBridgedActors(db)
+			ctx := context.Background()
+			actor, err := repo.UpsertActor(ctx, testActor())
+			require.NoError(t, err)
+			require.NoError(t, repo.SetPendingHandle(ctx, testDID, testPendingHandle))
+
+			err = repo.SetPendingHandle(ctx, testDID, tc.second)
+			if tc.wantConflict {
+				assert.True(t, errors.IsAlreadyExists(err), "expected a pending-handle conflict, got %v", err)
+				assert.Zero(t, pendingClaimCount(t, db, "alice-2.lemmy.world.ap.tidepool.example"), "the refused handle must not be claimed")
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, "alice.lemmy.world.ap.tidepool.example", readPendingRenameRow(t, db, testDID).PendingHandle)
+			assert.Equal(t, []int64{actor.ID}, claimsFor(t, db, "alice.lemmy.world.ap.tidepool.example"))
+		})
+	}
+}

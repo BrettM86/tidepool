@@ -39,8 +39,8 @@ const maxPLCErrorBody = 4 << 10
 // MintRequest describes the fediverse actor whose handle is minted as
 // <user label>.<instance host>.<handle zone root>.
 type MintRequest struct {
-	// ActorType selects person or group. A group's user label gets the "c-"
-	// prefix; a person's label that would start with "c-" gets "u-" instead.
+	// ActorType selects person or group, which decides the user label rules
+	// (see availableHandle).
 	ActorType store.ActorType
 	// PreferredUsername is the AP preferredUsername (e.g. "alice",
 	// "technology").
@@ -93,7 +93,7 @@ type Minter struct {
 	rotationKey  *atcrypto.PrivateKeyK256
 	custodian    *Custodian
 	actors       interface {
-		HandleTaken(context.Context, string) (bool, error)
+		HandleHolder(context.Context, string) (*store.HandleHolder, error)
 	}
 	httpClient   *http.Client
 	userAgent    string
@@ -126,9 +126,10 @@ type MinterOptions struct {
 	Custodian *Custodian
 	// PLCRetryWait waits between PLC retry attempts; nil uses a timer.
 	PLCRetryWait func(ctx context.Context, delay time.Duration) error
-	// Actors is consulted for handle-collision suffixing.
+	// Actors reports who holds a handle, for collision suffixing and
+	// community priority.
 	Actors interface {
-		HandleTaken(context.Context, string) (bool, error)
+		HandleHolder(context.Context, string) (*store.HandleHolder, error)
 	}
 	// HTTPClient makes the directory requests. Production wires
 	// ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 0) so PLC egress
@@ -320,6 +321,60 @@ func (m *Minter) MintActor(ctx context.Context, req MintRequest) (*Identity, err
 	}, nil
 }
 
+// HandleHeldByPersonError reports that a group's bare handle is held by a
+// person, who must be displaced before the group can be minted.
+type HandleHeldByPersonError struct {
+	Handle    string
+	PersonDID string
+}
+
+func (e *HandleHeldByPersonError) Error() string {
+	return fmt.Sprintf("identity: handle %q is held by person %s", e.Handle, e.PersonDID)
+}
+
+// DisplacedPersonHandle returns the handle the person did moves to when a
+// community takes its current handle: "u-" plus the current user label,
+// suffixed (-2, -3, ...) while another actor holds the candidate. A
+// candidate did already holds is free, so a resumed displacement computes
+// the same target. Truncation trims the current label, never the prefix or
+// the suffix, within the 63-byte label and 253-byte handle limits.
+func (m *Minter) DisplacedPersonHandle(ctx context.Context, did, currentHandle string) (string, error) {
+	label, rest, found := strings.Cut(currentHandle, ".")
+	if !found || label == "" {
+		return "", errors.NewValidationError("handle", fmt.Sprintf("handle %q has no user label", currentHandle))
+	}
+	maxUserLength := min(63, 253-len(rest)-1)
+	for attempt := 1; attempt <= maxHandleAttempts; attempt++ {
+		suffix := ""
+		if attempt > 1 {
+			suffix = fmt.Sprintf("-%d", attempt)
+		}
+		const prefix = "u-"
+		room := maxUserLength - len(prefix) - len(suffix)
+		if room < 1 {
+			return "", errors.NewValidationError("handle", "no room for the u- prefix and a collision suffix")
+		}
+		base := label
+		if len(base) > room {
+			base = strings.TrimRight(base[:room], "-")
+		}
+		candidate := prefix + base + suffix + "." + rest
+		if _, err := syntax.ParseHandle(candidate); err != nil {
+			return "", errors.NewValidationError("handle",
+				fmt.Sprintf("derived handle %q is not a valid atproto handle: %v", candidate, err))
+		}
+		holder, err := m.actors.HandleHolder(ctx, candidate)
+		if err != nil {
+			return "", fmt.Errorf("identity: check handle availability for %q: %w", candidate, err)
+		}
+		if holder == nil || holder.DID == did {
+			return candidate, nil
+		}
+	}
+	return "", errors.NewValidationError("handle",
+		fmt.Sprintf("no free u- handle for %q after %d attempts", currentHandle, maxHandleAttempts))
+}
+
 // pdsEndpoint is the PDS service endpoint advertised in every minted DID
 // document: the bridge itself, under the configured scheme.
 func (m *Minter) pdsEndpoint() string {
@@ -329,11 +384,21 @@ func (m *Minter) pdsEndpoint() string {
 // availableHandle builds the bridged handle and suffixes it (-2, -3, ...)
 // until it does not collide with a claim or an already-assigned handle.
 // It rejects an unknown actor type before any lookup.
-// The user label is <prefix><base label><suffix>: the prefix is "c-" for a
-// group, "u-" for a person whose label would otherwise start with "c-" once
-// suffixed and truncated (so no person can hold a community-shaped label,
-// e.g. "c" suffixed to "c-2" becomes "u-c-2"), and empty otherwise. The
-// prefix counts toward the 63-byte label limit and the 253-byte handle
+// The user label is <prefix><base label><suffix>. A group's label is bare
+// unless it would start with "c-" or "u-" once suffixed and truncated; then
+// it gets "c-" in front (so "c" suffixed to "c-2" becomes "c-c-2"), and bare
+// group labels never look prefixed. A person's label that would start with
+// "c-" gets "u-" (so no person holds a community-style label).
+// Communities have priority over persons: a label is group-reserved when a
+// group holds it, or when a group holds its legacy "c-" form and the label
+// does not start with "c-" or "u-". A person whose first label is
+// group-reserved takes the "u-" sequence instead (u-L, u-L-2, ...). A group
+// whose first, bare label is held by a live person as its current handle
+// gets *HandleHeldByPersonError so the person can be displaced; one whose
+// label another group holds or reserves, or a deleted person or a person's
+// pending handle holds, takes a suffix. Any held or group-reserved candidate after the
+// first is skipped.
+// The prefix counts toward the 63-byte label limit and the 253-byte handle
 // limit; truncation trims the base label, never the prefix or the suffix.
 // A punycode (xn--) base label is never suffixed or truncated: punycode
 // reads the label's last '-' as its delimiter, so either edit yields a label
@@ -352,34 +417,80 @@ func (m *Minter) availableHandle(ctx context.Context, actorType store.ActorType,
 	if maxUserLength < len(labelPrefix(actorType, base))+1 {
 		return "", errors.NewValidationError("instance", "host and handle zone leave no room for a user label")
 	}
+	// yieldPrefix is "u-" once a person yields its first label to a group.
+	yieldPrefix := ""
+	suffixNumber := 1
 	for attempt := 1; attempt <= maxHandleAttempts; attempt++ {
 		suffix := ""
-		if attempt > 1 {
-			suffix = fmt.Sprintf("-%d", attempt)
+		if suffixNumber > 1 {
+			suffix = fmt.Sprintf("-%d", suffixNumber)
 		}
-		name, fits := fitUserLabel("", base, username, suffix, maxUserLength)
-		if prefix := labelPrefix(actorType, name); fits && prefix != "" {
+		name, fits := fitUserLabel(yieldPrefix, base, username, suffix, maxUserLength)
+		prefixed := yieldPrefix != ""
+		if prefix := labelPrefix(actorType, name); fits && !prefixed && prefix != "" {
 			name, fits = fitUserLabel(prefix, base, username, suffix, maxUserLength)
+			prefixed = true
 		}
 		if !fits {
 			return "", errors.NewValidationError("handle", "no room for a collision suffix")
 		}
-		candidate := fmt.Sprintf("%s.%s.%s", name, host, m.handleZoneRoot)
+		hostAndZone := host + "." + m.handleZoneRoot
+		candidate := name + "." + hostAndZone
 		if _, err := syntax.ParseHandle(candidate); err != nil {
 			return "", errors.NewValidationError("handle",
 				fmt.Sprintf("derived handle %q is not a valid atproto handle: %v", candidate, err))
 		}
-		taken, err := m.actors.HandleTaken(ctx, candidate)
+		holder, groupReserved, err := m.labelHolder(ctx, name, hostAndZone)
 		if err != nil {
-			return "", fmt.Errorf("identity: check handle availability for %q: %w", candidate, err)
+			return "", err
 		}
-		if !taken {
+		if holder == nil && !groupReserved {
 			return candidate, nil
 		}
-		// Taken; try the next suffix.
+		if attempt == 1 && !prefixed {
+			switch {
+			case actorType == store.ActorTypeGroup && !groupReserved && displaceable(holder):
+				return "", &HandleHeldByPersonError{Handle: candidate, PersonDID: holder.DID}
+			case actorType == store.ActorTypePerson && groupReserved:
+				yieldPrefix = "u-"
+				continue
+			}
+		}
+		suffixNumber++
 	}
 	return "", errors.NewValidationError("handle",
 		fmt.Sprintf("no free handle for %s@%s after %d attempts", username, instance, maxHandleAttempts))
+}
+
+// displaceable reports whether a group may move holder off its bare label:
+// only a live person holding the label as its current handle. A deleted
+// person, or one holding the label only as its pending handle, is an
+// ordinary collision.
+func displaceable(holder *store.HandleHolder) bool {
+	return holder.ActorType == store.ActorTypePerson && !holder.Deleted && !holder.Pending
+}
+
+// labelHolder returns the actor holding <name>.<hostAndZone> and whether the
+// label is group-reserved: held by a group, or, for a label not starting
+// with "c-" or "u-", held by a group in its legacy "c-" form.
+func (m *Minter) labelHolder(ctx context.Context, name, hostAndZone string) (*store.HandleHolder, bool, error) {
+	handle := name + "." + hostAndZone
+	holder, err := m.actors.HandleHolder(ctx, handle)
+	if err != nil {
+		return nil, false, fmt.Errorf("identity: check handle availability for %q: %w", handle, err)
+	}
+	if holder != nil && holder.ActorType == store.ActorTypeGroup {
+		return holder, true, nil
+	}
+	if strings.HasPrefix(name, "c-") || strings.HasPrefix(name, "u-") {
+		return holder, false, nil
+	}
+	legacyHandle := "c-" + handle
+	legacy, err := m.actors.HandleHolder(ctx, legacyHandle)
+	if err != nil {
+		return nil, false, fmt.Errorf("identity: check handle availability for %q: %w", legacyHandle, err)
+	}
+	return holder, legacy != nil && legacy.ActorType == store.ActorTypeGroup, nil
 }
 
 // fitUserLabel builds <prefix><base label><suffix> within maxUserLength
@@ -401,14 +512,18 @@ func fitUserLabel(prefix, base, username, suffix string, maxUserLength int) (str
 	return name, true
 }
 
-// labelPrefix returns the user-label prefix for an actor: "c-" for a group;
-// "u-" for a person whose label starts with "c-", which reserves the "c-"
-// label space for communities; otherwise none.
-func labelPrefix(actorType store.ActorType, base string) string {
+// labelPrefix returns the user-label prefix for an actor's label: "c-" for
+// a group label starting with "c-" or "u-", so bare group labels never look
+// prefixed; "u-" for a person label starting with "c-", which reserves the
+// "c-" label space for communities; otherwise none.
+func labelPrefix(actorType store.ActorType, label string) string {
 	if actorType == store.ActorTypeGroup {
-		return "c-"
+		if strings.HasPrefix(label, "c-") || strings.HasPrefix(label, "u-") {
+			return "c-"
+		}
+		return ""
 	}
-	if strings.HasPrefix(base, "c-") {
+	if strings.HasPrefix(label, "c-") {
 		return "u-"
 	}
 	return ""

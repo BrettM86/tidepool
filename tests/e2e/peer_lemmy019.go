@@ -614,10 +614,21 @@ func (c *lemmyClient) BridgedHandle(username string) string {
 	return label + ".lemmy.ap." + bridgeHostname()
 }
 
-// BridgedCommunityHandle predicts a bridged Lemmy community's handle: the
-// label with the "c-" community prefix. Same input limits as BridgedHandle.
+// BridgedCommunityHandle predicts a bridged Lemmy community's handle: the bare
+// label, or "c-" in front of a label that starts with "c-" or "u-". Same input
+// limits as BridgedHandle.
 func (c *lemmyClient) BridgedCommunityHandle(name string) string {
-	return "c-" + bridgedLabel(name) + ".lemmy.ap." + bridgeHostname()
+	return bridgedCommunityLabel(name) + ".lemmy.ap." + bridgeHostname()
+}
+
+// bridgedCommunityLabel is a community's handle label: the bare label, or
+// "c-" in front of a label that would start with "c-" or "u-".
+func bridgedCommunityLabel(name string) string {
+	label := bridgedLabel(name)
+	if strings.HasPrefix(label, "c-") || strings.HasPrefix(label, "u-") {
+		return "c-" + label
+	}
+	return label
 }
 
 // bridgedLabel maps a name into the DNS-label alphabet as the minter's

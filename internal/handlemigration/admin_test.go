@@ -217,7 +217,7 @@ func TestAdminMigrate_FiltersSixDIDsAfterRequestCancellation(t *testing.T) {
 	require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
 	cancel()
 	waitForAdmin(t, admin)
-	for did, want := range map[string]string{user: "alice.example.com.ap.tidepool.test", community: "c-garden.example.com.ap.tidepool.test", nobridge: "nobridge.example.com.ap.tidepool.test"} {
+	for did, want := range map[string]string{user: "alice.example.com.ap.tidepool.test", community: "garden.example.com.ap.tidepool.test", nobridge: "nobridge.example.com.ap.tidepool.test"} {
 		require.Equal(t, want, h.row(t, did).Handle, did)
 	}
 	for did, want := range map[string]string{current: "current.example.com.ap.tidepool.test", rollback: "rollback.example.com.ap.tidepool.test", deleted: "deleted.example-com.tidepool.test"} {

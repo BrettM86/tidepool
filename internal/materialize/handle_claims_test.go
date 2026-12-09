@@ -59,10 +59,11 @@ func newRealMinterHarness(t *testing.T) *harness {
 }
 
 // newRealMinterHarnessCountingPLCRequests is newRealMinterHarness plus a count
-// of every request the local PLC endpoint received.
-func newRealMinterHarnessCountingPLCRequests(t *testing.T) (*harness, *atomic.Int64) {
+// of every request the local PLC endpoint received; configure adjusts the
+// Materializer options.
+func newRealMinterHarnessCountingPLCRequests(t *testing.T, configure ...func(*Options)) (*harness, *atomic.Int64) {
 	t.Helper()
-	h := newHarness(t)
+	h := newHarness(t, configure...)
 	var plcRequests atomic.Int64
 	plc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		plcRequests.Add(1)

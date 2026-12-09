@@ -137,15 +137,14 @@ In short:
 - The instance host is lowercased, dots kept, port dropped.
 - ASCII user names are normalized. A non-ASCII name with no ASCII letters or
   digits uses an IDNA punycode label when valid, otherwise a stable hash label.
-- A community label gets a `c-` prefix (`c-technology.lemmy.world.ap.tdpl.io`).
-  A user label that would start with `c-` gets `u-` in front
-  (`u-c-technology.lemmy.world.ap.tdpl.io`). The prefix counts toward the
-  63-character label limit.
+- A community label is bare (`technology.lemmy.world.ap.tdpl.io`); one that
+  would start with `c-` or `u-` gets `c-` in front (`c-c-foo`). A user label
+  that would start with `c-` gets `u-` in front (`u-c-technology`).
+- Communities have priority: a user whose label a community holds (or holds
+  as the legacy `c-<label>`) gets `u-<label>`, and a new community whose
+  label a user holds moves that user to `u-<label>` first.
 - Same-host collisions get `-2`, `-3` and so on at the end of the label
-  (`c-technology-2`). Collisions come from user names that normalize alike, and
-  from a `u-` prefixed label meeting a user whose own label already reads
-  `u-c-...` (`u_c_tech` and `c_tech` both want `u-c-tech`; the later one gets
-  `u-c-tech-2`). A user labelled `c` whose handle collides gets `u-c-2`.
+  (`technology-2`, `u-c-tech-2`).
 - A punycode label is never suffixed or truncated, because that breaks its
   decoding. When it collides or does not fit, the hash label is used.
 

@@ -507,6 +507,44 @@ func (r *postgresBridgedActors) HandleTaken(ctx context.Context, handle string) 
 	return taken, nil
 }
 
+// HandleHolder is the actor holding a handle.
+type HandleHolder struct {
+	DID       string
+	ActorType ActorType
+	// Deleted is true when the holder is tombstoned (consent_state deleted).
+	Deleted bool
+	// Pending is true when the holder claims the handle but does not hold it
+	// as its current handle (its pending handle, mid-rename).
+	Pending bool
+}
+
+// HandleHolder returns the actor holding handle through a claim or, for a
+// row that predates claims, bridged_actors.handle; nil when it is free. A
+// claim wins over a pre-claim row.
+func (r *postgresBridgedActors) HandleHolder(ctx context.Context, handle string) (*HandleHolder, error) {
+	var holder HandleHolder
+	var actorType string
+	err := r.db.QueryRowContext(ctx, `SELECT did, actor_type, deleted, pending FROM (
+			SELECT 1 AS source, bridged_actors.did, bridged_actors.actor_type,
+				bridged_actors.consent_state = $2 AS deleted,
+				bridged_actors.handle IS DISTINCT FROM $1 AS pending
+			FROM handle_claims JOIN bridged_actors ON bridged_actors.id = handle_claims.actor_id
+			WHERE handle_claims.handle = $1
+			UNION ALL
+			SELECT 2, did, actor_type, consent_state = $2, false
+			FROM bridged_actors WHERE handle = $1
+		) holders ORDER BY source LIMIT 1`, handle, string(ConsentStateDeleted)).
+		Scan(&holder.DID, &actorType, &holder.Deleted, &holder.Pending)
+	if stderrors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("look up handle holder: %w", err)
+	}
+	holder.ActorType = ActorType(actorType)
+	return &holder, nil
+}
+
 func (r *postgresBridgedActors) SetPendingHandle(ctx context.Context, did, handle string) error {
 	if _, err := syntax.ParseHandle(handle); err != nil {
 		return errors.NewValidationError("handle", err.Error())

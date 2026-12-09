@@ -254,7 +254,7 @@ func (c *piefedClient) BridgedHandle(username string) string {
 
 // BridgedCommunityHandle predicts a bridged PieFed community's handle.
 func (c *piefedClient) BridgedCommunityHandle(name string) string {
-	return "c-" + bridgedLabel(name) + "." + c.config.host + ".ap." + bridgeHostname()
+	return bridgedCommunityLabel(name) + "." + c.config.host + ".ap." + bridgeHostname()
 }
 
 func (c *piefedClient) RegisterUser(t *testing.T, username string) peer {

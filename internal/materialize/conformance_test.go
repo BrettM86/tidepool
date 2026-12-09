@@ -28,11 +28,11 @@ type peerConformanceRow struct {
 var peerConformanceRows = []peerConformanceRow{
 	// PieFed serves its community at /c/<name> (activitypub/routes.py:498-564)
 	// with preferredUsername tidetest. The real minter's handle is
-	// <label>.<instance host>.<zone root>, the label prefixed "c-" for a Group
-	// (identity/minter.go labelPrefix), under the harness zone ap.tidepool.test.
+	// <label>.<instance host>.<zone root>, a Group's label bare unless it would
+	// start with "c-" or "u-", under the harness zone ap.tidepool.test.
 	{"piefed/users/handle_c_group", func(t *testing.T) {
 		piefedMintedHandle(t, "https://piefed.test/c/tidetest", "actor_group.json",
-			store.ActorTypeGroup, "c-tidetest.piefed.test.ap.tidepool.test")
+			store.ActorTypeGroup, "tidetest.piefed.test.ap.tidepool.test")
 	}},
 	// PieFed's Person alice (routes.py:361-413): no prefix for a person whose
 	// label does not start with "c-".
@@ -59,13 +59,12 @@ var peerConformanceRows = []peerConformanceRow{
 	// Mbin serves a magazine at /m/<name> with preferredUsername the
 	// magazine name (mbin src/Factory/ActivityPub/GroupFactory.php:41-44,
 	// :113-124) and a user at /u/<name> (PersonFactory.php:98-109). Through
-	// the real minter the Group's label takes the "c-" prefix
-	// (identity/minter.go labelPrefix) and the Person's does not, under the
-	// harness zone ap.tidepool.test.
+	// the real minter neither label takes a prefix, under the harness zone
+	// ap.tidepool.test.
 	{"mbin/users/handle_m_group", func(t *testing.T) {
 		t.Run("group", func(t *testing.T) {
 			peerMintedHandle(t, "mbin-1.11.0", "", "https://mbin.test/m/tech", "actor_group.json",
-				store.ActorTypeGroup, "c-tech.mbin.test.ap.tidepool.test")
+				store.ActorTypeGroup, "tech.mbin.test.ap.tidepool.test")
 		})
 		t.Run("person", func(t *testing.T) {
 			peerMintedHandle(t, "mbin-1.11.0", "", "https://mbin.test/u/alice", "actor_person.json",
@@ -144,9 +143,8 @@ func peerMintedHandle(t *testing.T, dir, mediaPattern, actorID, fixture string, 
 // preferredUsername "tech" (mbin src/Factory/ActivityPub/GroupFactory.php:42).
 // preferredUsernameFor (internal/materialize/actors.go:569-576) reads the
 // ref, which carries no preferredUsername, so it takes the local part of the
-// minted handle; the real minter gives a Group label the "c-" prefix
-// (internal/identity/minter.go:387-390). The stored value is "c-tech", not
-// Mbin's "tech". This is accepted cross-peer behaviour, not an Mbin gap
+// minted handle; the real minter gives a Group its bare label, so the stored
+// value is "tech", which equals Mbin's preferredUsername here. This is accepted cross-peer behaviour, not an Mbin gap
 // (internal/ingest/reconcile.go:350-352): an ID-only reference stores the
 // handle label, and entryMatchesCommunity reads the stored value only for an
 // id with no path segment; Mbin ids are always /m/<name>. This row calls
@@ -165,7 +163,7 @@ func mbinSubscribePreferredUsername(t *testing.T) {
 
 	community, err := h.communities.GetByAPGroupID(ctx, groupID)
 	require.NoError(t, err)
-	assert.Equal(t, "c-tech", community.PreferredUsername,
+	assert.Equal(t, "tech", community.PreferredUsername,
 		"P pin: the minted handle's local part, not Mbin's preferredUsername")
 }
 

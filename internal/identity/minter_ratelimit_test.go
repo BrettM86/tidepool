@@ -151,6 +151,11 @@ func (a *countingActors) HandleTaken(context.Context, string) (bool, error) {
 	return false, nil
 }
 
+func (a *countingActors) HandleHolder(context.Context, string) (*store.HandleHolder, error) {
+	a.checks.Add(1)
+	return nil, nil
+}
+
 type budgetFixtureOptions struct {
 	get  func(attempt int) plcResponse
 	post func(path string, attempt int) plcResponse
@@ -329,7 +334,8 @@ func TestMintActor_BeforeSubmitRunsBetweenHandleCheckAndPOST(t *testing.T) {
 	_, err := fixture.minter.MintActor(t.Context(), request)
 
 	require.NoError(t, err)
-	require.EqualValues(t, 1, handleChecksBefore, "BeforeSubmit runs after HandleTaken")
+	require.Positive(t, handleChecksBefore, "BeforeSubmit runs after the handle checks")
+	require.Equal(t, handleChecksBefore, fixture.actors.checks.Load(), "no handle check after BeforeSubmit")
 	require.Zero(t, postsBefore, "BeforeSubmit runs before the POST")
 	require.Equal(t, 1, fixture.plc.postCount())
 }

@@ -18,7 +18,23 @@ type HandleMigrationMode string
 const (
 	HandleMigrationModeForward  HandleMigrationMode = "forward"
 	HandleMigrationModeRollback HandleMigrationMode = "rollback"
+	// HandleMigrationModeCommunityBare moves persons holding a community's
+	// bare label to u- handles, then moves c- communities to the bare label.
+	HandleMigrationModeCommunityBare HandleMigrationMode = "community-bare"
+	// HandleMigrationModeCommunityBareRollback reverses community-bare
+	// renames: communities back to c-, then persons back off u-.
+	HandleMigrationModeCommunityBareRollback HandleMigrationMode = "community-bare-rollback"
 )
+
+// Valid reports whether mode is a known run mode.
+func (mode HandleMigrationMode) Valid() bool {
+	switch mode {
+	case HandleMigrationModeForward, HandleMigrationModeRollback,
+		HandleMigrationModeCommunityBare, HandleMigrationModeCommunityBareRollback:
+		return true
+	}
+	return false
+}
 
 type HandleMigrationRun struct {
 	Mode      HandleMigrationMode
@@ -33,6 +49,15 @@ type HandleMigrationProgress struct {
 	Pending           int
 	Migrated          int
 	Errors            map[string]int
+	RollbackRemaining int
+	CommunityBare     CommunityBareProgress
+}
+
+// CommunityBareProgress counts the community-bare candidates left, using
+// the same predicates as ListCommunityBareCandidates.
+type CommunityBareProgress struct {
+	PersonsRemaining  int
+	GroupsRemaining   int
 	RollbackRemaining int
 }
 
@@ -50,7 +75,7 @@ func NewHandleMigrationRuns(db *sql.DB) HandleMigrationRuns {
 }
 
 func (r *postgresHandleMigrationRuns) Start(ctx context.Context, mode HandleMigrationMode, dids []string) (*HandleMigrationRun, error) {
-	if mode != HandleMigrationModeForward && mode != HandleMigrationModeRollback {
+	if !mode.Valid() {
 		return nil, errors.NewValidationError("mode", fmt.Sprintf("unknown handle migration mode %q", mode))
 	}
 	run := &HandleMigrationRun{Mode: mode, DIDs: dids}
@@ -76,7 +101,7 @@ func (r *postgresHandleMigrationRuns) Active(ctx context.Context) (*HandleMigrat
 	if err != nil {
 		return nil, fmt.Errorf("read active handle migration run: %w", err)
 	}
-	if HandleMigrationMode(mode) != HandleMigrationModeForward && HandleMigrationMode(mode) != HandleMigrationModeRollback {
+	if !HandleMigrationMode(mode).Valid() {
 		return nil, fmt.Errorf("read active handle migration run: unsupported mode %q", mode)
 	}
 	run.Mode = HandleMigrationMode(mode)
@@ -111,9 +136,15 @@ func (r *postgresHandleMigrationRuns) Progress(ctx context.Context, bridgeHostna
 		count(*) FILTER (WHERE handle_migration_error = 'plc_not_controlled'),
 		count(*) FILTER (WHERE handle_migration_error = 'handle_invalid'),
 		count(*) FILTER (WHERE handle_migration_error = 'username_unavailable'),
-		count(*) FILTER (WHERE `+rollbackCandidatePredicate()+`)
+		count(*) FILTER (WHERE `+rollbackCandidatePredicate()+`),
+		count(*) FILTER (WHERE `+communityBarePredicate(CommunityBarePersons)+`),
+		count(*) FILTER (WHERE `+communityBarePredicate(CommunityBareGroups)+`),
+		count(*) FILTER (WHERE `+communityBarePredicate(CommunityBareRollbackGroups)+` OR `+
+		communityBarePredicate(CommunityBareRollbackPersons)+`)
 		FROM bridged_actors`, bridge, zone).Scan(&progress.Remaining, &progress.Pending,
-		&progress.Migrated, &rejected, &notControlled, &invalid, &unavailable, &progress.RollbackRemaining)
+		&progress.Migrated, &rejected, &notControlled, &invalid, &unavailable, &progress.RollbackRemaining,
+		&progress.CommunityBare.PersonsRemaining, &progress.CommunityBare.GroupsRemaining,
+		&progress.CommunityBare.RollbackRemaining)
 	if err != nil {
 		return HandleMigrationProgress{}, fmt.Errorf("count handle migration progress: %w", err)
 	}

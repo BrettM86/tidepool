@@ -130,8 +130,8 @@ the server's 30-second write timeout, so a long run still returns its result.
 | Route | What it does | Body and answers |
 |---|---|---|
 | `POST /admin/dns/reconcile` | Runs one NS delegation pass now and returns its result. Waits behind a pass that is already running. | **200** with the result; **500** `{error, result}` when the pass fails, including when it stops at `DELEGATION_MAX_NS_RECORDS` (a normal state); **501** `CLOUDFLARE_API_TOKEN` is unset. The result is also logged as `delegation pass finished` with the created and pending labels. |
-| `POST /admin/handles/migrate` | Starts a paced background handle rename. Forward by default; `{"rollback":true}` rolls back. | Optional `"dids":["did:plc:…"]` limits the run; without it, every remaining candidate for that mode is included. **202** accepted; **409** while either mode is running; **400** unknown keys, `"rollback":null`, or an empty `dids` list. |
-| `GET /admin/handles/migrate` | Reports migration progress. | **200** `{running, mode, started_at, did_limited, remaining, rollback_remaining, pending, migrated, errors}`. `mode` is `forward`, `rollback`, or null when idle. `errors` counts failures by code. |
+| `POST /admin/handles/migrate` | Starts a paced background handle rename. Forward by default; `{"rollback":true}` rolls back. `{"mode":"community-bare"}` moves persons off communities' bare labels and then `c-` communities to their bare label; add `"rollback":true` to reverse it, or `"dry_run":true` to list the planned renames. | Optional `"dids":["did:plc:…"]` limits the run; without it, every remaining candidate for that mode is included. **202** accepted; **200** for a dry run, `{persons:[{did, handle, target}], groups:[{did, handle, target, displaces?}], person_count, group_count}` with no writes: `displaces` is the DID of the person the community's rename moves off its bare label first, omitted when none; a community the run would leave at `c-` with `handle_invalid` (its bare label held by another community, a deleted person, a person's pending handle only, or a person with another rename pending) is not listed; each person's `u-` target is computed on its own, so two listed persons whose targets compete for the same `u-` label can end with different suffixes in the run. **409** when another run is active (a dry run is answered even then); **400** a body that is not one JSON object, unknown keys, trailing data, a null or wrongly typed `rollback`, `mode` or `dry_run`, an unknown `mode`, `dry_run` without `"mode":"community-bare"` (or with `rollback`), or an empty `dids` list. |
+| `GET /admin/handles/migrate` | Reports migration progress. | **200** `{running, mode, started_at, did_limited, remaining, rollback_remaining, pending, migrated, errors, community_bare}`. `mode` is `forward`, `rollback`, `community-bare`, `community-bare-rollback`, or null when idle. `errors` counts failures by code. `community_bare` is `{persons_remaining, groups_remaining, rollback_remaining}`. |
 
 Pending handle reservations survive failed PLC updates. A run interrupted by
 shutdown resumes in its original mode at the next boot. The pace is
@@ -337,6 +337,21 @@ curl -X POST localhost:8091/admin/actors/purge \
 curl -X POST localhost:8091/admin/outbound/redrive \
   -H "Authorization: Bearer dev-admin-token" \
   -d '{"community":"https://lemmy.world/c/comicstrips"}'
+
+# Community-bare handles: dry run, run, then progress.
+curl -X POST localhost:8091/admin/handles/migrate \
+  -H "Authorization: Bearer dev-admin-token" \
+  -d '{"mode":"community-bare","dry_run":true}'
+curl -X POST localhost:8091/admin/handles/migrate \
+  -H "Authorization: Bearer dev-admin-token" \
+  -d '{"mode":"community-bare"}'
+curl localhost:8091/admin/handles/migrate \
+  -H "Authorization: Bearer dev-admin-token"
+
+# Reverse a community-bare run.
+curl -X POST localhost:8091/admin/handles/migrate \
+  -H "Authorization: Bearer dev-admin-token" \
+  -d '{"mode":"community-bare","rollback":true}'
 
 # Counters.
 curl localhost:8091/admin/metrics \

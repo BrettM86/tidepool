@@ -499,6 +499,14 @@ func TestQueueThrottledEventNeverPoisons(t *testing.T) {
 				&identity.PLCRateLimitedError{Headers: map[string]string{"Retry-After": "120"}}),
 			wantRefusal: `rate limited, Retry-After "120"`,
 		},
+		{
+			// A group mint whose person displacement found PLC writes paused,
+			// no update token free or another displacement running.
+			name: "person displacement refused",
+			refusal: fmt.Errorf("materialize: move person off the bare handle: %w",
+				identity.ErrPLCWritesPaused),
+			wantRefusal: "PLC writes paused",
+		},
 	}
 
 	for _, test := range tests {

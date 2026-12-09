@@ -35,7 +35,7 @@ func TestMintedIdentityEndToEnd(t *testing.T) {
 		Instance:          "lemmy.world",
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "c-technology.lemmy.world.ap."+bridgeHostname, identity.Handle)
+	assert.Equal(t, "technology.lemmy.world.ap."+bridgeHostname, identity.Handle)
 
 	// Persist the bridged actor the way tasks 05/06 will.
 	_, err = actors.UpsertActor(ctx, store.BridgedActor{

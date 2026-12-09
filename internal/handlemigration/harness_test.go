@@ -387,12 +387,28 @@ func (h *renameHarness) runnerWithActors(t *testing.T, actors store.BridgedActor
 
 func (h *renameHarness) insertOldActor(t *testing.T, did, apID, oldHandle, preferredUsername string) *store.BridgedActor {
 	t.Helper()
+	return h.insertActor(t, store.ActorTypePerson, did, apID, oldHandle, preferredUsername)
+}
+
+func (h *renameHarness) insertActor(t *testing.T, actorType store.ActorType, did, apID, handle, preferredUsername string) *store.BridgedActor {
+	t.Helper()
 	actor, err := h.actors.UpsertActor(t.Context(), store.BridgedActor{
-		APActorID: apID, ActorType: store.ActorTypePerson, DID: did, Handle: oldHandle,
+		APActorID: apID, ActorType: actorType, DID: did, Handle: handle,
 		PreferredUsername: preferredUsername, ConsentState: store.ConsentStateOK,
 	})
 	require.NoError(t, err)
 	require.NotNil(t, actor)
+	return actor
+}
+
+// insertRenamedActor seeds an actor a finished rename left at handle with
+// previousHandle recorded.
+func (h *renameHarness) insertRenamedActor(t *testing.T, actorType store.ActorType, did, apID, handle, previousHandle, preferredUsername string) *store.BridgedActor {
+	t.Helper()
+	actor := h.insertActor(t, actorType, did, apID, handle, preferredUsername)
+	_, err := h.db.ExecContext(t.Context(), `UPDATE bridged_actors SET previous_handle = $1, handle_migrated_at = $2 WHERE did = $3`,
+		previousHandle, time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC), did)
+	require.NoError(t, err)
 	return actor
 }
 

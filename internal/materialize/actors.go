@@ -321,6 +321,10 @@ func (m *Materializer) bridgeNewActor(ctx context.Context, actorRef *ap.Object, 
 // returns that row, and bridgeNewActor puts it through ensureKnownActor.
 var errActorBridgedDuringMint = stderrors.New("materialize: actor was bridged while the mint waited")
 
+// maxPersonDisplacements bounds how often one group mint moves a person
+// off its bare handle.
+const maxPersonDisplacements = 3
+
 // mintAndUpsert mints a DID and registers the bridged_actors row, handling
 // the races minting can lose:
 //   - another worker bridged the same AP actor while this mint waited for its
@@ -338,8 +342,17 @@ var errActorBridgedDuringMint = stderrors.New("materialize: actor was bridged wh
 //
 // The bool is true only when the returned row carries the DID this call
 // minted, i.e. this call inserted it; a returned winner is false.
+//
+// A group whose bare handle a person holds has the PersonDisplacer move the
+// person to u- first, then mints again (at most maxPersonDisplacements
+// times); a displacement error mints nothing.
 func (m *Materializer) mintAndUpsert(ctx context.Context, doc *ap.Object, actorType store.ActorType, instance string) (*store.BridgedActor, bool, error) {
-	for attempt := 0; ; attempt++ {
+	// Displacements are counted apart from the single handle-collision
+	// retry: a person can take the bare handle again between a displacement
+	// and the group insert.
+	displacements := 0
+	conflictRetried := false
+	for {
 		var bridged *store.BridgedActor
 		minted, err := m.minter.MintActor(ctx, identity.MintRequest{
 			ActorType:         actorType,
@@ -370,6 +383,14 @@ func (m *Materializer) mintAndUpsert(ctx context.Context, doc *ap.Object, actorT
 		})
 		if stderrors.Is(err, errActorBridgedDuringMint) {
 			return bridged, false, nil
+		}
+		var held *identity.HandleHeldByPersonError
+		if stderrors.As(err, &held) && m.personDisplacer != nil && displacements < maxPersonDisplacements {
+			displacements++
+			if err := m.personDisplacer.DisplacePerson(ctx, held.PersonDID, held.Handle); err != nil {
+				return nil, false, fmt.Errorf("materialize: move person %s off the bare handle of group %s: %w", held.PersonDID, doc.ID, err)
+			}
+			continue
 		}
 		if err != nil {
 			return nil, false, fmt.Errorf("materialize: mint identity for %s: %w", doc.ID, err)
@@ -406,7 +427,8 @@ func (m *Materializer) mintAndUpsert(ctx context.Context, doc *ap.Object, actorT
 		// Otherwise the collision is on the handle (including a raw claim).
 		// Retry once so the suffixer can pick a free handle; the first
 		// mint's DID is orphaned (DID reuse via updateHandle is deferred).
-		if attempt == 0 {
+		if !conflictRetried {
+			conflictRetried = true
 			m.logger.Error("handle collision while registering bridged actor; re-minting once (previous DID is orphaned on the PLC directory)",
 				"ap_actor_id", doc.ID, "orphaned_did", minted.DID, "handle", minted.Handle)
 			continue

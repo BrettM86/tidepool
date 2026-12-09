@@ -316,3 +316,72 @@ func TestHandleClaims_HandleTaken(t *testing.T) {
 		})
 	}
 }
+
+func TestHandleClaims_HandleHolder(t *testing.T) {
+	const held = "foo.lemmy.world.ap.tidepool.test"
+	for _, tc := range []struct {
+		name string
+		seed func(t *testing.T, db *sql.DB, repo BridgedActors)
+		want *HandleHolder
+	}{
+		{
+			name: "bridged_actors.handle without claim",
+			seed: func(t *testing.T, db *sql.DB, repo BridgedActors) {
+				group := claimActor("https://lemmy.world/c/foo", testSecondDID, held)
+				group.ActorType = ActorTypeGroup
+				_, err := repo.UpsertActor(context.Background(), group)
+				require.NoError(t, err)
+				_, err = db.Exec(`DELETE FROM handle_claims WHERE handle = $1`, held)
+				require.NoError(t, err)
+				require.Empty(t, claimsFor(t, db, held))
+			},
+			want: &HandleHolder{DID: testSecondDID, ActorType: ActorTypeGroup},
+		},
+		{
+			name: "pending claim",
+			seed: func(t *testing.T, db *sql.DB, repo BridgedActors) {
+				ctx := context.Background()
+				person, err := repo.UpsertActor(ctx, claimActor(testAPActorID, testDID, "bar.lemmy.world.ap.tidepool.test"))
+				require.NoError(t, err)
+				require.NoError(t, repo.SetPendingHandle(ctx, testDID, held))
+				require.Equal(t, []int64{person.ID}, claimsFor(t, db, held))
+			},
+			want: &HandleHolder{DID: testDID, ActorType: ActorTypePerson, Pending: true},
+		},
+		{
+			name: "current handle claim",
+			seed: func(t *testing.T, db *sql.DB, repo BridgedActors) {
+				person, err := repo.UpsertActor(context.Background(), claimActor(testAPActorID, testDID, held))
+				require.NoError(t, err)
+				require.Equal(t, []int64{person.ID}, claimsFor(t, db, held))
+			},
+			want: &HandleHolder{DID: testDID, ActorType: ActorTypePerson},
+		},
+		{
+			name: "deleted holder",
+			seed: func(t *testing.T, db *sql.DB, repo BridgedActors) {
+				ctx := context.Background()
+				_, err := repo.UpsertActor(ctx, claimActor(testAPActorID, testDID, held))
+				require.NoError(t, err)
+				require.NoError(t, repo.SetConsentState(ctx, testAPActorID, ConsentStateDeleted))
+			},
+			want: &HandleHolder{DID: testDID, ActorType: ActorTypePerson, Deleted: true},
+		},
+		{
+			name: "free handle",
+			seed: func(t *testing.T, db *sql.DB, repo BridgedActors) {
+				_, err := repo.UpsertActor(context.Background(), claimActor(testAPActorID, testDID, "bar.lemmy.world.ap.tidepool.test"))
+				require.NoError(t, err)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := testDB(t)
+			repo := NewBridgedActors(db)
+			tc.seed(t, db, repo)
+			holder, err := repo.HandleHolder(context.Background(), held)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, holder)
+		})
+	}
+}

@@ -201,7 +201,7 @@ func (c *lemmy10Client) BridgedHandle(username string) string {
 
 // BridgedCommunityHandle predicts a bridged Lemmy 1.0 community's handle.
 func (c *lemmy10Client) BridgedCommunityHandle(name string) string {
-	return "c-" + bridgedLabel(name) + ".lemmy10.ap." + bridgeHostname()
+	return bridgedCommunityLabel(name) + ".lemmy10.ap." + bridgeHostname()
 }
 
 // RegisterUser creates a fresh account through POST

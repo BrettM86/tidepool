@@ -391,7 +391,7 @@ func TestSweep_HandleEntriesMatchWhatARealMintStores(t *testing.T) {
 	require.Equal(t, []string{"!technology@lemmy.world", someCommunityID}, result.Subscribed)
 	requireConverged(t, result)
 	require.Len(t, mint.plc.recordedPosts(), 2, "one mint per community")
-	for id, want := range map[string]string{groupID: "c-technology", someCommunityID: "c-some-community"} {
+	for id, want := range map[string]string{groupID: "technology", someCommunityID: "some-community"} {
 		community, err := h.communities.GetByAPGroupID(ctx, id)
 		require.NoError(t, err)
 		assert.Equal(t, want, community.PreferredUsername, id)

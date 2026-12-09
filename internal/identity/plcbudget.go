@@ -113,6 +113,15 @@ func (b *PLCWriteBudget) Allow() bool {
 	return b.takeToken() == 0
 }
 
+// Free reports whether Allow would take a token now: no pause is in force
+// and the next slot has come. It takes nothing and never blocks.
+func (b *PLCWriteBudget) Free() bool {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	now := b.now()
+	return !b.nextWrite.After(now) && !b.pausedUntil.After(now)
+}
+
 // Wait blocks through pacing and any pause, then takes one token. On
 // cancellation it returns the context's error and charges nothing. Each
 // release re-checks the budget, so waiters freed by a pause end stay spaced.

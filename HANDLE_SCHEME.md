@@ -41,24 +41,40 @@ example `alice.lemmy.world.ap.tdpl.io`. `HANDLE_ZONE_ROOT` defaults to
   label instead. A name IDNA2008 rejects, or a punycode label
   that would need a suffix or truncation, falls back to a stable
   `u<sha256 prefix>` label.
-- Community prefix: a group's user label starts with `c-`, for example
-  `c-technology.lemmy.world.ap.tdpl.io`. A person whose label would start
-  with `c-` gets `u-` in front, for example
-  `u-c-technology.lemmy.world.ap.tdpl.io`, so only communities use the `c-`
-  space. The prefix counts toward the 63-character label limit. A long name
-  is truncated after the prefix. A punycode label that does not fit with
-  the prefix falls back to the hash label.
+- Community labels: a group's user label is bare, for example
+  `technology.lemmy.world.ap.tdpl.io`. A group label that would start with
+  `c-` or `u-` (after any suffix and truncation) gets `c-` in front:
+  `c_foo` becomes `c-c-foo`, `u_foo` becomes `c-u-foo`, and a group `u`
+  whose `u` is taken by another group becomes `c-u-2`. A bare group label therefore never
+  starts with `c-` or `u-`. Groups minted before bare labels hold
+  `c-<label>` until the community-bare migration moves them.
+- Person labels: a person whose label would start with `c-` gets `u-` in
+  front (`c_tech` becomes `u-c-tech`; a person `c` whose `c` is taken by
+  another person becomes `u-c-2`). A person named `u_foo` keeps `u-foo`.
+- Communities have priority. A label L is group-reserved when a group holds
+  L, or when a group holds the legacy `c-L` and L does not start with `c-`
+  or `u-`. A person whose first label is group-reserved gets `u-L`
+  (`u-L-2`, ... when taken). A new group whose bare label a live person
+  holds as its current handle moves that person to `u-` plus the person's
+  current label first (`foo` becomes `u-foo`, `foo-2` becomes `u-foo-2`),
+  then takes the bare label. A bare label held by a deleted person, or
+  held only as a person's pending handle, is an ordinary collision: the
+  group takes a suffix (`foo-2`).
 - Collisions: two usernames on the same host can normalize to the same
-  label. A `u-` prefixed label can also match a user whose own label is
-  already `u-c-...` (`u_c_tech` and `c_tech` both want `u-c-tech`, and the
-  later one gets `u-c-tech-2`). The later actor gets `-2`, `-3`, and so on,
-  at the end of the prefixed label (`c-technology-2`). A user labelled `c`
-  whose handle collides gets `u-c-2`, because `c-2` looks like a community.
+  label. The later actor gets `-2`, `-3`, and so on, at the end of the
+  label (`technology-2`, `u-c-tech-2`). A group's first label held or
+  reserved by another group takes a suffix. After the first attempt, any
+  held or group-reserved candidate is skipped; only the unsuffixed bare
+  label moves a person. Prefixes and suffixes count toward the
+  63-character label limit and the 253-character handle limit; a long
+  name is truncated, never the prefix or suffix. A punycode label that
+  needs a suffix or does not fit falls back to the hash label.
 - Reservation: `handle_claims` (migration 033, `handle` primary key,
   `actor_id`) holds every handle an actor has or has reserved. The minter
   and the rename job both claim through it inside the transaction that sets
   `handle` or `pending_handle`, so neither can take the other's handle.
-  `HandleTaken` checks the claims table and `bridged_actors.handle`. Handles
+  `HandleHolder` returns the actor holding a handle through the claims
+  table or `bridged_actors.handle`. Handles
   that existed before migration 033 were not backfilled into the claims
   table.
 
@@ -189,6 +205,59 @@ Details:
   to the old handle if the head already lists the new one, releases its
   pending handle and claim, and emits `#identity` only when PLC changed.
   Run rollback while both DNS zones are still served.
+
+### Community-bare run
+
+`{"mode":"community-bare"}` moves communities minted with `c-` labels to
+their bare label. It renames through the same reserve, PLC update and
+finalize steps as the forward run.
+
+1. Persons first: every live person whose label L is the bare label of a
+   live community holding `c-L` (L not starting `c-` or `u-`) moves to
+   `u-` plus its current label (`foo` to `u-foo`, `-2` and on when taken).
+   A person with a `u-` rename in flight resumes it.
+2. Then communities: every live community at `c-L` with L not starting
+   `c-` or `u-` moves to L. A community whose L a person still holds (for
+   example one that appeared after phase 1, or a run limited by `dids`)
+   displaces that person first. A community records `handle_invalid` with
+   a message and keeps `c-L` when its L is held by another community, by a
+   deleted person, only as a person's pending handle, or by a person with
+   another rename pending, or when the person's displacement failed (a
+   person that failed in phase 1 is not sent a second PLC update).
+
+Communities named `c_…` or `u_…` keep `c-c-…` and `c-u-…` and are not
+moved. Between the phases L stays reserved: a new person whose label a
+community holds as `c-L` gets `u-L`, and a new community whose label is L
+gets `L-2`. `"dids"` limits both phases. `{"mode":"community-bare",
+"dry_run":true}` returns the planned renames without writing anything; it
+leaves out the communities the run would record as `handle_invalid`.
+
+Displacement at mint: when a new community's bare label is held by a
+person, the minter refuses the mint (`identity.HandleHeldByPersonError`).
+The materializer then has the rename runner move the person to `u-` (one
+PLC update) and mints again. This displacement never waits: when another
+displacement is running, PLC writes are paused, or no update-budget token
+is free right now, it refuses before any PLC request
+(`identity.ErrPLCWritesPaused`) and the ingest queue parks the activity as
+throttled and retries it later. A failed displacement mints nothing and the
+activity is retried. The legacy forward
+run does the same for an old-format community whose bare label a person
+holds.
+
+Rollback: `{"mode":"community-bare","rollback":true}` returns communities
+renamed from `c-L` to L back to `c-L`, then returns persons from their
+`u-` handle to `previous_handle` when no other actor holds it (a community
+that the first phase moves back does not count). It finishes or reverts
+renames left in flight in either direction. A person displaced at a
+community's mint keeps its `u-` handle, because the community never had a
+`c-` handle and keeps L. A person the legacy forward run displaced (to
+make room for an old-format community's bare label) is rolled back by this
+rollback, not by the legacy one, once no other actor holds its previous
+handle (after the legacy rollback has returned the community). `previous_handle` holds one value: an actor
+renamed twice (old format to `foo` by the forward run, then to `u-foo`)
+rolls back to `foo` only. The legacy `{"rollback":true}` leaves
+community-bare renames alone, and that actor's old-format handle is no
+longer recorded.
 
 ## Origin fields
 

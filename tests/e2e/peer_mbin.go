@@ -407,7 +407,7 @@ func (c *mbinClient) BridgedHandle(username string) string {
 
 // BridgedCommunityHandle predicts a bridged magazine's handle.
 func (c *mbinClient) BridgedCommunityHandle(name string) string {
-	return "c-" + bridgedLabel(name) + "." + mbinLane.host + ".ap." + bridgeHostname()
+	return bridgedCommunityLabel(name) + "." + mbinLane.host + ".ap." + bridgeHostname()
 }
 
 // RegisterUser creates a bot account (RegisterMbinUser) and returns it.

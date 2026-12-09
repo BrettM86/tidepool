@@ -57,8 +57,11 @@ func validateLastOperation(last map[string]any) error {
 }
 
 // HandleFor returns the handle a fresh mint of (actorType, preferredUsername,
-// instance) would get now: a group's user label gets the "c-" prefix, and a
-// person's label that would start with "c-" gets "u-".
+// instance) would get now, by the mint label rules of availableHandle: a
+// group's label is bare unless it would start with "c-" or "u-", and a
+// person's label that would start with "c-", or whose label a group holds or
+// reserves, gets "u-". A group whose bare label a live person holds gets
+// *HandleHeldByPersonError.
 func (m *Minter) HandleFor(ctx context.Context, actorType store.ActorType, preferredUsername, instance string) (string, error) {
 	return m.availableHandle(ctx, actorType, preferredUsername, instance)
 }

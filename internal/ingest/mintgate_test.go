@@ -249,6 +249,11 @@ func (a *heldActors) HandleTaken(ctx context.Context, _ string) (bool, error) {
 	}
 }
 
+func (a *heldActors) HandleHolder(ctx context.Context, handle string) (*store.HandleHolder, error) {
+	_, err := a.HandleTaken(ctx, handle)
+	return nil, err
+}
+
 func (a *heldActors) awaitEntered(t *testing.T) {
 	t.Helper()
 	select {
@@ -284,6 +289,7 @@ func newMintFixture(t *testing.T, renameRateLimited bool) *mintFixture {
 // handleChecker is the Minter's handle-collision lookup.
 type handleChecker interface {
 	HandleTaken(ctx context.Context, handle string) (bool, error)
+	HandleHolder(ctx context.Context, handle string) (*store.HandleHolder, error)
 }
 
 // newMintFixtureOver is the fixture over the given handle lookup and custodian.

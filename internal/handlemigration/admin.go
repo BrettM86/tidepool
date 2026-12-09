@@ -90,6 +90,8 @@ func (a *Admin) handleMigrate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		DIDs     *[]string       `json:"dids"`
 		Rollback json.RawMessage `json:"rollback"`
+		Mode     json.RawMessage `json:"mode"`
+		DryRun   json.RawMessage `json:"dry_run"`
 	}
 	// A mistyped or null mode key must not silently start a forward run.
 	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<16))
@@ -98,12 +100,12 @@ func (a *Admin) handleMigrate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
-	var rollback bool
-	if body.Rollback != nil {
-		if string(body.Rollback) == "null" || json.Unmarshal(body.Rollback, &rollback) != nil {
-			http.Error(w, "invalid request body", http.StatusBadRequest)
-			return
-		}
+	var rollback, dryRun bool
+	var requestedMode string
+	if !decodeOptional(body.Rollback, &rollback) || !decodeOptional(body.DryRun, &dryRun) ||
+		!decodeOptional(body.Mode, &requestedMode) {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
 	}
 	var extra any
 	if err := decoder.Decode(&extra); !stderrors.Is(err, io.EOF) {
@@ -118,16 +120,34 @@ func (a *Admin) handleMigrate(w http.ResponseWriter, r *http.Request) {
 		}
 		dids = *body.DIDs
 	}
+	var mode store.HandleMigrationMode
+	switch {
+	case body.Mode == nil && rollback:
+		mode = store.HandleMigrationModeRollback
+	case body.Mode == nil:
+		mode = store.HandleMigrationModeForward
+	case requestedMode == string(store.HandleMigrationModeCommunityBare) && rollback:
+		mode = store.HandleMigrationModeCommunityBareRollback
+	case requestedMode == string(store.HandleMigrationModeCommunityBare):
+		mode = store.HandleMigrationModeCommunityBare
+	default:
+		http.Error(w, "unknown mode", http.StatusBadRequest)
+		return
+	}
+	if dryRun {
+		if mode != store.HandleMigrationModeCommunityBare {
+			http.Error(w, "dry_run needs mode community-bare without rollback", http.StatusBadRequest)
+			return
+		}
+		a.writePlan(w, r, dids)
+		return
+	}
 	if !a.runMutex.TryLock() {
 		http.Error(w, "handle migration already running", http.StatusConflict)
 		return
 	}
 	// A client disconnect after the INSERT commits must not orphan the row.
 	startContext, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), runStoreTimeout)
-	mode := store.HandleMigrationModeForward
-	if rollback {
-		mode = store.HandleMigrationModeRollback
-	}
 	run, err := a.runStore.Start(startContext, mode, dids)
 	cancel()
 	if err != nil {
@@ -144,6 +164,50 @@ func (a *Admin) handleMigrate(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
+// decodeOptional decodes an optional request field into target. An absent
+// field leaves target unchanged; null or a value of the wrong type fails.
+func decodeOptional(raw json.RawMessage, target any) bool {
+	if raw == nil {
+		return true
+	}
+	return string(raw) != "null" && json.Unmarshal(raw, target) == nil
+}
+
+type plannedRenameResponse struct {
+	DID       string `json:"did"`
+	Handle    string `json:"handle"`
+	Target    string `json:"target"`
+	Displaces string `json:"displaces,omitempty"`
+}
+
+// writePlan answers a community-bare dry run with the renames a run would
+// make. It writes nothing.
+func (a *Admin) writePlan(w http.ResponseWriter, r *http.Request, dids []string) {
+	plan, err := a.runner.CommunityBarePlan(r.Context(), dids)
+	if err != nil {
+		a.logger.Error("plan community-bare handle migration failed", "error", err)
+		http.Error(w, "could not plan handle migration", http.StatusInternalServerError)
+		return
+	}
+	responseRenames := func(renames []PlannedRename) []plannedRenameResponse {
+		response := make([]plannedRenameResponse, 0, len(renames))
+		for _, rename := range renames {
+			response = append(response, plannedRenameResponse(rename))
+		}
+		return response
+	}
+	response := struct {
+		Persons     []plannedRenameResponse `json:"persons"`
+		Groups      []plannedRenameResponse `json:"groups"`
+		PersonCount int                     `json:"person_count"`
+		GroupCount  int                     `json:"group_count"`
+	}{responseRenames(plan.Persons), responseRenames(plan.Groups), len(plan.Persons), len(plan.Groups)}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(response); err != nil {
+		a.logger.Error("write handle migration plan failed", "error", err)
+	}
+}
+
 // startRun takes ownership of runMutex, held by POST or boot resume.
 func (a *Admin) startRun(run *store.HandleMigrationRun) {
 	a.runs.Add(1)
@@ -156,6 +220,10 @@ func (a *Admin) startRun(run *store.HandleMigrationRun) {
 			err = a.runner.Run(a.baseContext, run.DIDs)
 		case store.HandleMigrationModeRollback:
 			err = a.runner.Rollback(a.baseContext, run.DIDs)
+		case store.HandleMigrationModeCommunityBare:
+			err = a.runner.CommunityBare(a.baseContext, run.DIDs)
+		case store.HandleMigrationModeCommunityBareRollback:
+			err = a.runner.CommunityBareRollback(a.baseContext, run.DIDs)
 		default:
 			err = fmt.Errorf("unsupported handle migration mode %q", run.Mode)
 		}
@@ -224,8 +292,16 @@ func (a *Admin) handleProgress(w http.ResponseWriter, r *http.Request) {
 		Pending           int            `json:"pending"`
 		Migrated          int            `json:"migrated"`
 		Errors            map[string]int `json:"errors"`
+		CommunityBare     struct {
+			PersonsRemaining  int `json:"persons_remaining"`
+			GroupsRemaining   int `json:"groups_remaining"`
+			RollbackRemaining int `json:"rollback_remaining"`
+		} `json:"community_bare"`
 	}{Running: run != nil, Remaining: progress.Remaining, RollbackRemaining: progress.RollbackRemaining,
 		Pending: progress.Pending, Migrated: progress.Migrated, Errors: progress.Errors}
+	response.CommunityBare.PersonsRemaining = progress.CommunityBare.PersonsRemaining
+	response.CommunityBare.GroupsRemaining = progress.CommunityBare.GroupsRemaining
+	response.CommunityBare.RollbackRemaining = progress.CommunityBare.RollbackRemaining
 	if run != nil {
 		mode := string(run.Mode)
 		response.Mode = &mode

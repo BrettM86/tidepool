@@ -274,6 +274,10 @@ type BridgedActors interface {
 	// bridged_actors row that predates claims.
 	HandleTaken(ctx context.Context, handle string) (bool, error)
 
+	// HandleHolder returns the actor holding handle, through a handle claim
+	// or bridged_actors.handle; nil, nil when the handle is free.
+	HandleHolder(ctx context.Context, handle string) (*HandleHolder, error)
+
 	// SetPendingHandle claims handle for the actor and stores it as
 	// pending_handle in one transaction. Success starts a new attempt and
 	// clears any recorded handle migration error.
@@ -296,6 +300,9 @@ type BridgedActors interface {
 	// ListForwardRenameCandidates lists live old-format actors in insertion order.
 	ListForwardRenameCandidates(ctx context.Context, bridgeHostname, handleZoneRoot string) ([]string, error)
 	ListRollbackCandidates(ctx context.Context, bridgeHostname, handleZoneRoot string, dids []string) ([]string, error)
+	// ListCommunityBareCandidates lists one community-bare candidate set in
+	// insertion order, limited to dids when dids is not nil.
+	ListCommunityBareCandidates(ctx context.Context, set CommunityBareSet, bridgeHostname, handleZoneRoot string, dids []string) ([]string, error)
 	// ListLivePersonAPActorIDs lists the AP actor ids of every bridged
 	// person that is not tombstoned (nobridge actors included), in
 	// insertion order: the user refresh-profile walk's work list.

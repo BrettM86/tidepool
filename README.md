@@ -300,13 +300,15 @@ kept stay after the negation. See "Coves instance takedowns" in
 | Direction | From | To |
 |---|---|---|
 | Inbound user | `@alice@lemmy.world` | `alice.lemmy.world.ap.tdpl.io` |
-| Inbound community | `!technology@lemmy.world` | `c-technology.lemmy.world.ap.tdpl.io` |
+| Inbound community | `!technology@lemmy.world` | `technology.lemmy.world.ap.tdpl.io` |
 | Outbound user, Coves handle | `alice.coves.social` | `@alice@coves.social` |
 | Outbound user, own domain | `bretton.dev` | `@bretton.dev@coves.social` |
 
 A native user's fediverse address is fixed the first time they federate; a
 later handle change does not change it. See [HANDLE_SCHEME.md](HANDLE_SCHEME.md)
-for collisions and the full naming rules.
+for collisions and the full naming rules: a community label is bare unless it
+would start with `c-` or `u-` (then `c-` goes in front), and a user whose label
+a community holds gets `u-<label>`.
 
 [PLAN.md](PLAN.md) has the architecture and the design decisions behind it.
 

@@ -545,6 +545,16 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
+	// The rename runner moves a person off the bare handle a new community
+	// needs, so the materializer's group mints depend on it.
+	renameRunner, err := handlemigration.NewRunner(handlemigration.Options{
+		Actors: actors, Identity: minter, ActorFetcher: apClient, BridgeHostname: cfg.BridgeHostname,
+		HandleZoneRoot: cfg.HandleZoneRoot, Logger: logger, Budget: minter.UpdateBudget(),
+	})
+	if err != nil {
+		return err
+	}
+
 	materializer, err := materialize.New(materialize.Options{
 		// Successful author and ancestor fetches (live or backfill) end the
 		// host's host-gone streak, which makes its deferred backfill items due
@@ -575,6 +585,9 @@ func run(logger *slog.Logger) error {
 		UserAgent:      cfg.UserAgent,
 		// Link-post thumbnail unfurling (YouTube oEmbed, og:image) is guarded too.
 		LinkPreviews: linkpreview.NewResolver(ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 10*time.Second), cfg.UserAgent),
+		// A new community whose bare handle a person holds moves the person
+		// to u- first.
+		PersonDisplacer: renameRunner,
 	})
 	if err != nil {
 		return err
@@ -831,13 +844,6 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("delegation: %w", err)
 	}
 	admin.Routes(router)
-	renameRunner, err := handlemigration.NewRunner(handlemigration.Options{
-		Actors: actors, Identity: minter, ActorFetcher: apClient, BridgeHostname: cfg.BridgeHostname,
-		HandleZoneRoot: cfg.HandleZoneRoot, Logger: logger, Budget: minter.UpdateBudget(),
-	})
-	if err != nil {
-		return err
-	}
 	renameAdmin, err := handlemigration.NewAdmin(handlemigration.AdminOptions{
 		Token: cfg.AdminToken, Runner: renameRunner, BaseContext: ctx, Logger: logger,
 		Runs: store.NewHandleMigrationRuns(database),

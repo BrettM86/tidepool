@@ -79,7 +79,7 @@ func TestRunner_NilDIDsRenamesEveryCandidateInInsertionOrder(t *testing.T) {
 	}
 	require.Equal(t, []string{"/" + user, "/" + community, "/" + nobridge}, posts)
 	assertFinalizedRename(t, h, user, "alice.example-com.tidepool.test", "alice.example.com.ap.tidepool.test")
-	assertFinalizedRename(t, h, community, "garden.example-com.tidepool.test", "c-garden.example.com.ap.tidepool.test")
+	assertFinalizedRename(t, h, community, "garden.example-com.tidepool.test", "garden.example.com.ap.tidepool.test")
 	assertFinalizedRename(t, h, nobridge, "nobridge.example-com.tidepool.test", "nobridge.example.com.ap.tidepool.test")
 	for did, before := range unchanged {
 		require.Equal(t, before, h.row(t, did), did)
@@ -291,9 +291,9 @@ type racingAvailability struct {
 	checked   bool
 }
 
-func (a *racingAvailability) HandleTaken(ctx context.Context, handle string) (bool, error) {
+func (a *racingAvailability) HandleHolder(ctx context.Context, handle string) (*store.HandleHolder, error) {
 	if handle != "bob.example.com.ap.tidepool.test" || a.checked {
-		return a.BridgedActors.HandleTaken(ctx, handle)
+		return a.BridgedActors.HandleHolder(ctx, handle)
 	}
 	a.checked = true
 	actor, err := a.UpsertActor(ctx, store.BridgedActor{
@@ -307,7 +307,7 @@ func (a *racingAvailability) HandleTaken(ctx context.Context, handle string) (bo
 			_, err = a.database.ExecContext(ctx, `DELETE FROM handle_claims WHERE handle = $1`, handle)
 		}
 	}
-	return false, err
+	return nil, err
 }
 
 func TestRunner_RetriesHandleTakenRace(t *testing.T) {

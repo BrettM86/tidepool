@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"tidepool/internal/ap"
@@ -33,6 +34,7 @@ var errActorTombstoned = stderrors.New("handle migration: actor tombstoned")
 // Identity is the PLC side of a rename.
 type Identity interface {
 	HandleFor(ctx context.Context, actorType store.ActorType, preferredUsername, instance string) (string, error)
+	DisplacedPersonHandle(ctx context.Context, did, currentHandle string) (string, error)
 	UpdateHandle(ctx context.Context, did, newHandle string, beforeSubmit func(context.Context) error) (identity.HandleUpdateResult, error)
 }
 
@@ -65,6 +67,9 @@ type Runner struct {
 	handleZoneRoot string
 	logger         *slog.Logger
 	budget         *identity.PLCWriteBudget
+	// displaceMutex serializes person displacements, which both runs and
+	// group mints start.
+	displaceMutex sync.Mutex
 }
 
 // NewRunner builds a Runner.
@@ -195,6 +200,16 @@ func (r *Runner) Run(ctx context.Context, dids []string) error {
 					break
 				}
 				target, err = r.identity.HandleFor(ctx, actor.ActorType, actor.PreferredUsername, actorURL.Hostname())
+				var held *identity.HandleHeldByPersonError
+				if stderrors.As(err, &held) {
+					// The group's bare label is held by a person: move the
+					// person to u- first, then build the target again.
+					target = ""
+					if err = r.displacePerson(ctx, held.PersonDID, held.Handle, true); err != nil {
+						break
+					}
+					continue
+				}
 				if err != nil {
 					break
 				}
@@ -216,6 +231,10 @@ func (r *Runner) Run(ctx context.Context, dids []string) error {
 			return err
 		}
 		if !reserved {
+			if err == nil {
+				// Every attempt displaced a person and the label was still held.
+				err = fmt.Errorf("bare handle still held by a person after %d displacements", maxReservationAttempts)
+			}
 			if errors.IsValidation(err) {
 				r.recordError(ctx, did, store.HandleMigrationHandleInvalid, err.Error())
 				continue
@@ -242,6 +261,13 @@ type plcHooks struct {
 	// notControlled, when set, handles a PLC head Tidepool does not control
 	// in place of recording plc_not_controlled.
 	notControlled func(context.Context) error
+	// rejected, when set, runs when PLC rejects the update, before
+	// plc_rejected is recorded.
+	rejected func(context.Context) error
+	// refuseToWait makes a pause, a PLC 429 or a missing update token stop
+	// the update with an error wrapping identity.ErrPLCWritesPaused instead
+	// of waiting, for a caller that must not block (a group mint).
+	refuseToWait bool
 }
 
 // processPLC is common to both directions. finish runs only after PLC is
@@ -283,7 +309,14 @@ func (r *Runner) processPLC(ctx context.Context, did, target string, hooks plcHo
 				pacingErr = fmt.Errorf("pace handle migration: %w", err)
 				return pacingErr
 			}
-			if err := r.budget.WaitForResume(ctx); err != nil {
+			// A pause that starts after this check is still refused below:
+			// Allow takes no token during a pause.
+			if hooks.refuseToWait {
+				if r.budget.Paused() {
+					pacingErr = fmt.Errorf("pace handle migration: %w", identity.ErrPLCWritesPaused)
+					return pacingErr
+				}
+			} else if err := r.budget.WaitForResume(ctx); err != nil {
 				pacingErr = fmt.Errorf("pace handle migration: %w", err)
 				return pacingErr
 			}
@@ -305,7 +338,12 @@ func (r *Runner) processPLC(ctx context.Context, did, target string, hooks plcHo
 					return err
 				}
 			}
-			if err := r.budget.Wait(ctx); err != nil {
+			if hooks.refuseToWait {
+				if !r.budget.Allow() {
+					pacingErr = fmt.Errorf("pace handle migration: %w", identity.ErrPLCWritesPaused)
+					return pacingErr
+				}
+			} else if err := r.budget.Wait(ctx); err != nil {
 				pacingErr = fmt.Errorf("pace handle migration: %w", err)
 				return pacingErr
 			}
@@ -346,6 +384,9 @@ func (r *Runner) processPLC(ctx context.Context, did, target string, hooks plcHo
 				// The 429 can come from a read that runs before paceSubmission,
 				// so this wait stops the retry from spinning. Cancellation
 				// stops the run with the actor left pending.
+				if hooks.refuseToWait {
+					return fmt.Errorf("pause handle migration for PLC rate limit: %w", identity.ErrPLCWritesPaused)
+				}
 				if err := r.budget.WaitForResume(ctx); err != nil {
 					return fmt.Errorf("pause handle migration for PLC rate limit: %w", err)
 				}
@@ -371,6 +412,11 @@ func (r *Runner) processPLC(ctx context.Context, did, target string, hooks plcHo
 		r.recordError(ctx, did, store.HandleMigrationPLCNotControlled, "")
 		return nil
 	case identity.HandleUpdateRejected:
+		if hooks.rejected != nil {
+			if err := hooks.rejected(ctx); err != nil {
+				r.logger.Error("handle a rejected PLC handle update failed", "did", did, "error", err)
+			}
+		}
 		r.recordError(ctx, did, store.HandleMigrationPLCRejected, result.Message)
 		return nil
 	case identity.HandleUpdateApplied, identity.HandleUpdateAlreadyApplied:
@@ -486,52 +532,64 @@ func (r *Runner) Rollback(ctx context.Context, dids []string) error {
 		}
 		switch {
 		case isOld(actor.PendingHandle):
-			if err := r.processPLC(ctx, did, actor.PendingHandle, plcHooks{}, func(ctx context.Context) error {
-				return r.finalize(ctx, did, actor.PendingHandle)
-			}); err != nil {
-				return err
-			}
+			err = r.finishPending(ctx, did, actor.PendingHandle)
 		case isOld(actor.Handle) && isNew(actor.PendingHandle):
-			pending := actor.PendingHandle
-			abandon := func(ctx context.Context) error { return r.abandon(ctx, did, pending) }
-			hooks := plcHooks{
-				// Recorded before the POST, so a revert that lands while this
-				// attempt fails to abandon still gets its #identity later.
-				beforeSubmit: func(ctx context.Context) error {
-					return r.actors.MarkPendingRevertSubmitted(ctx, did, pending)
-				},
-				// Tidepool did not sign a head it does not control, whether
-				// or not it lists N, and cannot revert it, so the database
-				// stops claiming N.
-				notControlled: abandon,
-			}
-			if err := r.processPLC(ctx, did, actor.Handle, hooks, abandon); err != nil {
-				return err
-			}
+			err = r.revertPending(ctx, did, actor.Handle, actor.PendingHandle)
 		case actor.PendingHandle == "" && isNew(actor.Handle) && isOld(actor.PreviousHandle):
-			target := actor.PreviousHandle
-			if err := r.actors.SetPendingHandle(ctx, did, target); err != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				switch {
-				case errors.IsAlreadyExists(err):
-					r.recordError(ctx, did, store.HandleMigrationHandleInvalid, "previous handle is held by another actor")
-				case errors.IsValidation(err):
-					r.recordError(ctx, did, store.HandleMigrationHandleInvalid, err.Error())
-				default:
-					r.logger.Error("reserve rollback handle failed", "did", did, "error", err)
-				}
-				continue
-			}
-			if err := r.processPLC(ctx, did, target, plcHooks{}, func(ctx context.Context) error {
-				return r.finalize(ctx, did, target)
-			}); err != nil {
-				return err
-			}
+			err = r.restorePrevious(ctx, did, actor.PreviousHandle)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// finishPending completes a rename whose pending handle is already
+// reserved. An error stops the run.
+func (r *Runner) finishPending(ctx context.Context, did, pending string) error {
+	return r.processPLC(ctx, did, pending, plcHooks{}, func(ctx context.Context) error {
+		return r.finalize(ctx, did, pending)
+	})
+}
+
+// revertPending puts PLC back at handle and abandons pending, for a rename
+// a rollback interrupts. An error stops the run.
+func (r *Runner) revertPending(ctx context.Context, did, handle, pending string) error {
+	abandon := func(ctx context.Context) error { return r.abandon(ctx, did, pending) }
+	hooks := plcHooks{
+		// Recorded before the POST, so a revert that lands while this
+		// attempt fails to abandon still gets its #identity later.
+		beforeSubmit: func(ctx context.Context) error {
+			return r.actors.MarkPendingRevertSubmitted(ctx, did, pending)
+		},
+		// Tidepool did not sign a head it does not control, whether or not
+		// it lists the pending handle, and cannot revert it, so the database
+		// stops claiming it.
+		notControlled: abandon,
+	}
+	return r.processPLC(ctx, did, handle, hooks, abandon)
+}
+
+// restorePrevious reserves previous and renames the actor back to it. A
+// previous handle another actor holds is recorded as handle_invalid. An
+// error stops the run.
+func (r *Runner) restorePrevious(ctx context.Context, did, previous string) error {
+	if err := r.actors.SetPendingHandle(ctx, did, previous); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		switch {
+		case errors.IsAlreadyExists(err):
+			r.recordError(ctx, did, store.HandleMigrationHandleInvalid, "previous handle is held by another actor")
+		case errors.IsValidation(err):
+			r.recordError(ctx, did, store.HandleMigrationHandleInvalid, err.Error())
+		default:
+			r.logger.Error("reserve rollback handle failed", "did", did, "error", err)
+		}
+		return nil
+	}
+	return r.finishPending(ctx, did, previous)
 }
 
 // abandon clears a mid-forward pending handle even if ctx is cancelled, so a

@@ -184,7 +184,7 @@ func TestMintActor_AgainstRealPLC(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Regexp(t, `^did:plc:[a-z2-7]{24}$`, identity.DID)
-	assert.Equal(t, "c-technology.lemmy.world.ap."+bridgeHostname, identity.Handle)
+	assert.Equal(t, "technology.lemmy.world.ap."+bridgeHostname, identity.Handle)
 
 	// The sealed signing key must decrypt back to the key registered as the
 	// verification key.

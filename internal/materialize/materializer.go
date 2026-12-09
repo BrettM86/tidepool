@@ -301,6 +301,16 @@ type Options struct {
 	// LinkPreviews unfurls a link post's thumbnail when the Page carries no
 	// usable image (optional; nil disables unfurling).
 	LinkPreviews LinkPreviewer
+	// PersonDisplacer moves a person off the bare handle a new group needs
+	// (production wires the handle migration runner). Nil makes such a group
+	// mint fail with the *identity.HandleHeldByPersonError.
+	PersonDisplacer PersonDisplacer
+}
+
+// PersonDisplacer moves the person did, holding expectedHandle, to its u-
+// handle. It returns nil when the person no longer holds expectedHandle.
+type PersonDisplacer interface {
+	DisplacePerson(ctx context.Context, did, expectedHandle string) error
 }
 
 // Materializer translates AP objects into social.coves.* records.
@@ -326,7 +336,9 @@ type Materializer struct {
 	software *nodeinfo.Cache
 	// linkPreviews unfurls link thumbnails; nil disables unfurling.
 	linkPreviews LinkPreviewer
-	now          func() time.Time // test seam for profile TTL
+	// personDisplacer moves a person off a new group's bare handle.
+	personDisplacer PersonDisplacer
+	now             func() time.Time // test seam for profile TTL
 	// deleteBlob deletes one blob by (did, cid); defaults to repos.DeleteBlob.
 	// A test seam so the scrub's retryable-error path can be exercised
 	// without a real storage failure.
@@ -391,25 +403,26 @@ func New(opts Options) (*Materializer, error) {
 		return nil, err
 	}
 	m := &Materializer{
-		fetcher:      opts.Fetcher,
-		objects:      opts.Objects,
-		outbound:     opts.OutboundObjects,
-		ledger:       opts.Ledger,
-		actors:       opts.Actors,
-		communities:  opts.Communities,
-		repos:        opts.Repos,
-		minter:       opts.Minter,
-		votes:        opts.Votes,
-		serviceDID:   opts.ServiceDID,
-		profileTTL:   opts.ProfileRefreshTTL,
-		maxBlob:      opts.MaxBlobBytes,
-		maxDownload:  opts.MaxMediaDownloadBytes,
-		strict:       opts.StrictValidation,
-		catalog:      catalog,
-		logger:       logger,
-		software:     software,
-		linkPreviews: opts.LinkPreviews,
-		now:          time.Now,
+		fetcher:         opts.Fetcher,
+		objects:         opts.Objects,
+		outbound:        opts.OutboundObjects,
+		ledger:          opts.Ledger,
+		actors:          opts.Actors,
+		communities:     opts.Communities,
+		repos:           opts.Repos,
+		minter:          opts.Minter,
+		votes:           opts.Votes,
+		serviceDID:      opts.ServiceDID,
+		profileTTL:      opts.ProfileRefreshTTL,
+		maxBlob:         opts.MaxBlobBytes,
+		maxDownload:     opts.MaxMediaDownloadBytes,
+		strict:          opts.StrictValidation,
+		catalog:         catalog,
+		logger:          logger,
+		software:        software,
+		linkPreviews:    opts.LinkPreviews,
+		personDisplacer: opts.PersonDisplacer,
+		now:             time.Now,
 	}
 	m.deleteBlob = m.repos.DeleteBlob
 	m.removalCheck = m.removalStands

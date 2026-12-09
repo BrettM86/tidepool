@@ -215,11 +215,18 @@ type Config struct {
 	// retries (BACKFILL_DEFERRED_RETRY_BATCH, default 50, must be positive),
 	// at most store.MaxDueItemsPerHost of them per host.
 	BackfillDeferredRetryBatch int
-	// PLCWritesPerMinute is the pace of every PLC POST, mints and handle
-	// updates together (PLC_WRITES_PER_MINUTE, default 5, burst 1). Inbound
+	// PLCWritesPerMinute is the pace of PLC mints (genesis POSTs)
+	// (PLC_WRITES_PER_MINUTE, default 5, burst 1). Inbound
 	// AP activity can trigger minting (post/comment authors), so it must be
 	// bounded — PLC registrations are forever.
 	PLCWritesPerMinute int
+	// PLCUpdatesPerMinute is the pace of PLC handle updates (the rename
+	// job) (PLC_UPDATES_PER_MINUTE, burst 1). Zero means unset: updates
+	// share the mint budget, one pace and one 429 pause for both. Set, it is
+	// a budget of its own, so renames never slow mints and a 429 pauses only
+	// its own kind. Updates carry If-Match: *, which plc.directory limits per
+	// IP more generously than creates; no number is published.
+	PLCUpdatesPerMinute int
 	// IngestWorkers is the inbox queue worker-pool size (INGEST_WORKERS,
 	// default 4).
 	IngestWorkers int
@@ -678,6 +685,10 @@ func Load(logger *slog.Logger) (*Config, error) {
 		return nil, err
 	}
 	cfg.PLCWritesPerMinute, err = intVar(logger, "PLC_WRITES_PER_MINUTE", 5)
+	if err != nil {
+		return nil, err
+	}
+	cfg.PLCUpdatesPerMinute, err = intVar(logger, "PLC_UPDATES_PER_MINUTE", 0)
 	if err != nil {
 		return nil, err
 	}

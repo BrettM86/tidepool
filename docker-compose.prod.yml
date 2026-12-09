@@ -141,10 +141,16 @@ services:
       # subnet Caddy reaches this container on. Empty trusts nobody, and every
       # limit keys on Caddy's container IP.
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
-      # PLC writes a minute, shared by mints and the rename job. Empty means
-      # the built-in default of 5. Lower it to slow down during an incident.
-      # The minimum is 1; 0 fails boot.
+      # PLC mints a minute (new DIDs), and handle updates too while
+      # PLC_UPDATES_PER_MINUTE is empty. Empty means the built-in default of
+      # 5. Lower it to slow down during an incident. The minimum is 1; 0
+      # fails boot.
       PLC_WRITES_PER_MINUTE: ${PLC_WRITES_PER_MINUTE:-}
+      # PLC handle updates a minute (the rename job). Empty means updates
+      # share the PLC_WRITES_PER_MINUTE budget with mints (one pace, and a
+      # 429 on either pauses both). Set, updates get a separate budget, which
+      # plc.directory's more generous If-Match limit allows. The minimum is 1.
+      PLC_UPDATES_PER_MINUTE: ${PLC_UPDATES_PER_MINUTE:-}
       # subscribeRepos subscriber caps (.env.prod.example): global, then per
       # client IP. Empty means the built-in defaults of 100 and 4. The minimum
       # is 1; 0 fails boot.

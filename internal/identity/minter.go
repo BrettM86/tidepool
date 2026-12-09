@@ -100,6 +100,7 @@ type Minter struct {
 	logger       *slog.Logger
 	plcRetryWait func(context.Context, time.Duration) error
 	budget       *PLCWriteBudget
+	updateBudget *PLCWriteBudget
 }
 
 // MinterOptions configures NewMinter. All fields except HTTPClient are
@@ -139,9 +140,23 @@ type MinterOptions struct {
 	// client's fallback when empty.
 	UserAgent string
 	Logger    *slog.Logger
-	// Budget gates every PLC POST and is paused by every PLC 429 this Minter
-	// observes. Share one instance with everything else that writes to PLC.
+	// Budget gates every genesis (mint) PLC POST and is paused by a 429 on
+	// one; with UpdateBudget nil it gates and is paused by updates too.
+	// Share one instance with everything else that mints.
 	Budget *PLCWriteBudget
+	// UpdateBudget gates handle-update POSTs and is paused by a 429 on an
+	// update's GET or POST. Nil means Budget: updates and mints share one
+	// pace, and a 429 on either pauses both. Set it only for a separate
+	// update pace (updates carry If-Match: *, which plc.directory limits
+	// apart from creates).
+	UpdateBudget *PLCWriteBudget
+}
+
+// UpdateBudget returns the budget handle updates are paced by:
+// MinterOptions.UpdateBudget, or Budget when that was nil. Anything else that
+// paces updates (the rename runner) must use this instance.
+func (m *Minter) UpdateBudget() *PLCWriteBudget {
+	return m.updateBudget
 }
 
 // NewMinter validates the options and builds a Minter.
@@ -186,6 +201,10 @@ func NewMinter(opts MinterOptions) (*Minter, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	updateBudget := opts.UpdateBudget
+	if updateBudget == nil {
+		updateBudget = opts.Budget
+	}
 	userAgent := opts.UserAgent
 	if userAgent == "" {
 		userAgent = "tidepool/0.1" // matches internal/ap's client fallback
@@ -203,6 +222,7 @@ func NewMinter(opts MinterOptions) (*Minter, error) {
 		logger:         logger,
 		plcRetryWait:   opts.PLCRetryWait,
 		budget:         opts.Budget,
+		updateBudget:   updateBudget,
 	}, nil
 }
 
@@ -608,7 +628,7 @@ func (m *Minter) submitOperation(ctx context.Context, did string, signedOp map[s
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return fmt.Errorf("identity: POST PLC op for %s: %w", did, m.observePLCRateLimit(did, "post", resp.Header))
+		return fmt.Errorf("identity: POST PLC op for %s: %w", did, m.observePLCRateLimit(m.budget, "mint", did, "post", resp.Header))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxPLCErrorBody))

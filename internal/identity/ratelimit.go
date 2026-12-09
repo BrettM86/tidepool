@@ -78,11 +78,18 @@ func truncateRateLimitValue(value string) string {
 	return value
 }
 
-// observePLCRateLimit records one 429 response, pausing the budget at once so
-// no write goes out while the caller handles it. request is "get" or "post".
-func (m *Minter) observePLCRateLimit(did, request string, header http.Header) *PLCRateLimitedError {
+// observePLCRateLimit records one 429 response, pausing budget (the one the
+// request was paced by) at once so no write paced by it goes out while the
+// caller handles it. kind is "mint" or "update", request is "get" or "post".
+// The log names the kind and the budget paused ("mint", or "update" when
+// updates have a budget of their own), so the two can be told apart.
+func (m *Minter) observePLCRateLimit(budget *PLCWriteBudget, kind, did, request string, header http.Header) *PLCRateLimitedError {
 	headers := rateLimitHeaders(header)
-	m.logger.Warn("PLC rate limited", "did", did, "request", request, "headers", headers)
-	m.budget.RateLimited(headers["Retry-After"])
+	budgetName := "update"
+	if budget == m.budget {
+		budgetName = "mint"
+	}
+	m.logger.Warn("PLC rate limited", "did", did, "kind", kind, "plc_budget", budgetName, "request", request, "headers", headers)
+	budget.RateLimited(headers["Retry-After"])
 	return &PLCRateLimitedError{Headers: headers}
 }

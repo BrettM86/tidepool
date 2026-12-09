@@ -100,7 +100,8 @@ the whole zone, counted from Cloudflare's `created_on`. A pass also stops at
 | `BACKFILL_MAX_POSTS` | `100` | Posts materialized per community backfill run. |
 | `BACKFILL_DEFERRED_RETRY_INTERVAL` | `1h` | How often backfill retries items it skipped because their host was unreachable, and inbox posts and comments deferred out of the queue. Each item is retried 1h, 6h, 24h, 72h, 1 week, 2 weeks, 30 days and 90 days after its skip, and dropped after the 90-day attempt. A successful fetch from its host that ends the host's host-gone streak makes it due, so it runs at the next sweep. The sweep also runs at startup. |
 | `BACKFILL_DEFERRED_RETRY_BATCH` | `50` | Most deferred items retried per sweep, and at most 20 per host. The rest wait for the next one. |
-| `PLC_WRITES_PER_MINUTE` | `5` | PLC POSTs per minute, with a burst of 1, shared by DID mints and handle updates. Unseen authors in delivered content trigger mints, and PLC registrations are permanent. Any positive integer. See the note below. |
+| `PLC_WRITES_PER_MINUTE` | `5` | PLC mint POSTs (new DIDs) per minute, with a burst of 1, and handle-update POSTs too while `PLC_UPDATES_PER_MINUTE` is unset. Unseen authors in delivered content trigger mints, and PLC registrations are permanent. Any positive integer. See the note below. |
+| `PLC_UPDATES_PER_MINUTE` | unset | PLC handle-update POSTs per minute (the rename job), with a burst of 1. Unset, updates share the `PLC_WRITES_PER_MINUTE` budget with mints, and a 429 on either pauses both. Set, updates get a separate budget at this pace. Updates send `If-Match: *`, which plc.directory limits per IP more generously than creates ([announcement](https://discourse.atmosphere.community/t/plc-directory-and-rate-limits/1506)), though the announcement also describes per-identifier limits that this budget does not track; no number is published, so start near 30 and raise it if no 429s are logged. Any positive integer. |
 | `SEED_COUNTS_FROM_API` | on | Seeds backfilled posts' vote counts from the community's host through Lemmy's public API. Uses `/api/v3/post` for posts on that host and anonymous `/api/v3/resolve_object` for posts from other instances. Never queries the post's own host. Set `0` to turn off. |
 | `MAX_BLOB_BYTES` | `5242880` (5 MiB) | Largest media file (avatar, banner, post image, link thumbnail) the materializer stores. Lexicon slots set tighter limits of their own, for example 1 MB for avatars. A still image over its slot's limit is shrunk and re-encoded as JPEG or PNG until it fits; an animated one is dropped. Never truncated. |
 | `MAX_MEDIA_DOWNLOAD_BYTES` | `26214400` (25 MiB) | Largest remote media file the materializer downloads, before any shrinking to fit `MAX_BLOB_BYTES`. Larger files are dropped. Any positive integer. |
@@ -119,7 +120,10 @@ the whole zone, counted from Cloudflare's `created_on`. A pass also stops at
 
 `PLC_WRITES_PER_MINUTE` replaces `MINT_RATE_PER_MINUTE`, `MINT_BURST` and
 `HANDLE_MIGRATION_RATE`, which are no longer read. Every PLC POST, retries
-included, shares one budget. Any PLC 429 pauses all writes for `Retry-After`,
+included, goes through one budget while `PLC_UPDATES_PER_MINUTE` is unset, and
+any PLC 429 pauses all writes. With it set, handle-update POSTs get a second
+budget, and a 429 pauses only the writes of its own kind (a 429 on an update's
+`/log/last` read counts as an update). The pause lasts `Retry-After`,
 or for 1 hour if it is missing or invalid. The pause is not persisted across
 restarts. An inbox event refused a mint, or stopped by a PLC 429, waits
 `INGEST_PARK_DELAY` (default 2 minutes) plus jitter and retries without using a

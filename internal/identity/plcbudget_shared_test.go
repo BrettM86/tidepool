@@ -8,9 +8,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// One budget serves a rename and a mint at once. Each 12 second step releases
-// exactly one POST: a double charge misses the next slot, a missing charge
-// lands two POSTs in one slot. The order of the three POSTs is unfixed.
+// With no UpdateBudget (PLC_UPDATES_PER_MINUTE unset, as in every test in
+// this file), one budget serves a rename and a mint at once. Each 12 second
+// step releases exactly one POST: a double charge misses the next slot, a
+// missing charge lands two POSTs in one slot. The order of the three POSTs is unfixed.
 func TestPLCWriteBudget_SharedByUpdateAndMint(t *testing.T) {
 	fixture := newBudgetFixture(t, budgetFixtureOptions{
 		post: func(path string, attempt int) plcResponse {

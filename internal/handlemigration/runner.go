@@ -43,8 +43,9 @@ type ActorFetcher interface {
 	FetchActorSameAuthority(ctx context.Context, iri string) (*ap.Object, error)
 }
 
-// Options configures a Runner. Budget is required: it is the PLC write budget
-// shared with the Minter, and every POST, retries included, passes it.
+// Options configures a Runner. Budget is required: it is the Minter's PLC
+// update budget ((*identity.Minter).UpdateBudget, which is the mint budget
+// unless a separate one was set), and every POST, retries included, passes it.
 type Options struct {
 	Actors         store.BridgedActors
 	Identity       Identity

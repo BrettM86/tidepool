@@ -471,12 +471,20 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	// One budget gates every PLC POST: the minter, the mint gate and the
-	// rename runner all share this instance.
+	// The mint budget gates every genesis PLC POST: the minter, the mint gate
+	// and the follow reconciler share this instance. Handle updates (the
+	// rename runner) share it too unless PLC_UPDATES_PER_MINUTE is set; then
+	// they get their own, because plc.directory limits If-Match updates
+	// separately from creates. The runner takes minter.UpdateBudget(), so it
+	// always paces by the budget the minter charges updates to.
 	plcWriteBudget, err := identity.NewPLCWriteBudget(identity.PLCWriteBudgetOptions{
 		WritesPerMinute: cfg.PLCWritesPerMinute,
-		Logger:          logger,
+		Logger:          logger.With("plc_budget", "mint"),
 	})
+	if err != nil {
+		return err
+	}
+	plcUpdateBudget, err := newPLCUpdateBudget(cfg.PLCUpdatesPerMinute, logger)
 	if err != nil {
 		return err
 	}
@@ -492,6 +500,7 @@ func run(logger *slog.Logger) error {
 		UserAgent:       cfg.UserAgent,
 		Logger:          logger,
 		Budget:          plcWriteBudget,
+		UpdateBudget:    plcUpdateBudget,
 	})
 	if err != nil {
 		return err
@@ -824,7 +833,7 @@ func run(logger *slog.Logger) error {
 	admin.Routes(router)
 	renameRunner, err := handlemigration.NewRunner(handlemigration.Options{
 		Actors: actors, Identity: minter, ActorFetcher: apClient, BridgeHostname: cfg.BridgeHostname,
-		HandleZoneRoot: cfg.HandleZoneRoot, Logger: logger, Budget: plcWriteBudget,
+		HandleZoneRoot: cfg.HandleZoneRoot, Logger: logger, Budget: minter.UpdateBudget(),
 	})
 	if err != nil {
 		return err
@@ -1516,4 +1525,17 @@ func startDelegation(ctx context.Context, cfg *config.Config, actors store.Bridg
 	admin.SetDNSReconciler(reconciler)
 	go reconciler.Run(ctx)
 	return reconciler, nil
+}
+
+// newPLCUpdateBudget builds the separate handle-update budget when
+// PLC_UPDATES_PER_MINUTE is set (updatesPerMinute > 0). Unset (0) returns nil,
+// so the Minter charges updates to the mint budget, as before the setting.
+func newPLCUpdateBudget(updatesPerMinute int, logger *slog.Logger) (*identity.PLCWriteBudget, error) {
+	if updatesPerMinute == 0 {
+		return nil, nil
+	}
+	return identity.NewPLCWriteBudget(identity.PLCWriteBudgetOptions{
+		WritesPerMinute: updatesPerMinute,
+		Logger:          logger.With("plc_budget", "update"),
+	})
 }

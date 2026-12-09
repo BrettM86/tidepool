@@ -161,16 +161,23 @@ Details:
   404 (Mastodon) can still be renamed through this fallback. A 410 cannot.
   A 410, a refused redirect, a document that fails validation, or a name
   that fails the check records `username_unavailable`.
-- Bulk runs: a body without `dids` selects every candidate. PLC POSTs share
-  one `PLC_WRITES_PER_MINUTE` budget (default 5, burst 1) with DID mints. The
-  run is stored in `handle_migration_runs`, one active row at a time. A run
-  interrupted by shutdown resumes in the same mode at boot.
+- Bulk runs: a body without `dids` selects every candidate. While
+  `PLC_UPDATES_PER_MINUTE` is unset, PLC POSTs share one
+  `PLC_WRITES_PER_MINUTE` budget (default 5, burst 1) with DID mints. Set,
+  they go through a separate budget at that pace (burst 1). The run is stored
+  in `handle_migration_runs`, one active row at a time. A run interrupted by
+  shutdown resumes in the same mode at boot.
 - PLC rate limits: each 429 from plc.directory (POST or `/log/last`) logs a
   Warn with the DID and these headers: `Retry-After` (first value only),
   `RateLimit`, `RateLimit-*`, `X-RateLimit` and `X-RateLimit-*` (repeated
   values joined with `, `). Values are cut to 128 bytes, and at most 16
   headers besides `Retry-After` are logged. No other headers are logged.
-  Any PLC 429 pauses every PLC write, mints included, for `Retry-After`
+  A PLC 429 pauses the budget its request was paced by: with
+  `PLC_UPDATES_PER_MINUTE` unset that is the shared budget, so any 429
+  pauses every PLC write, mints included; set, a 429 on an update (POST or
+  `/log/last`) pauses updates only and a 429 on a mint pauses mints only.
+  The Warn names the `kind` (`mint` or `update`) and the `plc_budget`
+  paused. The pause lasts `Retry-After`
   (seconds or HTTP-date), or for 1 hour if it is missing or invalid. The
   pause is not persisted across restarts. When an actor's request is still
   429 after its 5 attempts, the run (forward or rollback) waits out the

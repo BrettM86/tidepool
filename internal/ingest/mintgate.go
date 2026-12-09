@@ -50,8 +50,9 @@ func isSweepMint(ctx context.Context) bool {
 // comment thread with a distinct fake author per level mints up to the
 // materializer's ancestor-depth cap (50) of PLC identities per delivered
 // object — and PLC registrations are forever (the amplification vector
-// flagged in task 05). The PLC write budget, shared with every other PLC
-// write, bounds mint throughput.
+// flagged in task 05). The PLC mint budget, shared with every other mint (and
+// with handle updates unless they have a separate budget), bounds mint
+// throughput.
 type MintGate struct {
 	inner  materialize.ActorMinter
 	budget *identity.PLCWriteBudget

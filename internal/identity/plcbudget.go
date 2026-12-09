@@ -57,8 +57,10 @@ type PLCWriteBudgetOptions struct {
 	Wait func(ctx context.Context, delay time.Duration) error
 }
 
-// PLCWriteBudget paces every PLC POST and pauses them all after a PLC 429.
-// One instance is shared by everything that writes to the directory.
+// PLCWriteBudget paces the PLC POSTs charged to it and pauses them all after
+// a PLC 429 on one. The mint budget is shared by everything that mints, and by
+// handle updates too unless they are given a separate budget
+// (MinterOptions.UpdateBudget).
 //
 // A token is charged only at the moment Allow, Wait or WaitUnlessPaused returns
 // success, so no caller holds a token across a pause and a cancelled wait
@@ -194,7 +196,7 @@ func (b *PLCWriteBudget) waitForSlot(ctx context.Context, delay time.Duration, p
 	}
 }
 
-// RateLimited pauses every write for retryAfter, the value of a PLC 429's
+// RateLimited pauses every write on this budget for retryAfter, the value of a PLC 429's
 // Retry-After header, or for defaultRateLimitPause when it is unusable. The
 // pause end only ever moves later.
 func (b *PLCWriteBudget) RateLimited(retryAfter string) {

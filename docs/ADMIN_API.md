@@ -135,7 +135,8 @@ the server's 30-second write timeout, so a long run still returns its result.
 
 Pending handle reservations survive failed PLC updates. A run interrupted by
 shutdown resumes in its original mode at the next boot. The pace is
-`PLC_WRITES_PER_MINUTE`, shared with DID mints; see
+`PLC_WRITES_PER_MINUTE`, shared with DID mints, unless
+`PLC_UPDATES_PER_MINUTE` is set, which gives updates a separate budget; see
 [HANDLE_SCHEME.md](../HANDLE_SCHEME.md).
 
 ### Outbound delivery and admissions

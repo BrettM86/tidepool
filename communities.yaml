@@ -135,3 +135,9 @@ instances:
   # skipped; a name/title scan of the rest found nothing explicit.
   - host: "lemmy.ca"
     skip_nsfw: true
+  # added 2026-12-10 on request: seventh whole instance, Finnish general
+  # interest. Lemmy 0.19.20, 475 local communities, about 560 monthly active
+  # users, instance rule against porn. Its 6 NSFW-flagged communities are
+  # skipped; a name/title scan of the rest found nothing explicit.
+  - host: "sopuli.xyz"
+    skip_nsfw: true

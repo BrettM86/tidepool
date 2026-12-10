@@ -147,3 +147,14 @@ instances:
   # a name/title scan of the unflagged rest found nothing explicit.
   - host: "reddthat.com"
     skip_nsfw: true
+  # added 2026-12-10 on request: ninth and tenth whole instances, both
+  # small PieFed-family hosts. quokk.au runs PyLova 0.6.3 (100 local
+  # communities, about 130 monthly active users, none NSFW-flagged).
+  # feddit.online runs PieFed 1.9.4 (78 local communities, about 230 monthly
+  # active users, 2 NSFW-flagged and skipped). Name scans found nothing
+  # explicit. feddit.online blocks many bridges (Twitter ones), so watch for
+  # a block of us.
+  - host: "quokk.au"
+    skip_nsfw: true
+  - host: "feddit.online"
+    skip_nsfw: true

@@ -787,6 +787,7 @@ func TestParseFollowList_RepoFile(t *testing.T) {
 		}},
 		{Host: "piefed.social", SkipNSFW: true},
 		{Host: "lemmy.ca", SkipNSFW: true},
+		{Host: "sopuli.xyz", SkipNSFW: true},
 	}, list.Instances)
 	assert.False(t, list.Desires("https://sh.itjust.works/c/boysjerking", "sh.itjust.works", "", false))
 	assert.False(t, list.Desires("https://sh.itjust.works/c/combatvideos", "sh.itjust.works", "", false))
@@ -802,6 +803,8 @@ func TestParseFollowList_RepoFile(t *testing.T) {
 	assert.False(t, list.Desires("https://piefed.social/c/somensfw", "piefed.social", "", true))
 	assert.True(t, list.Desires("https://lemmy.ca/c/canada", "lemmy.ca", "", false))
 	assert.False(t, list.Desires("https://lemmy.ca/c/somensfw", "lemmy.ca", "", true))
+	assert.True(t, list.Desires("https://sopuli.xyz/c/general", "sopuli.xyz", "", false))
+	assert.False(t, list.Desires("https://sopuli.xyz/c/somensfw", "sopuli.xyz", "", true))
 	assert.Empty(t, list.OutboundDisabledHosts)
 	assert.Empty(t, list.OutboundDisabledCommunities)
 }

@@ -141,3 +141,9 @@ instances:
   # skipped; a name/title scan of the rest found nothing explicit.
   - host: "sopuli.xyz"
     skip_nsfw: true
+  # added 2026-12-10 on request: eighth whole instance, general interest.
+  # Lemmy 0.19.22, 268 local communities, about 300 monthly active users. It
+  # hosts explicit communities (24 NSFW-flagged), so skip_nsfw is required;
+  # a name/title scan of the unflagged rest found nothing explicit.
+  - host: "reddthat.com"
+    skip_nsfw: true

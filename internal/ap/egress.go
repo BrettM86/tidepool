@@ -295,3 +295,40 @@ func tcpAddrOrNil(addr string) net.Addr {
 	}
 	return tcpAddr
 }
+
+// defaultMaxRedirects is where net/http's default redirect policy stops:
+// after 10 requests.
+const defaultMaxRedirects = 10
+
+// PacedRedirectClient returns a copy of client whose redirect hops each wait
+// on limiter for the hop's URL before the hop is sent. client's own redirect
+// policy (net/http's 10-request default when it has none) runs first, and a
+// refused wait stops the redirect with that error. net/http hands the policy
+// the caller's context, which does not carry Client.Timeout, so a hop wait is
+// also bounded by client.Timeout when it is set.
+func PacedRedirectClient(client *http.Client, limiter interface {
+	WaitForHost(context.Context, string) error
+}) *http.Client {
+	paced := *client
+	policy := client.CheckRedirect
+	paced.CheckRedirect = func(request *http.Request, via []*http.Request) error {
+		if policy != nil {
+			if err := policy(request, via); err != nil {
+				return err
+			}
+		} else if len(via) >= defaultMaxRedirects {
+			return fmt.Errorf("stopped after %d redirects", defaultMaxRedirects)
+		}
+		ctx := request.Context()
+		if client.Timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, client.Timeout)
+			defer cancel()
+		}
+		if err := limiter.WaitForHost(ctx, request.URL.String()); err != nil {
+			return fmt.Errorf("wait on the host limiter: %w", err)
+		}
+		return nil
+	}
+	return &paced
+}

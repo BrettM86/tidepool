@@ -176,8 +176,10 @@ func (v *originVerifier) Verify(ctx context.Context, claim VoteClaim) (OriginVer
 	fetchCtx, cancel := context.WithTimeout(ctx, v.timeout)
 	fetched, err := v.fetcher.FetchObjectSameAuthority(fetchCtx, claim.ActivityID)
 	cancel()
-	if ctx.Err() != nil {
-		// Our caller gave up (shutdown), not the origin: nothing to store.
+	if ctx.Err() != nil || stderrors.Is(err, ap.ErrRateLimitWait) {
+		// Our caller gave up (shutdown), or our own per-host limiter refused
+		// the fetch: neither says anything about the origin, so nothing is
+		// stored and the host is not backed off.
 		return "", true
 	}
 	verdict := classifyOrigin(claim, fetched, err)
@@ -201,7 +203,8 @@ func (v *originVerifier) Verify(ctx context.Context, claim VoteClaim) (OriginVer
 // unavailable when the host's software is unknown ("", which may be a
 // failed read) or the actor fetch fails transiently; mismatch when the
 // actor fetch is a refused redirect; otherwise not_found. deferred means the
-// caller's context ended first. The actor fetch rides the Like fetch's
+// caller's context ended first or our own per-host limiter refused the actor
+// fetch (ap.ErrRateLimitWait). The actor fetch rides the Like fetch's
 // admission; a nodeinfo discovery for a host with no stored software name
 // can make up to 2 more requests outside the verifier's buckets.
 func (v *originVerifier) communityVouch(ctx context.Context, claim VoteClaim) (OriginVerdict, bool) {
@@ -223,7 +226,7 @@ func (v *originVerifier) communityVouch(ctx context.Context, claim VoteClaim) (O
 	fetchCtx, cancel := context.WithTimeout(ctx, v.timeout)
 	fetched, err := v.fetcher.FetchObjectSameAuthority(fetchCtx, claim.Actor)
 	cancel()
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || stderrors.Is(err, ap.ErrRateLimitWait) {
 		return "", true
 	}
 	if err != nil {

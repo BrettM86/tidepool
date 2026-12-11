@@ -471,6 +471,20 @@ instances:
   `exclude: []`.
 - `skip_nsfw` takes `true` or `false`, and a missing key is `false`. Any other
   value, including a null, `"yes"` or `1`, is an error naming the host.
+- `requests_per_second` is optional: a YAML number from 0.1 to 5 (5 is the
+  default per-host pace). Any other value, including a quoted `"1"`, a null,
+  `0` or `0.05`, is an error naming the host. The host is matched on the exact
+  hostname, case-insensitively: an override on `example.com` does not cover
+  `www.example.com`. By default each of Tidepool's two ActivityPub clients
+  paces a host at 5 requests a second with bursts of 10, so the host can see
+  up to twice that. An override replaces both buckets with one shared bucket
+  at the set rate with a burst of 1: one request at a time, spaced
+  1/`requests_per_second` seconds apart. These requests wait on it: every
+  request through the two ActivityPub clients (object fetches, deliveries,
+  key fetches and media), community listings, post walks, the id walk and
+  vote seeding. Nodeinfo discovery (cached) and link previews are not paced.
+  Each sweep applies the file's values with no restart; removing the key
+  returns the host to the default.
 - With `skip_nsfw: true`, a community whose `community.nsfw` is set in the
   listing or in a post walk is not tried: it gets no Group fetch and no batch
   slot. Each sweep counts it once in `nsfw_skipped` for its host.
@@ -621,8 +635,8 @@ walked. A walk is refused, logged at error with the `host` and both ids, when
 either id is 0 or less or the range spans more than 1,000,000 ids.
 
 - Pace: each id request waits at least 1 s after the previous one, then waits on
-  the same per-host rate limiter as Tidepool's ActivityPub fetches, so the walk
-  and the fetches together stay within the host's rate. A sweep reads at most
+  the same per-host rate limiter as Tidepool's ActivityPub fetches, community
+  listings and post walks, so they together stay within the host's rate. A sweep reads at most
   100 ids per host, and stops after 5 minutes on one host. At the default
   15-minute sweep interval that is 9,600 ids a day. lemmy.world's measured
   range is about 40,000 ids, about 9% of them local, so its walk takes about 4

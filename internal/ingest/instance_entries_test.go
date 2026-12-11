@@ -126,6 +126,38 @@ instances:
 `,
 			want: []InstanceEntry{{Host: "lemmy.world", SkipNSFW: true, ReleaseIDWalk: true}, {Host: "lemmy.ml"}},
 		},
+		{
+			name:    "requests_per_second 1",
+			content: "communities: []\ninstances:\n  - host: reddthat.com\n    requests_per_second: 1\n",
+			want:    []InstanceEntry{{Host: "reddthat.com", RequestsPerSecond: 1}},
+		},
+		{
+			name:    "requests_per_second 0.5",
+			content: "communities: []\ninstances:\n  - host: reddthat.com\n    requests_per_second: 0.5\n",
+			want:    []InstanceEntry{{Host: "reddthat.com", RequestsPerSecond: 0.5}},
+		},
+		{
+			name:    "requests_per_second at the 0.1 floor",
+			content: "communities: []\ninstances:\n  - host: reddthat.com\n    requests_per_second: 0.1\n",
+			want:    []InstanceEntry{{Host: "reddthat.com", RequestsPerSecond: 0.1}},
+		},
+		{
+			name:    "requests_per_second at the 5 rps default",
+			content: "communities: []\ninstances:\n  - host: reddthat.com\n    requests_per_second: 5\n",
+			want:    []InstanceEntry{{Host: "reddthat.com", RequestsPerSecond: 5}},
+		},
+		{
+			name: "requests_per_second on one host of two, missing on the other",
+			content: `
+communities: []
+instances:
+  - host: lemmy.world
+  - host: reddthat.com
+    requests_per_second: 1
+    skip_nsfw: true
+`,
+			want: []InstanceEntry{{Host: "lemmy.world"}, {Host: "reddthat.com", SkipNSFW: true, RequestsPerSecond: 1}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			list, err := ParseFollowList(writeFollowList(t, tc.content))
@@ -137,6 +169,7 @@ instances:
 				assert.ElementsMatch(t, want.Exclude, list.Instances[index].Exclude)
 				assert.Equal(t, want.SkipNSFW, list.Instances[index].SkipNSFW, "skip_nsfw of %s", want.Host)
 				assert.Equal(t, want.ReleaseIDWalk, list.Instances[index].ReleaseIDWalk, "release_id_walk of %s", want.Host)
+				assert.Equal(t, want.RequestsPerSecond, list.Instances[index].RequestsPerSecond, "requests_per_second of %s", want.Host)
 			}
 		})
 	}
@@ -234,6 +267,17 @@ func TestParseFollowList_RejectedInstances(t *testing.T) {
 		{"release_id_walk that is an integer", "communities: []\ninstances:\n  - host: walk.example\n    release_id_walk: 1\n", "walk.example"},
 		{"release_id_walk that is null", "communities: []\ninstances:\n  - host: walk.example\n    release_id_walk:\n", "walk.example"},
 		{"release_id_walk that is a list", "communities: []\ninstances:\n  - host: walk.example\n    release_id_walk: [true]\n", "walk.example"},
+		// requests_per_second only ever lowers a host below the 5 rps default, so
+		// only a YAML number from 0.1 to 5 sets it.
+		{"requests_per_second 0", "communities: []\ninstances:\n  - host: rate.example\n    requests_per_second: 0\n", "rate.example"},
+		{"requests_per_second below the 0.1 floor", "communities: []\ninstances:\n  - host: rate.example\n    requests_per_second: 0.05\n", "rate.example"},
+		{"requests_per_second negative", "communities: []\ninstances:\n  - host: rate.example\n    requests_per_second: -1\n", "rate.example"},
+		{"requests_per_second above the default", "communities: []\ninstances:\n  - host: rate.example\n    requests_per_second: 5.01\n", "rate.example"},
+		{"requests_per_second that is a word", "communities: []\ninstances:\n  - host: rate.example\n    requests_per_second: fast\n", "rate.example"},
+		{"requests_per_second that is a quoted number", "communities: []\ninstances:\n  - host: rate.example\n    requests_per_second: \"1\"\n", "rate.example"},
+		{"requests_per_second that is NaN", "communities: []\ninstances:\n  - host: rate.example\n    requests_per_second: .nan\n", "rate.example"},
+		{"requests_per_second that is null", "communities: []\ninstances:\n  - host: rate.example\n    requests_per_second:\n", "rate.example"},
+		{"requests_per_second that is a list", "communities: []\ninstances:\n  - host: rate.example\n    requests_per_second: [1]\n", "rate.example"},
 		// A string is not an entry. yaml cuts the value in its message, so the line
 		// is what locates it.
 		{"string item", "communities: []\ninstances:\n  - \"lemmy.world\"\n", "line 3"},

@@ -736,7 +736,7 @@ func TestSeedingNeverInvokesTheArithmeticForRefusedSubjects(t *testing.T) {
 	// deliberately relaxed parser: the assertion is that the guard holds BEFORE
 	// any request is made.
 	recorder := &recordingSeedStore{}
-	seeder, err := NewLemmySeeder(recorder, fixedSoftware("lemmy"), &http.Client{Transport: refusingTransport{}}, "tidepool-test/0", nil)
+	seeder, err := NewLemmySeeder(recorder, fixedSoftware("lemmy"), &http.Client{Transport: refusingTransport{}}, "tidepool-test/0", nil, permitAllHosts{})
 	require.NoError(t, err)
 	for _, subject := range refused {
 		require.NoError(t, seeder.SeedPostCounts(context.Background(), subject.apID, subject.communityIRI))

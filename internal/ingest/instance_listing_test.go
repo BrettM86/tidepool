@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -694,6 +695,201 @@ func TestLemmyLister_ReachedLimitReportsTheIDGap(t *testing.T) {
 			assert.Equal(t, tc.wantReached, listing.ReachedLimit)
 			assert.Equal(t, tc.wantGapStart, listing.GapStartID, "gap start")
 			assert.Equal(t, tc.wantGapEnd, listing.GapEndID, "gap end")
+		})
+	}
+}
+
+// pacingEvent is "<kind> <host><path>" for one limiter wait or request, then
+// the post walk's page_cursor as "cursor=..." or the listing's "page=...".
+func pacingEvent(kind, rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return kind + " unparsed " + rawURL
+	}
+	event := kind + " " + parsed.Host + parsed.Path
+	query := parsed.Query()
+	switch {
+	case strings.HasSuffix(parsed.Path, "/post/list"):
+		event += " cursor=" + query.Get("page_cursor")
+	case query.Has("page"):
+		event += " page=" + query.Get("page")
+	}
+	return event
+}
+
+// pacingLimiter records each wait and refuses the one whose event is refuse.
+type pacingLimiter struct {
+	events *idWalkEvents
+	refuse string
+}
+
+func (l *pacingLimiter) WaitForHost(ctx context.Context, rawURL string) error {
+	event := pacingEvent("limit", rawURL)
+	l.events.add(event)
+	if l.refuse != "" && event == l.refuse {
+		return fmt.Errorf("limiter refused %s", rawURL)
+	}
+	return ctx.Err()
+}
+
+// pacingTransport records each request as it leaves, then sends it on.
+type pacingTransport struct {
+	events *idWalkEvents
+	next   http.RoundTripper
+}
+
+func (rt pacingTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	rt.events.add(pacingEvent("request", request.URL.String()))
+	return rt.next.RoundTrip(request)
+}
+
+// TestLemmyLister_PacesEveryListingAndPostPage: every page of a community
+// listing and of a post walk waits on the host's limiter before it is sent,
+// one wait per request. A refused wait sends nothing and fails the read.
+func TestLemmyLister_PacesEveryListingAndPostPage(t *testing.T) {
+	const (
+		listPage1 = "lemmy.world/api/v3/community/list page=1"
+		listPage2 = "lemmy.world/api/v3/community/list page=2"
+		postPage1 = "lemmy.world/api/v3/post/list cursor="
+		postPage2 = "lemmy.world/api/v3/post/list cursor=P2"
+	)
+	for _, tc := range []struct {
+		name string
+		// posts walks the posts; otherwise the communities are listed.
+		posts      bool
+		refuse     string
+		wantEvents []string
+		wantErr    bool
+	}{
+		{
+			name: "two listing pages",
+			wantEvents: []string{
+				"limit " + listPage1, "request " + listPage1,
+				"limit " + listPage2, "request " + listPage2,
+			},
+		},
+		{
+			name: "a refused wait for listing page 2 sends no page 2", refuse: "limit " + listPage2,
+			wantEvents: []string{"limit " + listPage1, "request " + listPage1, "limit " + listPage2},
+			wantErr:    true,
+		},
+		{
+			name: "two post pages", posts: true,
+			wantEvents: []string{
+				"limit " + postPage1, "request " + postPage1,
+				"limit " + postPage2, "request " + postPage2,
+			},
+		},
+		{
+			name: "a refused wait for the first post page sends nothing", posts: true, refuse: "limit " + postPage1,
+			wantEvents: []string{"limit " + postPage1},
+			wantErr:    true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newLemmyFixture(t)
+			fixture.addCommunities(lemmyFixtureHost, 60)
+			fixture.addPosts(lemmyFixtureHost, postedPosts(1, 3)...)
+			events := &idWalkEvents{}
+			lister, _ := newFixtureListerWith(t, fixture, LemmyListerOptions{
+				Client:    &http.Client{Transport: pacingTransport{events: events, next: fixture.client().Transport}},
+				Limiter:   &pacingLimiter{events: events, refuse: tc.refuse},
+				PostLimit: 2,
+			})
+
+			var err error
+			if tc.posts {
+				err = lister.RecentPostCommunities(context.Background(), lemmyFixtureHost, PostMark{}).Err
+			} else {
+				err = lister.ListCommunities(context.Background(), lemmyFixtureHost, oldPosition(1)).Err
+			}
+
+			assert.Equal(t, tc.wantEvents, events.list())
+			if tc.wantErr {
+				assert.ErrorContains(t, err, "limiter refused")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// scriptedHop is one canned answer of redirectTransport.
+type scriptedHop struct {
+	status   int
+	location string
+	body     string
+}
+
+// redirectTransport answers each request by its host and path from hops, and
+// 404 for anything else.
+type redirectTransport map[string]scriptedHop
+
+func (rt redirectTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	hop, found := rt[request.URL.Host+request.URL.Path]
+	if !found {
+		hop = scriptedHop{status: http.StatusNotFound, body: `{"error":"not_found"}`}
+	}
+	header := http.Header{"Content-Type": {"application/json"}}
+	if hop.location != "" {
+		header.Set("Location", hop.location)
+	}
+	return &http.Response{
+		StatusCode: hop.status, Header: header, Request: request,
+		Body: io.NopCloser(strings.NewReader(hop.body)),
+	}, nil
+}
+
+// TestLemmyLister_PacesEachRedirectHop: a redirected listing page waits on the
+// hop's own host before the hop is sent, on the same host or another one, and
+// a refused hop wait sends no hop and fails the read.
+func TestLemmyLister_PacesEachRedirectHop(t *testing.T) {
+	const (
+		first     = "lemmy.world/api/v3/community/list page=1"
+		sameHop   = "lemmy.world/moved/community/list page=1"
+		mirrorHop = "mirror.example/api/v3/community/list page=1"
+	)
+	emptyPage := scriptedHop{status: http.StatusOK, body: `{"communities":[]}`}
+	for _, tc := range []struct {
+		name       string
+		location   string
+		refuse     string
+		wantEvents []string
+		wantErr    bool
+	}{
+		{
+			name: "a hop on the same host", location: "https://" + strings.Replace(sameHop, " ", "?", 1),
+			wantEvents: []string{"limit " + first, "request " + first, "limit " + sameHop, "request " + sameHop},
+		},
+		{
+			name: "a hop to another host", location: "https://" + strings.Replace(mirrorHop, " ", "?", 1),
+			wantEvents: []string{"limit " + first, "request " + first, "limit " + mirrorHop, "request " + mirrorHop},
+		},
+		{
+			name: "a refused hop wait sends no hop", location: "https://" + strings.Replace(mirrorHop, " ", "?", 1),
+			refuse:     "limit " + mirrorHop,
+			wantEvents: []string{"limit " + first, "request " + first, "limit " + mirrorHop},
+			wantErr:    true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := &idWalkEvents{}
+			transport := redirectTransport{
+				"lemmy.world/api/v3/community/list":    {status: http.StatusFound, location: tc.location},
+				"lemmy.world/moved/community/list":     emptyPage,
+				"mirror.example/api/v3/community/list": emptyPage,
+			}
+			lister, _ := newListerOverClient(t, &http.Client{Transport: pacingTransport{events: events, next: transport}},
+				LemmyListerOptions{Software: lemmy019Software, Limiter: &pacingLimiter{events: events, refuse: tc.refuse}})
+
+			listing := lister.ListCommunities(context.Background(), lemmyFixtureHost, oldPosition(1))
+
+			assert.Equal(t, tc.wantEvents, events.list())
+			if tc.wantErr {
+				assert.ErrorContains(t, listing.Err, "limiter refused")
+			} else {
+				assert.NoError(t, listing.Err)
+			}
 		})
 	}
 }

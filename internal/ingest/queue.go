@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"tidepool/internal/ap"
 	"tidepool/internal/errors"
 	"tidepool/internal/identity"
 	"tidepool/internal/materialize"
@@ -440,15 +441,18 @@ func claimToken(event *store.InboxEvent) time.Time {
 
 // isThrottled reports whether err is a refusal by the PLC write budget, a
 // group mint's person displacement refused rather than waiting
-// (identity.ErrPLCWritesPaused), a PLC 429, or a byte-store failure (errors.IsBlobStoreUnavailable): none of
-// them says anything about the work, which waits for as long as they last.
+// (identity.ErrPLCWritesPaused), a PLC 429, a byte-store failure
+// (errors.IsBlobStoreUnavailable), or our own per-host request limiter
+// refusing a fetch (ap.ErrRateLimitWait): none of them says anything about
+// the work, which waits for as long as they last.
 // It matches *identity.PLCRateLimitedError and not the wider
 // identity.ErrPLCTransient that type unwraps to: other transient PLC failures
 // still spend attempts.
 func isThrottled(err error) bool {
 	var rateLimited *identity.PLCRateLimitedError
 	return stderrors.Is(err, ErrMintRateExceeded) || stderrors.Is(err, identity.ErrPLCWritesPaused) ||
-		stderrors.As(err, &rateLimited) || errors.IsBlobStoreUnavailable(err)
+		stderrors.As(err, &rateLimited) || errors.IsBlobStoreUnavailable(err) ||
+		stderrors.Is(err, ap.ErrRateLimitWait)
 }
 
 // parkWait is the park delay plus jitter uniform in [0, delay/4), so events

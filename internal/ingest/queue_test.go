@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"tidepool/internal/ap"
 	"tidepool/internal/errors"
 	"tidepool/internal/identity"
 	"tidepool/internal/store"
@@ -506,6 +507,13 @@ func TestQueueThrottledEventNeverPoisons(t *testing.T) {
 			refusal: fmt.Errorf("materialize: move person off the bare handle: %w",
 				identity.ErrPLCWritesPaused),
 			wantRefusal: "PLC writes paused",
+		},
+		{
+			// Our own per-host limiter refused the fetch's wait: says nothing
+			// about the event.
+			name:        "per-host rate limit wait refused",
+			refusal:     fmt.Errorf("fetch object: %w", ap.ErrRateLimitWait),
+			wantRefusal: "ap: rate limit wait refused",
 		},
 	}
 

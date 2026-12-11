@@ -381,6 +381,65 @@ func TestOriginVerifierBacksOffAnUnavailableHost(t *testing.T) {
 	}
 }
 
+// Our own per-host rate limiter refusing a fetch's wait (ap.ErrRateLimitWait)
+// says nothing about the origin: the claim is deferred, no verdict is
+// returned, and the host is not backed off, so the next Verify for the host
+// is admitted and fetches again. Both the Like fetch and the community-vouch
+// voter actor fetch are covered.
+func TestOriginVerifierDefersOurOwnRateLimitRefusal(t *testing.T) {
+	refused := fmt.Errorf("fetch object: %w", fmt.Errorf("ap: rate limit wait for piefed.test: %w", ap.ErrRateLimitWait))
+	claim := VoteClaim{
+		ActivityID: "https://piefed.test/activities/like/Ab1Cd2Ef3Gh4Ij5",
+		Actor:      "https://piefed.test/u/bob",
+		Object:     "https://piefed.test/post/42",
+		Type:       ap.TypeLike,
+		Announcer:  "https://piefed.test/c/tidetest",
+	}
+	tests := []struct {
+		name string
+		// like and voter answer the claim's activity id and actor.
+		like, voter originAnswer
+		// refusedIRI is the fetch our limiter refuses; it is fetched again
+		// on the second Verify.
+		refusedIRI string
+	}{
+		{
+			name:       "like fetch",
+			like:       originAnswer{err: refused},
+			voter:      originAnswer{object: &ap.Object{ID: claim.Actor, Type: ap.TypePerson}},
+			refusedIRI: claim.ActivityID,
+		},
+		{
+			name:       "community vouch voter fetch",
+			like:       originAnswer{err: errors.NewNotFoundError("activity", claim.ActivityID)},
+			voter:      originAnswer{err: refused},
+			refusedIRI: claim.Actor,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			origin, clock := newFakeOrigin(), newFakeClock()
+			origin.answer(claim.ActivityID, tc.like)
+			origin.answer(claim.Actor, tc.voter)
+			verifier := newTestVerifierOn(t, origin, softwareByHost{names: map[string]string{"piefed.test": "piefed"}}, clock, 1, 5)
+
+			verdict, deferred := verifier.Verify(ctx, claim)
+			assert.True(t, deferred, "our own limiter's refusal defers the claim")
+			assert.Equal(t, OriginVerdict(""), verdict, "no verdict is stored for our own refusal")
+			require.Equal(t, 1, origin.fetches(tc.refusedIRI))
+
+			// A second later the host's bucket has a token again; a backoff
+			// (30s) would hold the host off.
+			clock.Advance(time.Second)
+			verdict, deferred = verifier.Verify(ctx, claim)
+			assert.True(t, deferred, "the limiter still refuses: deferred again")
+			assert.Equal(t, OriginVerdict(""), verdict)
+			assert.Equal(t, 2, origin.fetches(tc.refusedIRI), "the host is not backed off: the claim is fetched again")
+		})
+	}
+}
+
 // O1: admission is one paired check of the voter host's bucket and the global
 // bucket; a refusal consumes neither.
 func TestOriginVerifierAdmission(t *testing.T) {

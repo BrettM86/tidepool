@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -440,3 +442,120 @@ func TestPrivateOnlyDialGuard_ResolvedPublicIP(t *testing.T) {
 
 // stubConn is a no-op net.Conn so the dial guard tests never touch the network.
 type stubConn struct{ net.Conn }
+
+// recordingHostLimiter records every WaitForHost call and answers with wait.
+type recordingHostLimiter struct {
+	wait func(ctx context.Context) error
+
+	mu    sync.Mutex
+	waits []string
+}
+
+func (l *recordingHostLimiter) WaitForHost(ctx context.Context, rawURL string) error {
+	l.mu.Lock()
+	l.waits = append(l.waits, rawURL)
+	l.mu.Unlock()
+	if l.wait == nil {
+		return nil
+	}
+	return l.wait(ctx)
+}
+
+func (l *recordingHostLimiter) seen() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.waits...)
+}
+
+// TestPacedRedirectClient_SelfRedirectLoopStopsAtGoDefault: each redirect
+// hop waits on the limiter for its target before it is followed (the initial
+// request's wait is the caller's), and a loop stops where Go's default
+// policy does: 10 requests, so 9 hops.
+func TestPacedRedirectClient_SelfRedirectLoopStopsAtGoDefault(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Redirect(w, r, "/loop", http.StatusFound)
+	}))
+	defer server.Close()
+
+	limiter := &recordingHostLimiter{}
+	client := PacedRedirectClient(&http.Client{Timeout: 5 * time.Second}, limiter)
+
+	resp, err := client.Get(server.URL + "/loop")
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.Error(t, err, "a redirect loop must fail")
+	assert.Equal(t, int32(10), requests.Load(), "the first request and 9 hops")
+	hopWaits := limiter.seen()
+	assert.Len(t, hopWaits, 9, "one limiter wait before each hop")
+	for _, waited := range hopWaits {
+		assert.Equal(t, server.URL+"/loop", waited)
+	}
+}
+
+// TestPacedRedirectClient_HopWaitBoundedByClientTimeout: net/http hands
+// CheckRedirect the caller's context, which does not carry Client.Timeout. A
+// hop wait on a limiter that never grants a token still ends at the client's
+// timeout.
+func TestPacedRedirectClient_HopWaitBoundedByClientTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/end", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	limiter := &recordingHostLimiter{wait: func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	client := PacedRedirectClient(&http.Client{Timeout: 50 * time.Millisecond}, limiter)
+
+	done := make(chan error, 1)
+	go func() {
+		resp, err := client.Get(server.URL + "/start")
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		done <- err
+	}()
+	guard, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	select {
+	case err := <-done:
+		require.Error(t, err, "the hop wait never gets a token")
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, []string{server.URL + "/end"}, limiter.seen())
+	case <-guard.Done():
+		t.Fatal("the hop wait was not bounded by the client's 50ms timeout")
+	}
+}
+
+// TestPacedRedirectClient_HonorsExistingRedirectPolicy: a CheckRedirect that
+// returns http.ErrUseLastResponse still stops at the redirect, with no hop
+// wait.
+func TestPacedRedirectClient_HonorsExistingRedirectPolicy(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	}))
+	defer server.Close()
+
+	limiter := &recordingHostLimiter{}
+	client := PacedRedirectClient(&http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, limiter)
+
+	resp, err := client.Get(server.URL + "/start")
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	assert.Equal(t, http.StatusFound, resp.StatusCode)
+	assert.Equal(t, "/elsewhere", resp.Header.Get("Location"))
+	assert.Empty(t, limiter.seen(), "no hop is followed, so no hop wait")
+}

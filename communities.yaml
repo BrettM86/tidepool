@@ -42,7 +42,14 @@
 # these finds under `communities`. Removing an
 # instances entry unfollows that host's
 # communities that `communities` does not name; already-bridged records are
-# kept. See docs/ADMIN_API.md, "Instance entries" and "Listing limit".
+# kept. `requests_per_second` (a number from 0.1 to 5, matched on the exact
+# hostname) paces that host at one request at a time at that rate, in place of
+# the default 5 a second with bursts of 10 on each of Tidepool's two
+# ActivityPub clients. It covers ActivityPub fetches, deliveries, key fetches
+# and media, listings, post walks, the id walk and vote seeding; nodeinfo
+# discovery and link previews are not paced. It applies at each sweep with no
+# restart. See docs/ADMIN_API.md, "Instance entries" and
+# "Listing limit".
 #
 # Optional outbound kill switches, applied at each sweep with no restart:
 #   - outbound_disabled_hosts: inbox hostnames, matched case-insensitively
@@ -148,6 +155,9 @@ instances:
   # a name/title scan of the unflagged rest found nothing explicit.
   - host: "reddthat.com"
     skip_nsfw: true
+    # 2026-12-11: Cloudflare cut prod's IPv4 at the default 5 requests a
+    # second during onboarding, so Tidepool paces this host at 1 a second.
+    requests_per_second: 1
     # TEMPORARY PAUSE, 2026-12-11: about an hour into onboarding reddthat.com
     # (Cloudflare) stopped answering prod's IPv4 address while IPv6 still
     # worked, the infosec.pub volume-ban pattern. These are the 125 listed

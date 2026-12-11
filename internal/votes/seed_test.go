@@ -3,9 +3,13 @@ package votes
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -75,7 +79,7 @@ func TestSeedPostCountsFromFakeLemmyAPI(t *testing.T) {
 	bridgeSubject(t, objects, postID, "3jzfcijpj2z2a")
 
 	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
-		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
+		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil, permitAllHosts{})
 	require.NoError(t, err)
 	require.NoError(t, seeder.SeedPostCounts(context.Background(), postID, server.URL+"/c/test"))
 
@@ -88,7 +92,7 @@ func TestSeedPostCountsFromFakeLemmyAPI(t *testing.T) {
 func TestSeedPostCountsNonLemmyShapeIsNoOp(t *testing.T) {
 	database := testDB(t)
 	agg, _ := testAggregator(t, database)
-	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"), ap.NewGuardedHTTPClient(true, time.Second), "", nil)
+	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"), ap.NewGuardedHTTPClient(true, time.Second), "", nil, permitAllHosts{})
 	require.NoError(t, err)
 
 	// Comments (and anything else that is not /post/N) are not seeded in v1;
@@ -135,7 +139,7 @@ func TestSeedPostCountsMalformedResponseKeepsBaseline(t *testing.T) {
 			require.NoError(t, agg.SeedAggregates(context.Background(), postID, 42, 7))
 
 			seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
-				ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
+				ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil, permitAllHosts{})
 			require.NoError(t, err)
 			assert.Error(t, seeder.SeedPostCounts(context.Background(), postID, server.URL+"/c/test"))
 
@@ -155,7 +159,7 @@ func TestSeedPostCountsAPIFailureReturnsError(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"), ap.NewGuardedHTTPClient(true, time.Second), "", nil)
+	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"), ap.NewGuardedHTTPClient(true, time.Second), "", nil, permitAllHosts{})
 	require.NoError(t, err)
 	// The caller (backfill) logs and moves on; the seeder just reports it.
 	assert.Error(t, seeder.SeedPostCounts(context.Background(), server.URL+"/post/1", server.URL+"/c/test"))
@@ -216,7 +220,7 @@ func TestSeedPostCountsCrossHostAsksTheCommunityHost(t *testing.T) {
 	bridgeSubject(t, objects, postID, "3jzfcijpj2z7b")
 
 	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
-		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
+		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil, permitAllHosts{})
 	require.NoError(t, err)
 	require.NoError(t, seeder.SeedPostCounts(context.Background(), postID, communityIRI))
 
@@ -243,7 +247,7 @@ func TestSeedPostCountsCrossHostUnknownToCommunityHostKeepsBaseline(t *testing.T
 	require.NoError(t, agg.SeedAggregates(context.Background(), postID, 5, 1))
 
 	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
-		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
+		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil, permitAllHosts{})
 	require.NoError(t, err)
 	assert.NoError(t, seeder.SeedPostCounts(context.Background(), postID, communityIRI),
 		"a post the community host does not know is not a seeding failure")
@@ -274,7 +278,7 @@ func TestSeedPostCountsCrossHostCommunityHostFailureKeepsBaseline(t *testing.T) 
 	require.NoError(t, agg.SeedAggregates(context.Background(), postID, 5, 1))
 
 	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
-		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
+		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil, permitAllHosts{})
 	require.NoError(t, err)
 	assert.Error(t, seeder.SeedPostCounts(context.Background(), postID, communityIRI),
 		"a failing community host is a seeding failure, not a miss")
@@ -306,7 +310,7 @@ func TestSeedPostCountsCrossHostNotFoundIsAnError(t *testing.T) {
 	require.NoError(t, agg.SeedAggregates(context.Background(), postID, 5, 1))
 
 	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
-		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
+		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil, permitAllHosts{})
 	require.NoError(t, err)
 	assert.Error(t, seeder.SeedPostCounts(context.Background(), postID, communityIRI),
 		"a 404 from the community host is not Lemmy's miss answer")
@@ -337,7 +341,7 @@ func TestSeedPostCountsUnusableCommunityIRIIsAnError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			postOrigin, postOriginHits := hostilePostOrigin(t)
 			seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
-				ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
+				ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil, permitAllHosts{})
 			require.NoError(t, err)
 
 			assert.Error(t, seeder.SeedPostCounts(context.Background(), postOrigin.URL+"/post/7", tt.communityIRI))
@@ -372,7 +376,7 @@ func TestSeedPostCountsCrossHostMalformedResolveKeepsBaseline(t *testing.T) {
 			require.NoError(t, agg.SeedAggregates(context.Background(), postID, 5, 1))
 
 			seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"),
-				ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil)
+				ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", nil, permitAllHosts{})
 			require.NoError(t, err)
 			assert.Error(t, seeder.SeedPostCounts(context.Background(), postID, communityHost.URL+"/c/news"))
 
@@ -417,7 +421,7 @@ func TestSeedPostCountsUnknownSoftwareAsksAPI(t *testing.T) {
 
 	logs := &capturingHandler{}
 	seeder, err := NewLemmySeeder(agg, fixedSoftware(""),
-		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", slog.New(logs))
+		ap.NewGuardedHTTPClient(true, 5*time.Second), "tidepool-test/0", slog.New(logs), permitAllHosts{})
 	require.NoError(t, err)
 	require.NoError(t, seeder.SeedPostCounts(context.Background(), postID, server.URL+"/c/test"))
 
@@ -441,4 +445,160 @@ func (h *capturingHandler) messages() []string {
 		messages = append(messages, r.Message)
 	}
 	return messages
+}
+
+// permitAllHosts is a HostLimiter that never waits.
+type permitAllHosts struct{}
+
+func (permitAllHosts) WaitForHost(ctx context.Context, _ string) error { return ctx.Err() }
+
+// seedPacingEvents is the order of limiter waits and requests.
+type seedPacingEvents struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (e *seedPacingEvents) add(kind, rawURL string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	event := kind + " unparsed " + rawURL
+	if parsed, err := url.Parse(rawURL); err == nil {
+		event = kind + " " + parsed.Host + parsed.Path
+	}
+	e.events = append(e.events, event)
+}
+
+func (e *seedPacingEvents) list() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.events...)
+}
+
+// seedPacingLimiter records each wait and refuses the one whose event is refuse.
+type seedPacingLimiter struct {
+	events *seedPacingEvents
+	refuse string
+}
+
+func (l *seedPacingLimiter) WaitForHost(ctx context.Context, rawURL string) error {
+	l.events.add("limit", rawURL)
+	if events := l.events.list(); l.refuse != "" && events[len(events)-1] == l.refuse {
+		return fmt.Errorf("limiter refused %s", rawURL)
+	}
+	return ctx.Err()
+}
+
+// seedScriptedTransport records each request as it leaves and answers it by
+// host and path from answers, 404 for anything else.
+type seedScriptedTransport struct {
+	events  *seedPacingEvents
+	answers map[string]seedAnswer
+}
+
+// seedAnswer is one canned response.
+type seedAnswer struct {
+	status   int
+	location string
+	body     string
+}
+
+func (rt seedScriptedTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	rt.events.add("request", request.URL.String())
+	answer, found := rt.answers[request.URL.Host+request.URL.Path]
+	if !found {
+		answer = seedAnswer{status: http.StatusNotFound, body: `{"error":"not_found"}`}
+	}
+	header := http.Header{"Content-Type": {"application/json"}}
+	if answer.location != "" {
+		header.Set("Location", answer.location)
+	}
+	return &http.Response{
+		StatusCode: answer.status, Header: header, Request: request,
+		Body: io.NopCloser(strings.NewReader(answer.body)),
+	}, nil
+}
+
+// TestSeedPostCountsWaitsOnTheCommunityHostBeforeEachRequest: the seeder
+// waits on its limiter for the host of the URL it calls, the community's
+// host (reddthat.example, never the cross-host post's a.example), before
+// each request and each redirect hop. A refused wait sends nothing further,
+// writes no counts and fails the seed.
+func TestSeedPostCountsWaitsOnTheCommunityHostBeforeEachRequest(t *testing.T) {
+	const (
+		community     = "https://reddthat.example/c/news"
+		samePost      = "https://reddthat.example/post/7"
+		crossPost     = "https://a.example/post/7"
+		postEndpoint  = "reddthat.example/api/v3/post"
+		resolveObject = "reddthat.example/api/v3/resolve_object"
+		mirrorPost    = "mirror.example/api/v3/post"
+	)
+	postCounts := seedAnswer{status: http.StatusOK, body: `{"post_view":{"counts":{"upvotes":3,"downvotes":1}}}`}
+	resolveCounts := seedAnswer{status: http.StatusOK, body: `{"post":{"counts":{"upvotes":3,"downvotes":1}}}`}
+	for _, tc := range []struct {
+		name       string
+		post       string
+		answers    map[string]seedAnswer
+		refuse     string
+		wantEvents []string
+		wantSeeded []string
+	}{
+		{
+			name: "same-host post", post: samePost,
+			answers:    map[string]seedAnswer{postEndpoint: postCounts},
+			wantEvents: []string{"limit " + postEndpoint, "request " + postEndpoint},
+			wantSeeded: []string{samePost},
+		},
+		{
+			name: "cross-host post asks the community host", post: crossPost,
+			answers:    map[string]seedAnswer{resolveObject: resolveCounts},
+			wantEvents: []string{"limit " + resolveObject, "request " + resolveObject},
+			wantSeeded: []string{crossPost},
+		},
+		{
+			name: "a redirect hop waits on the hop's host", post: samePost,
+			answers: map[string]seedAnswer{
+				postEndpoint: {status: http.StatusFound, location: "https://mirror.example/api/v3/post?id=7"},
+				mirrorPost:   postCounts,
+			},
+			wantEvents: []string{"limit " + postEndpoint, "request " + postEndpoint, "limit " + mirrorPost, "request " + mirrorPost},
+			wantSeeded: []string{samePost},
+		},
+		{
+			name: "refused wait on the post endpoint", post: samePost, refuse: "limit " + postEndpoint,
+			answers:    map[string]seedAnswer{postEndpoint: postCounts},
+			wantEvents: []string{"limit " + postEndpoint},
+		},
+		{
+			name: "refused wait on resolve_object", post: crossPost, refuse: "limit " + resolveObject,
+			answers:    map[string]seedAnswer{resolveObject: resolveCounts},
+			wantEvents: []string{"limit " + resolveObject},
+		},
+		{
+			name: "refused wait on a redirect hop", post: samePost, refuse: "limit " + mirrorPost,
+			answers: map[string]seedAnswer{
+				postEndpoint: {status: http.StatusFound, location: "https://mirror.example/api/v3/post?id=7"},
+				mirrorPost:   postCounts,
+			},
+			wantEvents: []string{"limit " + postEndpoint, "request " + postEndpoint, "limit " + mirrorPost},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := &seedPacingEvents{}
+			recorder := &recordingSeedStore{}
+			seeder, err := NewLemmySeeder(recorder, fixedSoftware("lemmy"),
+				&http.Client{Transport: seedScriptedTransport{events: events, answers: tc.answers}},
+				"tidepool-test/0", slog.New(slog.DiscardHandler), &seedPacingLimiter{events: events, refuse: tc.refuse})
+			require.NoError(t, err)
+
+			err = seeder.SeedPostCounts(context.Background(), tc.post, community)
+
+			assert.Equal(t, tc.wantEvents, events.list())
+			assert.Equal(t, tc.wantSeeded, recorder.subjects)
+			if tc.refuse != "" {
+				assert.ErrorContains(t, err, "limiter refused")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
 }

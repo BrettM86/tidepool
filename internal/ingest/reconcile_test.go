@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -571,6 +572,85 @@ func (s *recordingSwitchSetter) snapshot() []switchSets {
 	return append([]switchSets(nil), s.calls...)
 }
 
+// recordingHostRates records every SetOverrides call.
+type recordingHostRates struct {
+	mu    sync.Mutex
+	calls []map[string]float64
+}
+
+func (s *recordingHostRates) SetOverrides(requestsPerSecond map[string]float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, requestsPerSecond)
+}
+
+func (s *recordingHostRates) snapshot() []map[string]float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]map[string]float64(nil), s.calls...)
+}
+
+// noBackfillRetries is a BackfillRetrier with no backfills to retry.
+type noBackfillRetries struct{}
+
+func (noBackfillRetries) RetryUnfinished(*store.Community) {}
+
+func (noBackfillRetries) UnfinishedBacklog([]*store.Community) int { return 0 }
+
+// TestReconcilePushesHostRatesFromEachGoodParse: each successful parse pushes
+// host -> requests_per_second for the instances entries that set it, and only
+// those; a failed parse pushes nothing, so the last good set stays the last
+// call; dropping the field drops the host. The parses are scripted, so this
+// does not depend on the YAML spelling (TestParseFollowList_Instances owns it).
+func TestReconcilePushesHostRatesFromEachGoodParse(t *testing.T) {
+	rates := &recordingHostRates{}
+	rec, err := NewFollowReconciler(FollowReconcilerOptions{
+		Admin: &Admin{}, Path: "communities.yaml", HostRates: rates, Backfill: noBackfillRetries{},
+		Lister: noCommunitiesLister{}, Posts: noPostsReader{}, Budget: unlimitedBudget(t),
+		IDWalks: noIDWalks{}, IDReader: noIDReader{},
+	})
+	require.NoError(t, err)
+
+	both := &FollowList{Instances: []InstanceEntry{
+		{Host: "lemmy.world"},
+		{Host: "reddthat.com", SkipNSFW: true, RequestsPerSecond: 1},
+		{Host: "slow.example", RequestsPerSecond: 0.5},
+	}}
+	reddthatDropped := &FollowList{Instances: []InstanceEntry{
+		{Host: "lemmy.world"},
+		{Host: "reddthat.com", SkipNSFW: true},
+		{Host: "slow.example", RequestsPerSecond: 0.5},
+	}}
+	none := &FollowList{Instances: []InstanceEntry{{Host: "lemmy.world"}, {Host: "reddthat.com"}}}
+	broken := stderrors.New("yaml: line 2: did not find expected node content")
+
+	var next *FollowList
+	var nextErr error
+	rec.parse = func(string) (*FollowList, error) { return next, nextErr }
+
+	next, nextErr = both, nil
+	require.NoError(t, rec.parseAndSwap())
+	require.Equal(t, []map[string]float64{{"reddthat.com": 1, "slow.example": 0.5}}, rates.snapshot(),
+		"the entries that set requests_per_second, and not lemmy.world")
+
+	next, nextErr = nil, broken
+	require.ErrorIs(t, rec.parseAndSwap(), broken)
+	require.Equal(t, []map[string]float64{{"reddthat.com": 1, "slow.example": 0.5}}, rates.snapshot(),
+		"a broken file pushes nothing, so the last good set stays")
+
+	next, nextErr = reddthatDropped, nil
+	require.NoError(t, rec.parseAndSwap())
+	calls := rates.snapshot()
+	require.Len(t, calls, 2)
+	assert.Equal(t, map[string]float64{"slow.example": 0.5}, calls[1], "removing the field drops the host")
+
+	next = none
+	require.NoError(t, rec.parseAndSwap())
+	calls = rates.snapshot()
+	require.Len(t, calls, 3, "a file with no overrides still pushes, so the last override is lifted")
+	assert.Empty(t, calls[2])
+}
+
 // TestReconcileOlderParseCannotOverwriteNewer: parse and swap are one critical
 // section. Sweep 1 sits inside its parse holding the old sets while the file
 // moves on and sweep 2 starts. Sweep 2 must not reach the setter ahead of it,
@@ -631,6 +711,85 @@ outbound_disabled_communities:
 	last := calls[len(calls)-1]
 	assert.Equal(t, map[string]struct{}{"new.example": {}}, last.hosts)
 	assert.Equal(t, map[string]struct{}{"https://new.example/c/tech": {}}, last.communities)
+}
+
+// hostListingProbe is a CommunityLister that records, when the sweep lists a
+// host, the host-rate overrides and disabled hosts last pushed, so a test can
+// see what pace the listing went out under.
+type hostListingProbe struct {
+	rates    *recordingHostRates
+	switches *recordingSwitchSetter
+
+	mu             sync.Mutex
+	ratesAtList    map[string]float64
+	disabledAtList map[string]struct{}
+	listed         bool
+}
+
+func (p *hostListingProbe) ListCommunities(context.Context, string, ListingPosition) CommunityListing {
+	rateCalls := p.rates.snapshot()
+	switchCalls := p.switches.snapshot()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.listed = true
+	if len(rateCalls) > 0 {
+		p.ratesAtList = rateCalls[len(rateCalls)-1]
+	}
+	if len(switchCalls) > 0 {
+		p.disabledAtList = switchCalls[len(switchCalls)-1].hosts
+	}
+	return CommunityListing{Next: ListingPosition{Sort: "Old", Page: 1}}
+}
+
+// TestReconcileSweepReparsePushesHostRatesAndSwitches: Sweep parses twice, once
+// to swap before r.mu and again under r.mu, because it may have waited behind a
+// slow sweep while the file moved on. The second parse is the one the sweep
+// converges on, so its overrides and outbound sets must be pushed before the
+// sweep lists a host: otherwise a newly added instance with requests_per_second
+// is listed at the default rate. The parses are scripted: the first lacks the
+// override and the disabled host, every later one has both.
+func TestReconcileSweepReparsePushesHostRatesAndSwitches(t *testing.T) {
+	h := newHarness(t)
+	const host = "slow.example"
+
+	rates := &recordingHostRates{}
+	switches := &recordingSwitchSetter{called: make(chan struct{}, 1)}
+	probe := &hostListingProbe{rates: rates, switches: switches}
+	rec, err := NewFollowReconciler(FollowReconcilerOptions{
+		Admin: h.admin, Path: "communities.yaml", Switches: switches, HostRates: rates, Backfill: h.backfills,
+		Lister: probe, Posts: noPostsReader{}, Budget: unlimitedBudget(t),
+		IDWalks: noIDWalks{}, IDReader: noIDReader{},
+	})
+	require.NoError(t, err)
+
+	before := &FollowList{Instances: []InstanceEntry{{Host: host}}}
+	after := &FollowList{
+		Instances:             []InstanceEntry{{Host: host, RequestsPerSecond: 0.5}},
+		OutboundDisabledHosts: map[string]struct{}{"blocked.example": {}},
+	}
+	var parses atomic.Int32
+	rec.parse = func(string) (*FollowList, error) {
+		if parses.Add(1) == 1 {
+			return before, nil
+		}
+		return after, nil
+	}
+
+	_, err = rec.Sweep(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, int32(2), parses.Load(), "Sweep parses once before r.mu and once under it")
+
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
+	require.True(t, probe.listed, "the sweep lists the instance")
+	assert.Equal(t, map[string]float64{host: 0.5}, probe.ratesAtList,
+		"the re-parse's override must be pushed before the host is listed")
+	assert.Equal(t, map[string]struct{}{"blocked.example": {}}, probe.disabledAtList,
+		"the re-parse's outbound sets must be pushed before the host is listed")
+
+	rateCalls := rates.snapshot()
+	require.NotEmpty(t, rateCalls)
+	assert.Equal(t, map[string]float64{host: 0.5}, rateCalls[len(rateCalls)-1], "the last push is the re-parse's")
 }
 
 // TestReconcileConsentRefusal: a community advertising #nobridge stays
@@ -795,7 +954,7 @@ func TestParseFollowList_RepoFile(t *testing.T) {
 		{Host: "piefed.social", SkipNSFW: true},
 		{Host: "lemmy.ca", SkipNSFW: true},
 		{Host: "sopuli.xyz", SkipNSFW: true},
-		{Host: "reddthat.com", SkipNSFW: true},
+		{Host: "reddthat.com", SkipNSFW: true, RequestsPerSecond: 1},
 	}, list.Instances)
 	assert.False(t, list.Desires("https://sh.itjust.works/c/boysjerking", "sh.itjust.works", "", false))
 	assert.False(t, list.Desires("https://sh.itjust.works/c/combatvideos", "sh.itjust.works", "", false))

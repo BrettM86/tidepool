@@ -385,6 +385,9 @@ type ClientOptions struct {
 	// included) refuse every redirect, same-authority hops included, without
 	// requesting the target. Media fetches are unaffected.
 	NoRedirects bool
+	// HostLimits holds per-host request-rate overrides shared by every client
+	// built with the same registry. Nil means no overrides.
+	HostLimits *HostLimits
 }
 
 // Client fetches ActivityPub objects with signed GETs, per-host rate
@@ -406,6 +409,7 @@ type Client struct {
 	keyCacheTTL         time.Duration
 	guard               *egressGuard
 	noRedirects         bool
+	hostLimits          *HostLimits
 	// requestBudget bounds a deduped fetch's detached lifetime (see
 	// getDedupedMode): the shared request outlives the initiating caller's
 	// context, so it needs its own upper bound.
@@ -476,6 +480,7 @@ func NewClient(opts ClientOptions) *Client {
 		keyCacheTTL:         opts.KeyCacheTTL,
 		guard:               guard,
 		noRedirects:         opts.NoRedirects,
+		hostLimits:          opts.HostLimits,
 		limiters:            make(map[string]*limiterEntry),
 		keyCache:            make(map[string]cachedKey),
 		maxKeyCacheEntries:  defaultMaxKeyCacheEntries,
@@ -1283,18 +1288,27 @@ func (mode fetchMode) pinsAuthority() bool {
 }
 
 // get performs a signed GET with retries, redirects, rate limiting, and the
-// response-size cap, returning the response body. A failure getOnce
-// attributes to the IRI's own host is wrapped as errors.HostGoneError only
-// once it is final: after the last attempt for a retryable class, at once for
-// a non-retryable one, and never when ctx itself ended the request.
+// response-size cap, returning the response body. ctx is the request budget:
+// it bounds the limiter waits and backoffs, and a sent request runs past it
+// by the time spent waiting (see sendContext). A failure getOnce attributes
+// to the IRI's own host is wrapped as errors.HostGoneError only once it is
+// final: after the last attempt for a retryable class, at once for a
+// non-retryable one, or when a later attempt's limiter wait is refused. A
+// refused wait after a remote failure returns that failure, not the refusal.
 func (c *Client) get(ctx context.Context, iri string, mode fetchMode) ([]byte, error) {
 	var lastErr error
 	var lastReason string
+	var waited time.Duration
 	for attempt := 0; attempt < c.maxAttempts; attempt++ {
 		if err := c.backoff(ctx, attempt); err != nil {
+			if lastErr != nil {
+				// A sent attempt may finish after the budget (see
+				// sendContext); its remote failure stands.
+				return nil, hostGoneVerdict(iri, lastReason, lastErr)
+			}
 			return nil, err
 		}
-		body, retryable, err := c.getOnce(ctx, iri, mode)
+		body, retryable, err := c.getAttempt(ctx, iri, mode, &waited)
 		if err == nil {
 			return body, nil
 		}
@@ -1302,20 +1316,23 @@ func (c *Client) get(ctx context.Context, iri string, mode fetchMode) ([]byte, e
 		if attributed, ok := err.(hostAttributedError); ok {
 			reason, err = attributed.reason, attributed.err
 		}
+		if lastErr != nil && stderrors.Is(err, ErrRateLimitWait) {
+			return nil, hostGoneVerdict(iri, lastReason, lastErr)
+		}
 		if !retryable {
-			return nil, hostGoneVerdict(ctx, iri, reason, err)
+			return nil, hostGoneVerdict(iri, reason, err)
 		}
 		lastErr, lastReason = err, reason
 	}
-	return nil, hostGoneVerdict(ctx, iri, lastReason, lastErr)
+	return nil, hostGoneVerdict(iri, lastReason, lastErr)
 }
 
 // hostGoneVerdict wraps err as a host-gone error for iri's host when getOnce
-// attributed it to that host (reason set) and ctx (the request budget) is
-// still live: a failure caused by the budget running out says nothing about
-// the host.
-func hostGoneVerdict(ctx context.Context, iri, reason string, err error) error {
-	if reason == "" || ctx.Err() != nil {
+// attributed it to that host (reason set). getOnce attributes nothing to a
+// request its own context ended, so a failure caused by the request budget
+// running out says nothing about the host.
+func hostGoneVerdict(iri, reason string, err error) error {
+	if reason == "" {
 		return err
 	}
 	host, _ := HostKey(iri)
@@ -1348,7 +1365,30 @@ func (e hostAttributedError) Unwrap() error { return e.err }
 // hostAttributedError. Connection and edge failures are attributed only on
 // the first hop and only when the IRI uses its scheme's default port.
 func (c *Client) getOnce(ctx context.Context, iri string, mode fetchMode) (body []byte, retryable bool, err error) {
+	var waited time.Duration
+	return c.getAttempt(ctx, iri, mode, &waited)
+}
+
+// sendContext returns the context one sent request runs on: ctx's deadline
+// (the request budget) moved later by waited, the time this fetch has spent
+// in limiter waits, capped at one request timeout. Waits on a slow host bucket
+// so cannot cut short a request once it is sent. Without a deadline it is ctx.
+func (c *Client) sendContext(ctx context.Context, waited time.Duration) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(min(waited, c.httpClient.Timeout)))
+}
+
+// getAttempt is getOnce, adding the time it spends in limiter waits to
+// *waited, the running total across get's attempts.
+func (c *Client) getAttempt(ctx context.Context, iri string, mode fetchMode, waited *time.Duration) (body []byte, retryable bool, err error) {
 	target := iri
+	// sendCtx is the current hop's request context (see sendContext).
+	sendCtx := ctx
+	cancelSend := func() {}
+	defer func() { cancelSend() }()
 	// onIRIHost reports whether every hop so far, the current one included,
 	// was on the IRI's own host.
 	onIRIHost := true
@@ -1359,7 +1399,7 @@ func (c *Client) getOnce(ctx context.Context, iri string, mode fetchMode) (body 
 		return ""
 	}
 	attribute := func(reason string, err error) error {
-		if reason == "" {
+		if reason == "" || sendCtx.Err() != nil {
 			return err
 		}
 		return hostAttributedError{reason: reason, err: err}
@@ -1374,11 +1414,15 @@ func (c *Client) getOnce(ctx context.Context, iri string, mode fetchMode) (body 
 		return err
 	}
 	for redirects := 0; ; redirects++ {
+		waitStart := time.Now()
 		if err := c.waitForHost(ctx, target); err != nil {
 			return nil, false, refusedHop(redirects, err)
 		}
+		*waited += time.Since(waitStart)
+		cancelSend()
+		sendCtx, cancelSend = c.sendContext(ctx, *waited)
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		req, err := http.NewRequestWithContext(sendCtx, http.MethodGet, target, nil)
 		if err != nil {
 			return nil, false, fmt.Errorf("ap: build GET %s: %w", target, err)
 		}
@@ -1406,7 +1450,7 @@ func (c *Client) getOnce(ctx context.Context, iri string, mode fetchMode) (body 
 				}
 			}
 			reason := ""
-			if ctx.Err() == nil && redirects == 0 && onDefaultPort(req.URL) {
+			if sendCtx.Err() == nil && redirects == 0 && onDefaultPort(req.URL) {
 				reason = attributable(connectionFailureReason(err))
 			}
 			return nil, true, attribute(reason, refusedHop(redirects, fmt.Errorf("ap: GET %s: %w", target, err)))
@@ -1677,7 +1721,14 @@ func (c *Client) waitForHost(ctx context.Context, rawURL string) error {
 	if err := c.guard.checkURL(parsed); err != nil {
 		return err
 	}
-	host := strings.ToLower(parsed.Hostname())
+	host := normalizeLimiterHost(parsed.Hostname())
+
+	if override := c.hostLimits.limiterFor(host); override != nil {
+		if err := override.Wait(ctx); err != nil {
+			return fmt.Errorf("ap: rate limit wait for %s: %w: %w", host, ErrRateLimitWait, err)
+		}
+		return nil
+	}
 
 	c.mu.Lock()
 	entry, ok := c.limiters[host]

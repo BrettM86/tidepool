@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"tidepool/internal/ap"
 	"tidepool/internal/errors"
 )
 
@@ -129,7 +130,7 @@ type LemmyListerOptions struct {
 	// Software names the software and version each host runs; the lister
 	// asks it on every read to choose the host's API.
 	Software InstanceSoftwareLookup
-	// Limiter paces every by-id request to its host.
+	// Limiter paces every request to its host, redirect hops included.
 	Limiter HostLimiter
 	// IDWalkSpacing is the least time between two by-id requests.
 	IDWalkSpacing time.Duration
@@ -163,7 +164,8 @@ type LemmyLister struct {
 	maxPostPages int
 	postLimit    int
 	software     InstanceSoftwareLookup
-	// limiter, idWalkSpacing and idWalkWait pace the by-id walk.
+	// limiter paces every request; idWalkSpacing and idWalkWait also space
+	// out the by-id walk.
 	limiter       HostLimiter
 	idWalkSpacing time.Duration
 	idWalkWait    func(ctx context.Context, d time.Duration) error
@@ -208,7 +210,7 @@ func NewLemmyLister(opts LemmyListerOptions) (*LemmyLister, error) {
 		logger = slog.Default()
 	}
 	return &LemmyLister{
-		client:        opts.Client,
+		client:        ap.PacedRedirectClient(opts.Client, opts.Limiter),
 		scheme:        opts.Scheme,
 		userAgent:     opts.UserAgent,
 		maxPages:      maxPages,
@@ -422,10 +424,6 @@ func (l *LemmyLister) readCommunityID(ctx context.Context, host string, id int64
 		return FoundCommunity{}, false, fmt.Errorf("wait out the spacing: %w", err)
 	}
 	query := url.Values{"id": {strconv.FormatInt(id, 10)}}
-	target := url.URL{Scheme: l.scheme, Host: host, Path: lemmyCommunityByIDPath, RawQuery: query.Encode()}
-	if err := l.limiter.WaitForHost(ctx, target.String()); err != nil {
-		return FoundCommunity{}, false, fmt.Errorf("wait on the host limiter: %w", err)
-	}
 	status, body, err := l.fetch(ctx, host, lemmyCommunityByIDPath, query)
 	if err != nil {
 		return FoundCommunity{}, false, err
@@ -568,10 +566,15 @@ func (l *LemmyLister) fetchBody(ctx context.Context, host, path string, query ur
 	return body, nil
 }
 
-// fetch GETs path on host with query and gives the status and the body, bounded
-// to maxListingBodyBytes because it is remote input.
+// fetch waits on the host's limiter, then GETs path on host with query and
+// gives the status and the body, bounded to maxListingBodyBytes because it is
+// remote input. Each redirect hop waits on its own host's limiter too (see
+// ap.PacedRedirectClient).
 func (l *LemmyLister) fetch(ctx context.Context, host, path string, query url.Values) (int, []byte, error) {
 	target := url.URL{Scheme: l.scheme, Host: host, Path: path, RawQuery: query.Encode()}
+	if err := l.limiter.WaitForHost(ctx, target.String()); err != nil {
+		return 0, nil, fmt.Errorf("wait on the host limiter: %w", err)
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return 0, nil, fmt.Errorf("build request: %w", err)

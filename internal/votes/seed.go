@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 
+	"tidepool/internal/ap"
 	"tidepool/internal/errors"
 )
 
@@ -49,6 +50,13 @@ type LemmySeeder struct {
 	client    *http.Client
 	userAgent string
 	logger    *slog.Logger
+	// limiter paces every request and redirect hop to its host.
+	limiter HostLimiter
+}
+
+// HostLimiter paces requests to one host.
+type HostLimiter interface {
+	WaitForHost(ctx context.Context, rawURL string) error
 }
 
 // SoftwareLookup answers a host's nodeinfo software name ("" when the host
@@ -63,8 +71,9 @@ type SoftwareLookup interface {
 // NewLemmySeeder builds a seeder. client must be an SSRF-guarded HTTP
 // client (ap.NewGuardedHTTPClient) — the API URL is derived from remote
 // objects' self-asserted AP ids. software gates seeding to Lemmy community
-// hosts and must not be nil.
-func NewLemmySeeder(store SeedStore, software SoftwareLookup, client *http.Client, userAgent string, logger *slog.Logger) (*LemmySeeder, error) {
+// hosts and must not be nil. limiter paces each request and each redirect
+// hop to its host and must not be nil.
+func NewLemmySeeder(store SeedStore, software SoftwareLookup, client *http.Client, userAgent string, logger *slog.Logger, limiter HostLimiter) (*LemmySeeder, error) {
 	if store == nil {
 		return nil, errors.NewValidationError("store", "must not be nil")
 	}
@@ -74,10 +83,16 @@ func NewLemmySeeder(store SeedStore, software SoftwareLookup, client *http.Clien
 	if client == nil {
 		return nil, errors.NewValidationError("client", "must not be nil")
 	}
+	if limiter == nil {
+		return nil, errors.NewValidationError("limiter", "must not be nil")
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &LemmySeeder{store: store, software: software, client: client, userAgent: userAgent, logger: logger}, nil
+	return &LemmySeeder{
+		store: store, software: software, client: ap.PacedRedirectClient(client, limiter),
+		userAgent: userAgent, logger: logger, limiter: limiter,
+	}, nil
 }
 
 // lemmyCounts is the counts object both Lemmy responses carry. Every level
@@ -234,10 +249,13 @@ func (s *LemmySeeder) SeedPostCounts(ctx context.Context, postAPID, communityIRI
 	return nil
 }
 
-// fetchCounts GETs apiURL and decodes the bounded JSON body into payload. A
-// non-200 that payload.isMiss accepts reports found=false and no error; every
-// other non-200 is an error.
+// fetchCounts waits on the limiter for apiURL's host, GETs apiURL and decodes
+// the bounded JSON body into payload. A non-200 that payload.isMiss accepts
+// reports found=false and no error; every other non-200 is an error.
 func (s *LemmySeeder) fetchCounts(ctx context.Context, postAPID, apiURL string, payload countsResponse) (bool, error) {
+	if err := s.limiter.WaitForHost(ctx, apiURL); err != nil {
+		return false, fmt.Errorf("votes: wait on the host limiter for %s from %s: %w", postAPID, apiURL, err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return false, fmt.Errorf("votes: build counts request for %s from %s: %w", postAPID, apiURL, err)

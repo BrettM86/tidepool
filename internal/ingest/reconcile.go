@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"regexp"
@@ -18,6 +19,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"tidepool/internal/ap"
 	"tidepool/internal/errors"
 	"tidepool/internal/identity"
 	"tidepool/internal/materialize"
@@ -87,6 +89,9 @@ type instanceEntryDoc struct {
 	Exclude       yaml.Node `yaml:"exclude"`
 	SkipNSFW      yaml.Node `yaml:"skip_nsfw"`
 	ReleaseIDWalk yaml.Node `yaml:"release_id_walk"`
+	// RequestsPerSecond is a node so a quoted string or null is refused
+	// rather than read as a number or as unset.
+	RequestsPerSecond yaml.Node `yaml:"requests_per_second"`
 }
 
 // bareHostname matches a lowercased hostname with no scheme, port or path. One
@@ -112,6 +117,8 @@ type InstanceEntry struct {
 	Exclude       []string
 	SkipNSFW      bool
 	ReleaseIDWalk bool
+	// RequestsPerSecond is the entry's outbound request-rate override; 0 is unset.
+	RequestsPerSecond float64
 }
 
 // Desires reports whether the list wants the community: an entry in Communities
@@ -139,6 +146,25 @@ func (l *FollowList) Desires(groupID, instance, preferredUsername string, sensit
 // successful parse.
 type OutboundSwitchSetter interface {
 	SetDisabledSets(hosts, communities map[string]struct{})
+}
+
+// HostRateSetter receives the host -> requests_per_second overrides from each
+// successful parse. The map is the complete set: a host missing from it loses
+// its override.
+type HostRateSetter interface {
+	SetOverrides(requestsPerSecond map[string]float64)
+}
+
+// HostRequestsPerSecond returns host -> requests_per_second for every
+// instances entry that sets it. The map is empty, never nil, when none does.
+func (l *FollowList) HostRequestsPerSecond() map[string]float64 {
+	rates := make(map[string]float64)
+	for _, instance := range l.Instances {
+		if instance.RequestsPerSecond > 0 {
+			rates[instance.Host] = instance.RequestsPerSecond
+		}
+	}
+	return rates
 }
 
 // ParseFollowList reads and validates the declarative follow list: every
@@ -273,9 +299,38 @@ func parseInstanceEntries(docs []*instanceEntryDoc) ([]InstanceEntry, error) {
 		if err != nil {
 			return nil, fmt.Errorf("instances entry %d: host %q: %w", i+1, doc.Host, err)
 		}
-		entries = append(entries, InstanceEntry{Host: doc.Host, Exclude: exclude, SkipNSFW: skipNSFW, ReleaseIDWalk: releaseIDWalk})
+		requestsPerSecond, err := parseInstanceRequestsPerSecond(doc.RequestsPerSecond)
+		if err != nil {
+			return nil, fmt.Errorf("instances entry %d: host %q: %w", i+1, doc.Host, err)
+		}
+		entries = append(entries, InstanceEntry{
+			Host: doc.Host, Exclude: exclude, SkipNSFW: skipNSFW, ReleaseIDWalk: releaseIDWalk,
+			RequestsPerSecond: requestsPerSecond,
+		})
 	}
 	return entries, nil
+}
+
+// parseInstanceRequestsPerSecond reads an instance entry's requests_per_second.
+// A missing key is 0 (unset). Otherwise it must be a YAML number from
+// ap.MinimumPerHostRPS to ap.DefaultPerHostRPS: the override only ever slows a
+// host down, and a quoted string, null or other non-number is an error rather
+// than a guess.
+func parseInstanceRequestsPerSecond(node yaml.Node) (float64, error) {
+	if node.Kind == 0 {
+		return 0, nil
+	}
+	if node.Kind != yaml.ScalarNode || (node.ShortTag() != "!!int" && node.ShortTag() != "!!float") {
+		return 0, fmt.Errorf("requests_per_second must be a number")
+	}
+	var value float64
+	if err := node.Decode(&value); err != nil {
+		return 0, fmt.Errorf("requests_per_second: %w", err)
+	}
+	if math.IsNaN(value) || value < ap.MinimumPerHostRPS || value > ap.DefaultPerHostRPS {
+		return 0, fmt.Errorf("requests_per_second must be from %g to %d", ap.MinimumPerHostRPS, ap.DefaultPerHostRPS)
+	}
+	return value, nil
 }
 
 // parseInstanceSwitch reads the boolean switch key of one instance entry, such
@@ -457,6 +512,9 @@ type FollowReconcilerOptions struct {
 	Logger   *slog.Logger
 	// Switches receives the outbound sets from each parse. Nil means no swap.
 	Switches OutboundSwitchSetter
+	// HostRates receives the per-host request-rate overrides from each parse.
+	// Nil means no push.
+	HostRates HostRateSetter
 	// Backfill retries unfinished backfills. Required, because a reconciler
 	// without it would leave them unfinished for good with no sign of it.
 	Backfill BackfillRetrier
@@ -490,18 +548,23 @@ type FollowReconciler struct {
 	parse func(path string) (*FollowList, error)
 	// switches receives the outbound sets. Nil means no swap.
 	switches OutboundSwitchSetter
-	backfill BackfillRetrier
-	lister   CommunityLister
-	posts    RecentPostReader
-	budget   *identity.PLCWriteBudget
-	idWalks  store.InstanceIDWalks
-	idReader CommunityIDReader
-	now      func() time.Time
+	// hostRates receives the per-host request-rate overrides. Nil means no push.
+	hostRates HostRateSetter
+	backfill  BackfillRetrier
+	lister    CommunityLister
+	posts     RecentPostReader
+	budget    *identity.PLCWriteBudget
+	idWalks   store.InstanceIDWalks
+	idReader  CommunityIDReader
+	now       func() time.Time
 	// swapMu makes each parse-and-swap one step, so a sweep holding an older
 	// parse cannot overwrite the sets from a newer one. It is held only for the
 	// file read and the swap, and is separate from mu so that a swap does not
 	// wait behind a slow sweep.
 	swapMu sync.Mutex
+	// lastHostRates is the override set last pushed to hostRates, so a change
+	// is logged once rather than on every sweep. Guarded by swapMu.
+	lastHostRates map[string]float64
 	// mu serializes sweeps: the ticker and POST /admin/communities/reconcile
 	// could otherwise both snapshot a community as absent and subscribe it
 	// twice — duplicate Follows are merely noisy, but the racing
@@ -583,6 +646,7 @@ func NewFollowReconciler(opts FollowReconcilerOptions) (*FollowReconciler, error
 		logger:     logger,
 		parse:      ParseFollowList,
 		switches:   opts.Switches,
+		hostRates:  opts.HostRates,
 		backfill:   opts.Backfill,
 		lister:     opts.Lister,
 		posts:      opts.Posts,
@@ -636,25 +700,53 @@ func (r *FollowReconciler) Run(ctx context.Context) {
 	}
 }
 
-// parseAndSwap reads the follow list and installs its outbound sets. A parse
-// failure swaps nothing, so the last good sets stay on.
+// parseAndSwap reads the follow list and installs its outbound sets and
+// per-host request-rate overrides. A parse failure swaps nothing, so the last
+// good sets stay on.
 func (r *FollowReconciler) parseAndSwap() error {
+	_, err := r.parseAndSwapList()
+	return err
+}
+
+// parseAndSwapList is parseAndSwap returning the parsed list. A change to the
+// override set is logged at Info.
+func (r *FollowReconciler) parseAndSwapList() (*FollowList, error) {
 	r.swapMu.Lock()
 	defer r.swapMu.Unlock()
 	list, err := r.parse(r.path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if r.switches != nil {
 		r.switches.SetDisabledSets(list.OutboundDisabledHosts, list.OutboundDisabledCommunities)
 	}
-	return nil
+	if r.hostRates != nil {
+		rates := list.HostRequestsPerSecond()
+		r.hostRates.SetOverrides(rates)
+		if !maps.Equal(rates, r.lastHostRates) {
+			r.logger.Info("follow list: per-host request-rate overrides set",
+				"overrides", HostRatesForLog(rates))
+		}
+		r.lastHostRates = rates
+	}
+	return list, nil
+}
+
+// HostRatesForLog renders host -> requests_per_second as sorted "host=rate"
+// strings for a log line.
+func HostRatesForLog(rates map[string]float64) []string {
+	out := make([]string, 0, len(rates))
+	for _, host := range slices.Sorted(maps.Keys(rates)) {
+		out = append(out, fmt.Sprintf("%s=%g", host, rates[host]))
+	}
+	return out
 }
 
 // Sweep runs one reconcile pass. Exported so tests and the admin trigger
 // (POST /admin/communities/reconcile) can drive one synchronously, like
-// FollowRetrier.Sweep. The outbound sets are swapped first, before mu, so a
-// kill switch applies at once even behind a slow sweep. A parse or list
+// FollowRetrier.Sweep. The outbound sets and request-rate overrides are
+// swapped first, before mu, so a kill switch applies at once even behind a
+// slow sweep, and again from the re-parse under mu. A parse or list
 // failure aborts the pass with no subscription changes (a broken file must
 // never read as "unfollow everything"); the outbound sets may already be
 // applied. Per-community subscribe/unsubscribe failures are recorded in the
@@ -686,8 +778,11 @@ func (r *FollowReconciler) Sweep(ctx context.Context) (SweepResult, error) {
 	ctx = withSweepMint(ctx)
 
 	// Parsed again: this sweep may have waited behind a slow one, and it must
-	// converge on the file as it stands now.
-	list, err := r.parse(r.path)
+	// converge on the file as it stands now. The re-parse swaps too, so the
+	// hosts it lists and walks go out under its outbound sets and request-rate
+	// overrides. Each parse-and-swap is one step under swapMu, so an older parse
+	// still cannot overwrite a newer one.
+	list, err := r.parseAndSwapList()
 	if err != nil {
 		return result, err
 	}

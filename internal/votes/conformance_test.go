@@ -300,7 +300,7 @@ func piefedVotesSeedFriendlyID(t *testing.T) {
 	bridgeSubject(t, objects, friendlyID, piefedPostRKey)
 
 	transport := &recordingTransport{}
-	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"), &http.Client{Transport: transport}, "tidepool-test/0", nil)
+	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"), &http.Client{Transport: transport}, "tidepool-test/0", nil, permitAllHosts{})
 	require.NoError(t, err)
 
 	require.NoError(t, seeder.SeedPostCounts(context.Background(), friendlyID, piefedGroupID))
@@ -427,7 +427,7 @@ func mbinVotesSeedMbinID(t *testing.T) {
 	bridgeSubject(t, objects, mbinEntry, mbinEntryRKey)
 
 	transport := &recordingTransport{}
-	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"), &http.Client{Transport: transport}, "tidepool-test/0", nil)
+	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"), &http.Client{Transport: transport}, "tidepool-test/0", nil, permitAllHosts{})
 	require.NoError(t, err)
 
 	// Both checks run whatever the other says: recordingTransport fails every
@@ -639,7 +639,7 @@ func buildSeedGateRig(t *testing.T, database *sql.DB, agg *Aggregator, objects s
 	require.NoError(t, err)
 	cache, err := nodeinfo.NewCache(nodeinfo.CacheOptions{Fetcher: fetcher, Store: store.NewInstances(database)})
 	require.NoError(t, err)
-	rig.seeder, err = NewLemmySeeder(agg, cache, &http.Client{Transport: rig.transport}, "tidepool-test/0", slog.New(rig.logs))
+	rig.seeder, err = NewLemmySeeder(agg, cache, &http.Client{Transport: rig.transport}, "tidepool-test/0", slog.New(rig.logs), permitAllHosts{})
 	require.NoError(t, err)
 	return rig
 }

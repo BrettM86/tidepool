@@ -446,6 +446,13 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// The per-host request-rate overrides from the follow list, applied before
+	// any client is built so the first request to an overridden host is paced.
+	// The reconciler pushes each later parse's set. A bad file fails startup.
+	hostLimits, err := newHostLimits(cfg, logger)
+	if err != nil {
+		return err
+	}
 	apClient := ap.NewClient(ap.ClientOptions{
 		UserAgent:           cfg.UserAgent,
 		UserOriginUserAgent: cfg.UserOriginUserAgent,
@@ -455,6 +462,7 @@ func run(logger *slog.Logger) error {
 		// JSON-object cap keeps its own (smaller) default.
 		MaxMediaBytes:         max(cfg.MaxMediaDownloadBytes, cfg.MaxBlobBytes),
 		AllowPrivateAddresses: cfg.AllowPrivateAddresses,
+		HostLimits:            hostLimits,
 	})
 
 	// The boot canary for BRIDGE_KEK: the rotation key is sealed under the KEK
@@ -635,6 +643,7 @@ func run(logger *slog.Logger) error {
 		MaxAttempts:           1,
 		NoRedirects:           true,
 		AllowPrivateAddresses: cfg.AllowPrivateAddresses,
+		HostLimits:            hostLimits,
 	})
 	// The voter host's nodeinfo software name (the stored row, or a discovery
 	// when none is stored or it is stale) gates community-vouched votes
@@ -688,7 +697,7 @@ func run(logger *slog.Logger) error {
 			return err
 		}
 		lemmySeeder, err := votes.NewLemmySeeder(voteAggregator, seedSoftware,
-			ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second), cfg.UserAgent, logger)
+			ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second), cfg.UserAgent, logger, apClient)
 		if err != nil {
 			return err
 		}
@@ -877,8 +886,8 @@ func run(logger *slog.Logger) error {
 	// Declarative follow list (FOLLOW_LIST_PATH): converge subscriptions to
 	// the repo-committed YAML on startup and every FOLLOW_LIST_INTERVAL. The
 	// reconciler goroutine only ever logs — a file that breaks AFTER startup
-	// skips sweeps and keeps the last good switches rather than unfollowing
-	// anything.
+	// skips sweeps and keeps the last good switches and request-rate overrides
+	// rather than unfollowing anything.
 	if cfg.FollowListPath != "" {
 		// The lister picks each host's API (Lemmy v3 or v4, PieFed alpha,
 		// Mbin) from its stored nodeinfo software name and version. It has
@@ -904,17 +913,18 @@ func run(logger *slog.Logger) error {
 			return err
 		}
 		reconciler, err := ingest.NewFollowReconciler(ingest.FollowReconcilerOptions{
-			Admin:    admin,
-			Path:     cfg.FollowListPath,
-			Interval: cfg.FollowListInterval,
-			Logger:   logger,
-			Switches: outboundSwitches,
-			Backfill: backfill,
-			Lister:   lister,
-			Posts:    lister,
-			Budget:   plcWriteBudget,
-			IDWalks:  store.NewInstanceIDWalks(database),
-			IDReader: lister,
+			Admin:     admin,
+			Path:      cfg.FollowListPath,
+			Interval:  cfg.FollowListInterval,
+			Logger:    logger,
+			Switches:  outboundSwitches,
+			HostRates: hostLimits,
+			Backfill:  backfill,
+			Lister:    lister,
+			Posts:     lister,
+			Budget:    plcWriteBudget,
+			IDWalks:   store.NewInstanceIDWalks(database),
+			IDReader:  lister,
 		})
 		if err != nil {
 			return err
@@ -1208,6 +1218,26 @@ func newOutboundSwitches(cfg *config.Config, logger *slog.Logger) (*outbound.Con
 	}
 	switches.SetDisabledSets(list.OutboundDisabledHosts, list.OutboundDisabledCommunities)
 	return switches, nil
+}
+
+// newHostLimits builds the per-host request-rate registry and applies the
+// follow list's requests_per_second overrides once at boot. With no follow
+// list the registry is empty; a file that fails to parse is an error.
+func newHostLimits(cfg *config.Config, logger *slog.Logger) (*ap.HostLimits, error) {
+	limits := ap.NewHostLimits()
+	if cfg.FollowListPath == "" {
+		return limits, nil
+	}
+	list, err := ingest.ParseFollowList(cfg.FollowListPath)
+	if err != nil {
+		return nil, err
+	}
+	rates := list.HostRequestsPerSecond()
+	limits.SetOverrides(rates)
+	if len(rates) > 0 {
+		logger.Info("per-host request-rate overrides applied", "overrides", ingest.HostRatesForLog(rates))
+	}
+	return limits, nil
 }
 
 // runDeferredBackfillRetries sweeps the deferred backfill items once at

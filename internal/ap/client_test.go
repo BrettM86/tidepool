@@ -1880,6 +1880,30 @@ func TestFetchObject_CallerSideFailuresAreNotHostGone(t *testing.T) {
 			},
 		},
 		{
+			name: "overridden host's shared limiter wait failing on the caller deadline",
+			run: func(t *testing.T) error {
+				limits := NewHostLimits()
+				limits.SetOverrides(map[string]float64{"x.example": 0.001})
+				transport := &scriptedTransport{handler: noteResponse}
+				client := newTestClient(t, ClientOptions{
+					HTTPClient:   &http.Client{Transport: transport},
+					PerHostRPS:   1000,
+					PerHostBurst: 10,
+					HostLimits:   limits,
+				})
+				_, err := client.FetchObject(context.Background(), "https://x.example/post/0")
+				require.NoError(t, err, "the first fetch spends the override's only token")
+
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				defer cancel()
+				_, err = client.FetchObject(ctx, "https://x.example/post/1")
+				assert.ErrorIs(t, err, ErrRateLimitWait, "the override's limiter refuses the second fetch")
+				assert.Equal(t, []string{"https://x.example/post/0"}, transport.seen(),
+					"the second fetch must fail in the limiter wait, before any request")
+				return err
+			},
+		},
+		{
 			name: "caller context canceled",
 			run: func(t *testing.T) error {
 				transport := &scriptedTransport{handler: noteResponse}
@@ -2485,4 +2509,114 @@ func TestWaitForHost_SharesTheFetchTokenPool(t *testing.T) {
 		err := client.WaitForHost(ctx, "https://x.example/api/v3/community?id=1")
 		assert.ErrorIs(t, err, ErrRateLimitWait)
 	})
+}
+
+// TestFetchObject_OverrideWaitsDoNotCutASentAttempt: on an overridden host
+// paced at 2 rps, the waits between attempts eat most of the detached request
+// budget. Once an attempt is sent it still gets its full per-attempt time, so
+// a blackholed host whose every connect times out ends host gone, not cut
+// short by the budget and classified as a local failure. The transport
+// stands in for the dialer's own connect timeout (200ms).
+func TestFetchObject_OverrideWaitsDoNotCutASentAttempt(t *testing.T) {
+	limits := NewHostLimits()
+	limits.SetOverrides(map[string]float64{"x.example": 2})
+	transport := &scriptedTransport{handler: func(req *http.Request) (*http.Response, error) {
+		timer := time.NewTimer(200 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-req.Context().Done():
+		}
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	}}
+	client := newTestClient(t, ClientOptions{
+		HTTPClient:     &http.Client{Transport: transport, Timeout: time.Second},
+		MaxAttempts:    3,
+		RetryBaseDelay: time.Millisecond,
+		PerHostRPS:     1000,
+		PerHostBurst:   10,
+		HostLimits:     limits,
+	})
+	// Attempts are sent at about 0, 500 and 1000ms (the 2 rps pace) and each
+	// connect fails 200ms later. The budget admits the third attempt's wait
+	// but ends during its connect.
+	client.requestBudget = 1100 * time.Millisecond
+
+	_, err := client.FetchObject(context.Background(), "http://x.example/post/1")
+	require.Error(t, err)
+	assert.Len(t, transport.seen(), 3, "all three attempts must have been sent")
+	assert.NotErrorIs(t, err, ErrRateLimitWait, "no limiter wait was refused")
+	require.True(t, errors.IsHostGone(err), "errors.IsHostGone(%v)", err)
+	reason, _ := errors.HostGoneReason(err)
+	assert.Equal(t, errors.HostGoneReasonConnectTimeout, reason, "errors.HostGoneReason(%v)", err)
+}
+
+// TestFetchObject_BudgetEndedDuringASentAttemptKeepsTheRemoteError: on an
+// overridden host paced at 2 rps whose only token is already spent, the first
+// attempt waits about 500ms and is sent inside the request budget; its
+// connect times out 300ms later, past the budget. The retry's backoff then
+// sees the spent budget, and the fetch reports the host's connect timeout as
+// host gone, not the budget's own context error.
+func TestFetchObject_BudgetEndedDuringASentAttemptKeepsTheRemoteError(t *testing.T) {
+	limits := NewHostLimits()
+	limits.SetOverrides(map[string]float64{"x.example": 2})
+	transport := &scriptedTransport{handler: func(req *http.Request) (*http.Response, error) {
+		timer := time.NewTimer(300 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-req.Context().Done():
+		}
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	}}
+	client := newTestClient(t, ClientOptions{
+		HTTPClient:     &http.Client{Transport: transport, Timeout: time.Second},
+		MaxAttempts:    2,
+		RetryBaseDelay: time.Millisecond,
+		PerHostRPS:     1000,
+		PerHostBurst:   10,
+		HostLimits:     limits,
+	})
+	// Spend the override's only token so the first attempt waits about 500ms:
+	// admitted by the 650ms budget, sent, and failed at about 800ms.
+	require.NoError(t, client.WaitForHost(context.Background(), "http://x.example/"))
+	client.requestBudget = 650 * time.Millisecond
+
+	_, err := client.FetchObject(context.Background(), "http://x.example/post/1")
+	require.Error(t, err)
+	assert.Len(t, transport.seen(), 1, "only the first attempt is sent")
+	assert.NotErrorIs(t, err, ErrRateLimitWait, "no limiter wait was refused")
+	require.True(t, errors.IsHostGone(err), "errors.IsHostGone(%v)", err)
+	reason, _ := errors.HostGoneReason(err)
+	assert.Equal(t, errors.HostGoneReasonConnectTimeout, reason, "errors.HostGoneReason(%v)", err)
+}
+
+// TestFetchObject_RefusedRetryWaitKeepsTheRemoteError: the first attempt gets
+// a retryable 503 and spends the override's only token; the retry's limiter
+// wait is refused (the next token is far past the request budget). The fetch
+// reports the host's 503, not our own limiter's refusal.
+func TestFetchObject_RefusedRetryWaitKeepsTheRemoteError(t *testing.T) {
+	limits := NewHostLimits()
+	limits.SetOverrides(map[string]float64{"x.example": 0.001})
+	transport := &scriptedTransport{handler: func(*http.Request) (*http.Response, error) {
+		return scriptedResponse(http.StatusServiceUnavailable, ""), nil
+	}}
+	client := newTestClient(t, ClientOptions{
+		HTTPClient:     &http.Client{Transport: transport},
+		MaxAttempts:    2,
+		RetryBaseDelay: time.Millisecond,
+		PerHostRPS:     1000,
+		PerHostBurst:   10,
+		HostLimits:     limits,
+	})
+
+	_, err := client.FetchObject(context.Background(), "https://x.example/post/1")
+	require.Error(t, err)
+	assert.Equal(t, []string{"https://x.example/post/1"}, transport.seen(),
+		"the retry must be refused in the limiter wait, before any request")
+	assert.NotErrorIs(t, err, ErrRateLimitWait, "the refused retry wait must not replace the remote error")
+	var httpErr HTTPError
+	require.ErrorAs(t, err, &httpErr, "the first attempt's 503 is the result")
+	assert.Equal(t, http.StatusServiceUnavailable, httpErr.StatusCode)
+	assert.False(t, errors.IsHostGone(err), "a 503 is not host gone: %v", err)
 }

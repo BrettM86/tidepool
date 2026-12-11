@@ -97,7 +97,7 @@ second response is an empty truncated reply, which tells the client to retry
 over TCP, and the rest are dropped. TCP is not limited. There is no
 aggregate cap, by decision. A large shared resolver sends many clients'
 lookups from one prefix. At the old default of 20, a Coves handle sweep
-through OVH's resolver lost 16 to 75 responses a second, and handles that
+through a hosting provider's shared resolver lost 16 to 75 responses a second, and handles that
 resolved fine afterwards came back unverified.
 
 ### Old-format handles
@@ -130,7 +130,7 @@ rename, and on a rollback that changed PLC.
 
 `internal/handlemigration`. `POST /admin/handles/migrate` starts a run and
 `GET /admin/handles/migrate` reports progress (see the
-[admin API](docs/ADMIN_API.md)).
+[admin API](ADMIN_API.md)).
 
 For each actor the job:
 

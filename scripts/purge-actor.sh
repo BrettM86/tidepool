@@ -6,7 +6,7 @@
 # persona, so it is the only server that can send Delete{Person,
 # removeData:true} for one. The automatic paths (the user's own deleteRemote
 # opt-out, a confirmed account deletion) never fire for a spammer, so an
-# operator needs this. DEPLOY.md §3 has the runbook.
+# operator needs this. docs/DEPLOY.md §3 has the runbook.
 #
 # Runs ON the production host (ssh in first): it reads ADMIN_TOKEN from
 # $COMPOSE_DIR/.env and talks to the loopback admin port. The token is never

@@ -115,7 +115,7 @@ Actor purge:
 - The Deletes and Undos are outbound deliveries, sent by the outbound workers.
 - Community actors cannot be purged here.
 - Wrapper script: `scripts/purge-actor.sh <did> [--execute]`, dry run by
-  default. Runbook: [DEPLOY.md](../DEPLOY.md) §3.
+  default. Runbook: [DEPLOY.md](DEPLOY.md) §3.
 
 `POST /admin/dns/reconcile`, `POST /admin/inbox/replay-bans`,
 `POST /admin/moderation/backfill-removal-withholds`,
@@ -137,7 +137,7 @@ Pending handle reservations survive failed PLC updates. A run interrupted by
 shutdown resumes in its original mode at the next boot. The pace is
 `PLC_WRITES_PER_MINUTE`, shared with DID mints, unless
 `PLC_UPDATES_PER_MINUTE` is set, which gives updates a separate budget; see
-[HANDLE_SCHEME.md](../HANDLE_SCHEME.md).
+[HANDLE_SCHEME.md](HANDLE_SCHEME.md).
 
 ### Outbound delivery and admissions
 

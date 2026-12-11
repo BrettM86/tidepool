@@ -14,8 +14,8 @@ exist, [Not implemented](#6-not-implemented) says so. Claims cite the file and
 symbol they come from; if you change the code, change the citation.
 
 Related: [`SELF_HOSTED_RELAY.md`](SELF_HOSTED_RELAY.md) (relay and Jetstream
-ingest), [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) (every config
-variable), [`docs/ADMIN_API.md`](docs/ADMIN_API.md) (every admin route).
+ingest), [`CONFIGURATION.md`](CONFIGURATION.md) (every config
+variable), [`ADMIN_API.md`](ADMIN_API.md) (every admin route).
 
 ---
 
@@ -214,7 +214,7 @@ Two caveats:
 ## 3. The admin surface at incident time
 
 The full route table with request bodies is in
-[docs/ADMIN_API.md](docs/ADMIN_API.md). Every route requires
+[ADMIN_API.md](ADMIN_API.md). Every route requires
 `Authorization: Bearer $ADMIN_TOKEN` (`Admin.Routes` in
 `internal/ingest/follow.go`, `Admin.Routes` in `internal/accept/admin.go`).
 Production publishes `127.0.0.1:8091` on the host, so run admin calls there.
@@ -1037,9 +1037,8 @@ What is at risk, most irreplaceable first:
 thumbs) live. `postgres`, the default, keeps them in `blobs.bytes`. `s3`
 writes new bytes to an S3 bucket and keeps one `blobs` row per blob with
 `bytes` NULL. Rows that still hold bytes are served from Postgres until
-`tidepool migrate-blobs` copies them. The design is
-`docs/PRD_BLOB_OBJECT_STORAGE.md`, the variables are in
-`docs/CONFIGURATION.md`.
+`tidepool migrate-blobs` copies them. The configuration variables are in
+[`CONFIGURATION.md`](CONFIGURATION.md).
 
 ⚠️ **There is no rollback to postgres mode after the first s3-mode write.**
 Postgres mode refuses to start while any row has NULL `bytes`
@@ -1052,26 +1051,18 @@ startup sends one HEAD for the bucket and exits if the bucket is unreachable
 or the credentials are wrong. While the process runs, a bucket outage parks
 inbox events and fails backfill items and profile refreshes for retry, so no
 post or profile is bridged without its images. Avoid restarting or
-recreating `tidepool` while OVH object storage is down.
+recreating `tidepool` while your object storage provider is down.
 
 #### Prerequisites
 
-1. A new bucket in the OVH US account, region `us-west-or` (endpoint
-   `https://s3.us-west-or.io.cloud.ovh.us`). Not the Coves PDS bucket, and
-   not the backups bucket, which expires objects.
+1. A dedicated S3-compatible bucket (e.g., endpoint `https://s3.example.com`).
+   Do not share the Coves PDS bucket or a backups bucket with lifecycle expiry.
 2. Versioning **disabled** and **no Object Lock**. With versioning on, a
    delete only adds a delete marker and the bytes stay, so operator
-   `delete-bytes` would not remove them. Check in the OVH control panel, or
-   with the OVHcloud CLI:
-
-   ```sh
-   ovhcloud cloud storage object bucket get <REGION>_<BUCKET> --cloud-project <PROJECT_ID>
-   # expect: versioning DISABLED and objectLock DISABLED
-   ```
-
-3. A dedicated S3 user in the project for Tidepool. OVH's built-in roles
-   cover the whole project, which also holds the Coves PDS bucket, so give it
-   a policy limited to this bucket, with no policy or ACL rights:
+   `delete-bytes` would not remove them. Verify versioning and Object Lock are
+   disabled in your provider's control panel or CLI.
+3. A dedicated S3 user/credential scoped to this bucket only, with no policy or
+   ACL rights:
 
    ```json
    {
@@ -1098,13 +1089,12 @@ recreating `tidepool` while OVH object storage is down.
    answer 403:
 
    ```sh
-   curl -s -o /dev/null -w '%{http_code}\n' https://<BUCKET>.s3.us-west-or.io.cloud.ovh.us/
-   curl -s -o /dev/null -w '%{http_code}\n' https://<BUCKET>.s3.us-west-or.io.cloud.ovh.us/blobs/<DID>/<CID>
+   curl -s -o /dev/null -w '%{http_code}\n' https://<BUCKET>.<S3_ENDPOINT_HOST>/
+   curl -s -o /dev/null -w '%{http_code}\n' https://<BUCKET>.<S3_ENDPOINT_HOST>/blobs/<DID>/<CID>
    ```
 
-   Path-style anonymous requests answer 400 InvalidRequest on OVH; that is
-   not a pass. Repeat the second one, in the same virtual-host form, against
-   a real object key after the switch and expect 403.
+   Repeat the second check against a real object key after the switch and
+   expect 403.
 
 Keep the access key and secret only in `/opt/tidepool/.env` and its offsite
 copy. Never commit them; this repo is mirrored publicly.
@@ -1124,8 +1114,8 @@ except for the short `VACUUM FULL` in step 7.
 
    ```sh
    BLOB_STORE=s3
-   BLOB_S3_ENDPOINT=https://s3.us-west-or.io.cloud.ovh.us
-   BLOB_S3_REGION=us-west-or
+   BLOB_S3_ENDPOINT=https://s3.example.com
+   BLOB_S3_REGION=<REGION>
    BLOB_S3_BUCKET=<BUCKET>
    BLOB_S3_ACCESS_KEY_ID=<ACCESS_KEY_ID>
    BLOB_S3_SECRET_ACCESS_KEY=<SECRET_ACCESS_KEY>
@@ -1141,7 +1131,7 @@ except for the short `VACUUM FULL` in step 7.
 
 4. **Verify:**
    - The startup log has
-     `msg="blob store" mode=s3 endpoint=s3.us-west-or.io.cloud.ovh.us bucket=<BUCKET>`
+     `msg="blob store" mode=s3 endpoint=<S3_ENDPOINT_HOST> bucket=<BUCKET>`
      and no `blob store: s3 bucket check` error:
 
      ```sh
@@ -1238,7 +1228,7 @@ objects, and the bucket keeps no deleted versions.
   database, and the bytes of anything withheld but not deleted at the dump
   are servable again until withheld. Find them in the admin API log lines
   since the dump time. The admin API answers on the host-local
-  `localhost:8091` without going through Caddy (see `docs/ADMIN_API.md`,
+  `localhost:8091` without going through Caddy (see `ADMIN_API.md`,
   "Blob withholds"), so they can be re-applied before `tdpl.io` traffic
   reaches the restored bridge.
 
@@ -1279,14 +1269,21 @@ does other work.
 
 ## 7. Support matrix
 
-| Peer | Status | Notes |
+Tidepool has unit conformance suites and Docker Compose e2e lanes for five
+threadiverse peers:
+
+| Peer | E2E lane | Summary |
 |---|---|---|
-| **Lemmy 0.19.20** | Targeted. The strictness ceiling and the only peer the e2e suite runs against | Pinned as `ARG LEMMY_VERSION=0.19.20` in `e2e/lemmy/Dockerfile`; `make e2e` builds and tests against it |
-| **Mbin** | Best-effort, lightly tested | No harness instance. Hand-built fixtures cover link posts and backfill only (`internal/ap/vocab_mbin_test.go`, `internal/ingest/backfill_mbin_test.go`) |
-| **PieFed** | Best-effort, untested | No harness instance and no captured post, comment or vote fixture. Its votes are expected to arrive from anonymous per-user actors, which works for tallies but gives no per-voter identity |
-| **Pylova** | Expected to work, untested | No harness instance and no fixtures |
-| **Lemmy 1.0-beta** | Tracked, not targeted | Vote `FederationMode`, inbox collapsing and `NoteWrapper` all change behaviour we depend on. No harness coverage |
-| **Mastodon** | Incidental | The `security/v1` context is published so its parser accepts our `publicKey`, and its hosts appear in production handle subdomains. Not a target; not tested |
+| **Lemmy 0.19.20** | Default (`make e2e`) | Full inbound and outbound coverage (outbound votes and author deletes unit-tested) |
+| **Lemmy 1.0.0-beta.3** | On demand (`PEER=lemmy10 make e2e`) | Comments, votes, users, and moderation tested; open gaps on private communities, `#nobridge` in group descriptions, and post flairs |
+| **PieFed 1.8.8** | On demand (`PEER=piefed make e2e`) | Posts, comments, votes (`community_vouched`), users, moderation, and outbound tested; open gap on null-author backfill |
+| **PyLova 0.3.0** | On demand (`PEER=pylova make e2e`) | Comments, votes, users, moderation, and outbound tested; posts unit-tested |
+| **Mbin 1.11.0** | On demand, https (`PEER=mbin make e2e`) | Magazine listing, relayed `Announce`s, and outbound tested; local Person-signed bare activities dropped pending Q1 |
+| **Mastodon** | None | Incidental (`security/v1` context published); not a target and not tested |
+
+See [`PEER_SUPPORT.md`](PEER_SUPPORT.md) for the authoritative
+cell-by-cell conformance matrix, open gap IDs, and platform quirks, and
+[`E2E.md`](E2E.md) for how each lane runs.
 
 ---
 

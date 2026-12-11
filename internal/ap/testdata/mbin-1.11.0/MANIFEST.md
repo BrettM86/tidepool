@@ -1,6 +1,6 @@
 # Mbin 1.11.0 fixtures
 
-Upstream: `~/Code/mbin` at tag v1.11.0, commit `134dae3`. Files marked `snapshot <name>` are copies (decision Q7) of `tests/Unit/ActivityPub/Outbox/JsonSnapshots/<name>__1.json`, which record what Mbin SENDS; every other file is hand-derived from the code cited, never fetched live.
+Upstream: Mbin at tag v1.11.0, commit `134dae3`. Files marked `snapshot <name>` are copies (decision Q7) of `tests/Unit/ActivityPub/Outbox/JsonSnapshots/<name>__1.json`, which record what Mbin SENDS; every other file is hand-derived from the code cited, never fetched live.
 
 Rewrite rule applied to every snapshot copy:
 

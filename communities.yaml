@@ -18,7 +18,8 @@
 #   - established moderation (named mod team, posted rules)
 #   - not NSFW-primary (individually listed communities only; an instances
 #     entry follows every local community unless it sets skip_nsfw)
-# Request additions or removals via GitHub issue; each entry should carry a
+# Request additions or removals via Tangled issue
+# (https://tangled.org/bretton.dev/tidepool/issues); each entry should carry a
 # comment linking its rationale.
 #
 # Entry format: "!name@host" or the community's AP URL ("https://host/c/name").
@@ -49,7 +50,7 @@
 #     ("https://lemmy.world/c/comicstrips"), matched exactly
 # A matching delivery is parked, not dropped, and resumes when the entry is
 # removed. A file that breaks after a good boot keeps the last good sets.
-# See DEPLOY.md.
+# See docs/DEPLOY.md.
 communities:
   - "!comicstrips@lemmy.world"   # seed set, 2026-07: small, active, cross-checks lemmy.world
   - "!selfhosted@lemmy.world"    # seed set, 2026-07

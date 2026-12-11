@@ -1,6 +1,6 @@
 # PieFed 1.8.8 fixtures
 
-Upstream: `~/Code/piefed` at tag v1.8.8, commit `c30e4e5`. Every file below is built by hand from the serializer code cited, never fetched live. Hosts are `piefed.test` (the PieFed instance), `fixtures.test` (link and image targets), `other.piefed.test` (a second PieFed instance, the reporter's in `in_announce_flag_page.json`) and `bridge.test` (the Tidepool bridge, as follower in `in_accept_follow.json`). Keys are placeholders; the harness swaps in local keys. `@context` is the two-entry list `default_context()` returns with `FULL_AP_CONTEXT` unset (`app/activitypub/signature.py:617-621`, `config.py:37`). Timestamps follow `ap_datetime` (`app/utils.py:1892-1893`: `isoformat() + '+00:00'`).
+Upstream: PieFed at tag v1.8.8, commit `c30e4e5`. Every file below is built by hand from the serializer code cited, never fetched live. Hosts are `piefed.test` (the PieFed instance), `fixtures.test` (link and image targets), `other.piefed.test` (a second PieFed instance, the reporter's in `in_announce_flag_page.json`) and `bridge.test` (the Tidepool bridge, as follower in `in_accept_follow.json`). Keys are placeholders; the harness swaps in local keys. `@context` is the two-entry list `default_context()` returns with `FULL_AP_CONTEXT` unset (`app/activitypub/signature.py:617-621`, `config.py:37`). Timestamps follow `ap_datetime` (`app/utils.py:1892-1893`: `isoformat() + '+00:00'`).
 
 | file | upstream file:line | derivation |
 |---|---|---|

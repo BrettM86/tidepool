@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # pg-restore-drill.sh — prove a dump restores, into a THROWAWAY container.
 #
-# An unverified backup is a claim, not a capability (DEPLOY.md). This drill
+# An unverified backup is a claim, not a capability (docs/DEPLOY.md). This drill
 # restores the newest dump (or $1) into a scratch postgres:16 container,
 # checks the schema version and the irreplaceable tables, prints the
 # inventory, and tears the container down. It never touches the production
@@ -15,7 +15,7 @@
 # The drill validates DATA PRESENCE, not KEK correctness: it proves the sealed
 # columns hold bytes (present, and not zero-length), never that those bytes
 # open. Opening them requires BRIDGE_KEK, which a restore drill must not need
-# to read. DEPLOY.md's runbook pairs this drill with the boot canary for the
+# to read. docs/DEPLOY.md's runbook pairs this drill with the boot canary for the
 # full proof.
 #
 # Usage: pg-restore-drill.sh [path-to-dump]   (defaults to newest in backups/)
@@ -114,7 +114,7 @@ else
     echo "WARNING: no migrations found at ${MIGRATIONS_DIR} — cannot tell a stale dump from a current one; falling back to the any-nonzero check" >&2
 fi
 
-echo "irreplaceable-table inventory (see DEPLOY.md for what each loses):"
+echo "irreplaceable-table inventory (see docs/DEPLOY.md for what each loses):"
 FAILED=0
 check() { # table, human name, min expected rows (0 allows empty-but-present)
     local count
@@ -143,7 +143,7 @@ check admissions           "admission decisions"                0
 # case, not a present-but-empty one: LoadOrCreateRotationKey is
 # create-on-absence, so a bridge booted onto a restore without this row mints
 # a FRESH escrow key and comes up green while every already-minted did:plc
-# document still names the old one (FOLLOWUPS.md). Absence is only legitimate
+# document still names the old one (docs/FOLLOWUPS.md). Absence is only legitimate
 # when nothing has been bridged yet, so bridged_actors is the discriminator.
 #
 # scalar_or_die frames a read failure here as a drill failure rather than

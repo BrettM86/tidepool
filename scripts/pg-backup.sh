@@ -8,7 +8,7 @@
 #
 # What this does NOT cover, deliberately: BRIDGE_KEK and the rest of .env
 # live outside Postgres. A database backup without the KEK restores
-# ciphertext nobody can open — DEPLOY.md "Backup and restore" says where the
+# ciphertext nobody can open — docs/DEPLOY.md "Backup and restore" says where the
 # KEK copy must live. This script only refuses to let that be forgotten
 # silently: it warns (to stderr, i.e. the journal) if .env has no offsite marker.
 #
@@ -23,7 +23,7 @@
 # root); output goes to the journal. The unit runs a root-owned copy installed
 # at /usr/local/sbin/tidepool-pg-backup, not this file, so re-install after
 # editing it. Nothing here depends on the script's own location: paths come
-# from COMPOSE_DIR. Install steps: DEPLOY.md "Backup and restore".
+# from COMPOSE_DIR. Install steps: docs/DEPLOY.md "Backup and restore".
 
 set -euo pipefail
 
@@ -73,7 +73,7 @@ docker exec "${CONTAINER}" mv "/backups/${DUMP}.partial" "/backups/${DUMP}"
 # 600 inside the container, which is 600 on the host mount: this file holds
 # the plaintext service-actor PEM plus every sealed blob in the database, and
 # pg_dump's default leaves it world-readable. The directory wants 700 as a
-# provisioning step (DEPLOY.md "Backup and restore"); this covers the file.
+# provisioning step (docs/DEPLOY.md "Backup and restore"); this covers the file.
 docker exec "${CONTAINER}" chmod 600 "/backups/${DUMP}"
 
 SIZE="$(du -h "${COMPOSE_DIR}/backups/${DUMP}" | cut -f1)"
@@ -95,7 +95,7 @@ done
 ENV_FILE="${COMPOSE_DIR}/.env"
 MARKER="${COMPOSE_DIR}/backups/.env-backed-up"
 if [[ -f "${ENV_FILE}" && ( ! -f "${MARKER}" || "${ENV_FILE}" -nt "${MARKER}" ) ]]; then
-    echo "[$(date -u +%FT%TZ)] WARNING: .env (BRIDGE_KEK) changed since its last recorded offsite copy — this database backup is ciphertext without it. See DEPLOY.md 'Backup and restore'." >&2
+    echo "[$(date -u +%FT%TZ)] WARNING: .env (BRIDGE_KEK) changed since its last recorded offsite copy — this database backup is ciphertext without it. See docs/DEPLOY.md 'Backup and restore'." >&2
 fi
 
 echo "[$(date -u +%FT%TZ)] backup done"

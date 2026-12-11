@@ -808,9 +808,8 @@ The relay's CA trust covers one other call: `createExternalUser` calls
 `tidepool` is always already peered and the reference PDS is http. The trust
 is configured and unexercised.
 
-The chunk's outcome is amended accordingly: relay trust configured; crawl
-stays `ws://`; the https endpoint is first exercised by Mbin in chunk 28.
-This amendment is pending Bretton's confirmation.
+The relay trust is configured while crawl stays `ws://`; the https bridge
+endpoint is exercised by the Mbin lane.
 
 `TestHTTPSBridge_TLSFrontChainsToHandleTLSRootAndIDsAreHTTPS`
 (`tests/e2e/https_bridge_test.go`) checks the profile itself. It reads the
@@ -1425,7 +1424,7 @@ A post is a `community.postv2` in the author's repo plus a
 in either order. An AppView can see the acceptance before the post, or the
 post before it is visible in the community. The same holds for an author's
 `actor.profile` and their content. Any AppView reading through a relay must
-handle both orders (see [FOLLOWUPS.md](../FOLLOWUPS.md)).
+handle both orders (see [FOLLOWUPS.md](FOLLOWUPS.md)).
 
 Older `community.post` records, written before posts moved to author repos,
 live only in the community's repo, so they have no cross-repo pair to
@@ -1890,7 +1889,7 @@ on a collection outside the list: a vote record written into the native repo
 fails its own test and the sweep. It fails open on one inside it: an
 `actor.profile` in the native repo passes, indistinguishable from one the
 bridge wrote. Scoping the allowlist by repo class is tracked in
-[FOLLOWUPS.md](../FOLLOWUPS.md). Keep this in mind before extending the
+[FOLLOWUPS.md](FOLLOWUPS.md). Keep this in mind before extending the
 native-PDS tests.
 
 ### Vendored lexicons
@@ -1898,7 +1897,7 @@ native-PDS tests.
 - `scripts/sync-lexicons.sh` copies the lexicons from a Coves checkout.
 - `scripts/check-lexicons.sh` (`make check-lexicons`) verifies the committed
   manifest and byte-compares against the current Coves checkout. CI clones
-  the Coves repository for this. Locally it uses `~/Code/coves` by default.
+  the Coves repository for this. Locally it uses `../coves` by default.
 
 ## Manual Jetstream check
 

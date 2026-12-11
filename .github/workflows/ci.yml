@@ -122,7 +122,7 @@ jobs:
       # pressure from the cargo target dir. If this starts timing out,
       # mitigations (in preference order): publish a prebuilt lemmy-debug
       # image to GHCR and pull it here, or wire docker/build-push-action's
-      # buildx `gha` cache backend. Tracked in FOLLOWUPS.md ("CI").
+      # buildx `gha` cache backend. Tracked in docs/FOLLOWUPS.md ("E2E harness and CI").
       - name: Reclaim runner disk (drop preinstalled images)
         run: docker system prune -af || true
       # The stack builds the Coves AppView from source. actions/checkout can

@@ -8,18 +8,15 @@ git history, not here.
 - Communities created on Coves do not federate to the fediverse. This is the
   planned "Scope B". Today only fediverse communities are bridged, and native Coves
   users federate only into those.
-- Image embeds on native posts do not federate. `social.coves.embed.images`
-  is dropped in `internal/apobject/object.go` (`linkAttachment`). The blobs live
-  on the author's PDS, and there is no design yet for turning a blob into a
-  public URL for the `attachment [{type: Image, url}]` Lemmy expects. Text,
-  links, NSFW, titles and facets do federate.
 - Bridged fediverse users cannot claim their DID keys or migrate their account.
 - When a PLC mint fails after submission, the DID can be left registered with no
   `bridged_actors` row (`internal/identity/minter.go` logs it at error level).
   The next attempt mints another DID. The fix is to reuse the orphaned DID with
   a PLC `updateHandle` operation.
-- DMs are not bridged. Moderation decisions made on Coves do not federate to
-  Lemmy; only Lemmy's removals, locks and bans flow in.
+- DMs are not bridged. Community-level moderation decisions made on Coves do
+  not federate to the fediverse (only Coves instance `!takedown` labels
+  propagate via `COVES_LABELER_DID`, and fediverse removals, locks, and bans
+  flow in).
 - There is no rate limit on outbound actor announcements.
   `PLC_WRITES_PER_MINUTE` limits PLC POSTs only. The only levers are
   `OUTBOUND_WORKERS` and the scoped kill switches.
@@ -29,10 +26,10 @@ git history, not here.
 - PieFed 1.8.8, PyLova 0.3.0, Mbin 1.11.0 and Lemmy 1.0.0-beta.3 are
   unit-tested from fixtures taken from their source at the pinned tag.
   Lemmy 0.19.20 has an e2e lane on every run, and Lemmy 1.0.0-beta.3
-  (`PEER=lemmy10 make e2e`) and PieFed 1.8.8 (`PEER=piefed make e2e`) one
-  on demand. The README "Supported peers" matrix lists
-  the open gaps by ID. Each gap ID below has a backlog issue that is its
-  record:
+  (`PEER=lemmy10 make e2e`), PieFed 1.8.8 (`PEER=piefed make e2e`), PyLova
+  0.3.0 (`PEER=pylova make e2e`), and Mbin 1.11.0 (`PEER=mbin make e2e`) each
+  have one on demand. The [peer support matrix](PEER_SUPPORT.md) lists
+  the open gaps by ID:
   - Mbin bare activities (Q1 deferred, G5): mbin-bare-create-page-dropped,
     mbin-bare-update-dropped, mbin-bare-create-comment-dropped,
     mbin-favourite-like-bare-dropped, mbin-boost-person-announce-skipped,
@@ -145,9 +142,8 @@ git history, not here.
   silence. Fix only if the per-row answered/silent split needs to be exact.
 - `ClaimNext` on `outbound_deliveries` re-checks rows by `seq`, which has no
   index of its own (the primary key is `(activity_id, target_inbox)`). If the
-  claim path shows up in profiles, add `UNIQUE INDEX (seq)` in a new migration
-  (next free number is 043). Editing an applied migration does nothing under
-  goose.
+  claim path shows up in profiles, add `UNIQUE INDEX (seq)` in a new migration.
+  Editing an applied migration does nothing under goose.
 - The `OutboundDeliveries` interface has 17 methods. The worker uses the
   claim/mark subset and the admin API uses inspect/redrive/cancel. If it grows,
   split it at the consumer packages.
@@ -183,9 +179,6 @@ git history, not here.
   consent, community and actor cancels all write `cancelled`. An operator can
   get the ban reason by joining `community_bans` on
   `(community_did, subject_did)` with `expires_at IS NULL OR expires_at > now()`.
-- Bans on native authors are stored only in a private table. A
-  `social.coves.moderation.ban` lexicon exists, but nothing publishes to it, so
-  Coves' moderation surface shows no ban while the author's posts are refused.
 - The community `Block` that bans a native author is only covered by
   hand-written unit fixtures. Tidepool reads both `expires` and `endTime`; a
   different spelling or `target` shape from real Lemmy would go unnoticed. The
@@ -381,9 +374,8 @@ The sweep reports divergence and never repairs it.
   Caddy still shares Caddy's per-IP bucket. The tidepool `environment:` map in
   `docker-compose.prod.yml` must pass the variable through, and
   `/opt/tidepool/.env` must set it to the Docker network Caddy sits on (see
-  [docs/CONFIGURATION.md](docs/CONFIGURATION.md)). `DEPLOY.md` (around lines
-  1293-1296) still says the limiters key on `RemoteAddr` and needs the same
-  update. All three are production files left for a human.
+  [CONFIGURATION.md](CONFIGURATION.md)). Both are production files
+  left for a human.
 
 ## Materializer and storage
 

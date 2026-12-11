@@ -8,7 +8,7 @@ The bridge origin (`BRIDGE_HOSTNAME`) serves:
 
 | Route | Purpose |
 |---|---|
-| `POST /inbox`, `POST /actor/inbox` | Inbox for Lemmy deliveries |
+| `POST /inbox`, `POST /actor/inbox` | Inbox for fediverse deliveries |
 | `GET /actor` | The service actor document |
 | `GET /`, `HEAD /` | The instance actor (type `Application`) |
 | `GET /.well-known/webfinger` | WebFinger for the service actor |
@@ -123,7 +123,7 @@ Other endpoints:
 
 Bridged handles also resolve over DNS when `DNS_LISTEN` is set: the bridge
 answers `_atproto.<handle>` TXT queries itself. See
-[HANDLE_SCHEME.md](../HANDLE_SCHEME.md) and
+[HANDLE_SCHEME.md](HANDLE_SCHEME.md) and
 [CONFIGURATION.md](CONFIGURATION.md#dns-and-handles).
 
 Tombstoned repos report `RepoDeactivated` / `active: false` with status
@@ -149,11 +149,11 @@ connection's `RemoteAddr` otherwise. `X-Forwarded-For` is never read. With
 in the proxy's single IP bucket, and the self-delete confirmation cap becomes
 one global cap. [CONFIGURATION.md](CONFIGURATION.md) describes the setting.
 
-## Vote aggregates
+## Votes (aggregates and vote records)
 
-Votes never become records, because nothing may strongRef a vote. Lemmy
-`Like`, `Dislike` and `Undo` activities update aggregate counts kept by the
-bridge. The counts reach the AppView two ways.
+By default, inbound fediverse votes do not become records (nothing may
+strongRef a vote). Fediverse `Like`, `Dislike` and `Undo` activities update
+aggregate counts kept by the bridge. The counts reach the AppView two ways.
 
 The main path is the content record. Post and comment records carry an
 optional `bridgedStats {upvotes, downvotes, asOf}` field. A debounced sweeper
@@ -182,6 +182,19 @@ GET /xrpc/social.coves.bridge.getVoteAggregates?uris=at://…&uris=at://…
 The contract is the lexicon at
 [`lexicons/social/coves/bridge/getVoteAggregates.json`](../lexicons/social/coves/bridge/getVoteAggregates.json).
 It is versioned by NSID: breaking changes ship under a new name.
+
+Optional per-voter records ([PLAN.md](PLAN.md) decision 21): with
+`BRIDGED_VOTE_RECORDS=up|both` (default `off`), a vote by a bridged user who
+already has a repo is written as a `social.coves.feed.vote` record in that
+repo and removed from the aggregate so Coves counts it natively. A vote
+becomes a record only after Tidepool verifies it against the voter's own
+instance (because the `Announce` signs only the community), except for
+`community_vouched` PieFed and PyLova local-community votes (see
+[PEER_SUPPORT.md](PEER_SUPPORT.md#piefed)). Votes older than
+`BRIDGED_VOTE_VERIFY_WINDOW` (default `144h`, strictly under `168h`) are not
+verified and stay in the aggregate. See
+[CONFIGURATION.md](CONFIGURATION.md#bridged-vote-records) for the pacing and
+batch settings.
 
 How votes are counted:
 
@@ -219,7 +232,7 @@ Every `bridgedStats` write goes through the same lexicon validation and
 mapping bookkeeping as any other record commit. A Lemmy edit that rebuilds a
 record keeps its existing `bridgedStats`.
 
-## Outbound: native Coves content to Lemmy
+## Outbound: native Coves content to the fediverse
 
 When `CONSUMER_ENABLED` is on, the bridge reads native Coves repos from a
 self-hosted Jetstream (`JETSTREAM_URL`). It turns native users' activity in
@@ -228,8 +241,8 @@ bridged communities into ActivityPub and delivers it to the community's inbox
 
 | Native record change | Delivered as |
 |---|---|
-| Post create, edit, delete | `Create`, `Update`, `Delete` of a `Page` |
-| Comment create, edit, delete | `Create`, `Update`, `Delete` of a `Note` |
+| Post create, edit, delete | `Create`, `Update`, `Delete` of a `Page` (including external links, `#image` facet placements, and unplaced gallery `Image` attachments served via `COVES_MEDIA_BASE_URL`) |
+| Comment create, edit, delete | `Create`, `Update`, `Delete` of a `Note` (including `#image` placements and gallery `Image` attachments) |
 | Vote create, delete | `Like` or `Dislike`, and `Undo` |
 | Profile change | Nothing. Lemmy has no `Update{Person}` handler and rejects it with 400, so peers pick up profile changes through their own actor re-fetch |
 

@@ -38,7 +38,7 @@ the container.
 | `ENVIRONMENT` | `development` | `development` or `production`. Development runs migrations on start, applies dev defaults, and fails writes on lexicon validation errors. Production logs those errors and writes anyway. |
 | `DATABASE_URL` | local dev Postgres on port 5442 | Postgres connection string for bridge state. Required in production. |
 | `BLOB_STORE` | `postgres` | Where blob bytes are stored: `postgres` (the `blobs` table) or `s3` (an S3 bucket, set by the five `BLOB_S3_*` variables). Any other value fails startup. In `s3` mode startup sends one HEAD for the bucket and fails when the bucket is missing, unreachable or the credentials are wrong; the error names the endpoint host and the bucket, never the full endpoint value or the secret access key. Startup fails in `postgres` mode when the database holds bytes in the object store or queued bucket deletes (`blob_bytes_in_object_store`, `blob_object_deletes_pending`), so once a blob was written in `s3` mode, switching back to `postgres` is refused. |
-| `BLOB_S3_ENDPOINT` | none | S3 endpoint: scheme, host and optional port only, for example `https://s3.us-west-or.io.cloud.ovh.us` or `http://127.0.0.1:9000`. A value without a scheme, or with credentials, a path (other than a trailing `/`), a query or a fragment, fails; the error never repeats the value. `http` is accepted in every environment. In development the host must be `localhost`, a loopback IP or `minio`; any other host fails before any request. `s3` mode in development also needs `ALLOW_PRIVATE_FETCH=1`: S3 requests go through the SSRF-guarded client, which refuses loopback and private addresses unless `ALLOW_PRIVATE_FETCH` is set. Required when `BLOB_STORE=s3`, ignored otherwise. |
+| `BLOB_S3_ENDPOINT` | none | S3 endpoint: scheme, host and optional port only, for example `https://s3.example.com` or `http://127.0.0.1:9000`. A value without a scheme, or with credentials, a path (other than a trailing `/`), a query or a fragment, fails; the error never repeats the value. `http` is accepted in every environment. In development the host must be `localhost`, a loopback IP or `minio`; any other host fails before any request. `s3` mode in development also needs `ALLOW_PRIVATE_FETCH=1`: S3 requests go through the SSRF-guarded client, which refuses loopback and private addresses unless `ALLOW_PRIVATE_FETCH` is set. Required when `BLOB_STORE=s3`, ignored otherwise. |
 | `BLOB_S3_REGION` | none | Bucket region. Required when `BLOB_STORE=s3`, ignored otherwise. |
 | `BLOB_S3_BUCKET` | none | Bucket name. The bucket must already exist. Required when `BLOB_STORE=s3`, ignored otherwise. |
 | `BLOB_S3_ACCESS_KEY_ID` | none | Access key ID for the bucket. Required when `BLOB_STORE=s3`, ignored otherwise. |
@@ -65,7 +65,7 @@ To rotate the KEK, set the old key as `BRIDGE_KEK_PREVIOUS` and the new one as
 `BRIDGE_KEK`. While both are set, sealed material opens under either key and
 new material is sealed only under `BRIDGE_KEK`. Run `tidepool rotate-kek` to
 re-seal every blob under `BRIDGE_KEK`, then unset `BRIDGE_KEK_PREVIOUS`. The
-runbook is [DEPLOY.md](../DEPLOY.md) §6.
+runbook is [DEPLOY.md](DEPLOY.md) §6.
 
 ## DNS and handles
 
@@ -115,7 +115,7 @@ the whole zone, counted from Cloudflare's `created_on`. A pass also stops at
 | `SYNC_MAX_SUBSCRIBERS_PER_IP` | `4` | Maximum concurrent `subscribeRepos` connections from one client IP, keyed the same way as the other per-IP limits (see `TRUSTED_PROXY_CIDRS`). |
 | `RELAY_HOSTS` | unset | Comma-separated relays sent `com.atproto.sync.requestCrawl` at startup, each retried for a bounded time. In development the request is logged and not sent unless `ALLOW_DEV_REQUEST_CRAWL` is on. |
 | `ALLOW_DEV_REQUEST_CRAWL` | off | Dev only. Sends `requestCrawl` to `RELAY_HOSTS` in development, for the e2e stack's local relay. Refused in production, which always sends. |
-| `FOLLOW_LIST_PATH` | unset | Path to the declarative follow list. See [ADMIN_API.md](ADMIN_API.md#declarative-follow-list-follow_list_path). Its `instances` key names a whole Lemmy instance; see [Instance entries](ADMIN_API.md#instance-entries). When unset, the `/admin` API is the only way to manage subscriptions, and the outbound host and community switches are empty. |
+| `FOLLOW_LIST_PATH` | unset | Path to the declarative follow list. See [ADMIN_API.md](ADMIN_API.md#declarative-follow-list-follow_list_path). Its `instances` key names a whole instance; see [Instance entries](ADMIN_API.md#instance-entries). When unset, the `/admin` API is the only way to manage subscriptions, and the outbound host and community switches are empty. |
 | `FOLLOW_LIST_INTERVAL` | `15m` | How often the follow-list reconciler runs. |
 
 `PLC_WRITES_PER_MINUTE` replaces `MINT_RATE_PER_MINUTE`, `MINT_BURST` and
@@ -132,7 +132,7 @@ is retried and, after 3 attempts (down from 5), poisoned, except a community's
 Announce of a post or comment: that content is deferred to the backfill retry
 system, on its first failure when its host looks gone, else after its third. An
 announced post or comment whose host is up but answers its URL with a web page
-instead of ActivityPub is skipped. See [HANDLE_SCHEME.md](../HANDLE_SCHEME.md).
+instead of ActivityPub is skipped. See [HANDLE_SCHEME.md](HANDLE_SCHEME.md).
 
 ## Outbound federation
 
@@ -179,7 +179,25 @@ Notes on the kill switches and dry run:
   rows, and an unscoped `{"all":true}` redrive would replay unrelated poisoned
   deliveries.
 
-See [DEPLOY.md](../DEPLOY.md) §2 for how these flags fit together and §5 for the rollout order.
+See [DEPLOY.md](DEPLOY.md) §2 for how these flags fit together and §5 for the rollout order.
+
+## Bridged vote records
+
+By default, inbound fediverse votes stay in bridge-side tallies (`bridgedStats`
+and `getVoteAggregates`). When enabled, verified votes by bridged users who
+already have a repo become `social.coves.feed.vote` records in that repo
+([PLAN.md](PLAN.md) decision 21).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `BRIDGED_VOTE_RECORDS` | `off` | `off`, `up` (upvotes only), or `both` (upvotes and downvotes). Any other value stops startup. `off` stops writing new vote records while still draining owed deletes. |
+| `BRIDGED_VOTE_RECORDS_DRY_RUN` | off | Logs eligible vote records without writing them. Dry-run does not run origin verification, so it previews only votes already verified or vouched. |
+| `BRIDGED_VOTE_RECORDS_INTERVAL` | `1m` | How often the record-writer and origin-verification sweeps run. |
+| `BRIDGED_VOTE_RECORDS_BATCH` | `20` | Most eligible voters synced per record-writer sweep. |
+| `BRIDGED_VOTE_VERIFY_HOST_RPS` | `1` | Per-voter-host origin-verification fetch rate (requests per second, positive float). |
+| `BRIDGED_VOTE_VERIFY_GLOBAL_RPS` | `5` | Global origin-verification fetch rate across all hosts (requests per second, positive float). |
+| `BRIDGED_VOTE_VERIFY_WINDOW` | `144h` | Maximum age of an unchecked vote eligible for origin verification. Must be strictly under `168h` (Lemmy prunes sent activities at 7 days); older votes stay in the aggregate. |
+| `BRIDGED_VOTE_VERIFY_BATCH` | `300` | Most unchecked or retryable votes read per verification sweep. |
 
 ## Retention and tuning
 

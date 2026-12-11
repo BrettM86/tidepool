@@ -1,6 +1,6 @@
 # Lemmy 1.0.0-beta.3 fixtures
 
-Upstream: `~/Code/lemmy-1.0` at tag 1.0.0-beta.3, commit `dff7956`. Files marked `snapshot <asset>` are copies (decision Q7) of `crates/apub/apub/assets/lemmy/<asset>`, which record what Lemmy SENDS and serves; every other file is hand-derived from the serializer cited, never fetched live. Paths below are relative to `crates/apub/` unless they start with `crates/`.
+Upstream: Lemmy at tag 1.0.0-beta.3, commit `dff7956`. Files marked `snapshot <asset>` are copies (decision Q7) of `crates/apub/apub/assets/lemmy/<asset>`, which record what Lemmy SENDS and serves; every other file is hand-derived from the serializer cited, never fetched live. Paths below are relative to `crates/apub/` unless they start with `crates/`.
 
 Rewrite rule applied to every snapshot copy:
 

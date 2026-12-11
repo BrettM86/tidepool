@@ -104,10 +104,11 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8091:80" # host-local ops access (admin API without a round trip through Caddy)
-      # Authoritative DNS for delegated instance subzones. Bound to the public
+      # Authoritative DNS for the bridged handle zone. Bound to the host's public
       # IPv4 only: systemd-resolved holds 127.0.0.53:53/127.0.0.54:53 on the host.
-      - "51.222.47.2:53:53/udp"
-      - "51.222.47.2:53:53/tcp"
+      # Override with DNS_BIND_IPV4 if the bind IP differs from DNS_PUBLIC_IPV4.
+      - "${DNS_BIND_IPV4:-${DNS_PUBLIC_IPV4:-127.0.0.1}}:53:53/udp"
+      - "${DNS_BIND_IPV4:-${DNS_PUBLIC_IPV4:-127.0.0.1}}:53:53/tcp"
     environment:
       ENVIRONMENT: production
       # Soft heap limit under the 8G cap: makes the GC collect before AVIF decode buffers stack up.
@@ -125,7 +126,7 @@ services:
       # the length of a KEK rotation ONLY, and it must be forwarded here rather
       # than only to a one-off container: the running bridge needs the old key
       # to open pre-rotation material, and `docker compose run tidepool
-      # rotate-kek` inherits this same service environment. See DEPLOY.md §6,
+      # rotate-kek` inherits this same service environment. See docs/DEPLOY.md §6,
       # "Runbook: rotating BRIDGE_KEK".
       BRIDGE_KEK_PREVIOUS: ${BRIDGE_KEK_PREVIOUS:-}
       ADMIN_TOKEN: ${ADMIN_TOKEN}
@@ -166,7 +167,7 @@ services:
       # internal relay is deliberately NOT listed here: production
       # requestCrawl egress is SSRF-guarded and refuses private addresses;
       # the internal relay is bootstrapped once via its host-local port
-      # instead (SELF_HOSTED_RELAY.md).
+      # instead (docs/SELF_HOSTED_RELAY.md).
       RELAY_HOSTS: ${RELAY_HOSTS:-https://bsky.network}
       FOLLOW_LIST_PATH: /repo/communities.yaml
 
@@ -186,7 +187,7 @@ services:
       # Serving derives every URL from the stored actor_id, never from this
       # value — so changing it later does NOT migrate existing actors, it only
       # changes where NEW ones are minted.
-      AP_USER_ORIGIN: ${AP_USER_ORIGIN:?AP_USER_ORIGIN must be set in .env — see DEPLOY.md §1; a defaulted origin mints permanent wrong identities}
+      AP_USER_ORIGIN: ${AP_USER_ORIGIN:?AP_USER_ORIGIN must be set in .env — see docs/DEPLOY.md §1; a defaulted origin mints permanent wrong identities}
 
       # The Jetstream consumer: native Coves users' records flowing OUTWARD.
       # Default off. Staged here ahead of the flag on purpose — JETSTREAM_URL is
@@ -242,7 +243,7 @@ services:
       OUTBOUND_DISABLED_COMMUNITIES: ${OUTBOUND_DISABLED_COMMUNITIES:-}
       OUTBOUND_DISABLED_ACTORS: ${OUTBOUND_DISABLED_ACTORS:-}
 
-      # Per-user feed.vote records for bridged voters (PLAN.md decision 21),
+      # Per-user feed.vote records for bridged voters (docs/PLAN.md decision 21),
       # off|up|both. Read once at boot; change /opt/tidepool/.env and recreate
       # the service. Off is the kill switch: it stops new records and still
       # drains owed deletes. The BRIDGED_VOTE_RECORDS_INTERVAL/_BATCH and
@@ -260,7 +261,7 @@ services:
       # this interval is not an on/off switch — durationVar refuses 0 or
       # negative (durationVar). It writes nothing, to peers or to our own
       # tables, which is what makes an always-on schedule safe. The only way to
-      # quiet it is a large interval; see DEPLOY.md "Not implemented".
+      # quiet it is a large interval; see docs/DEPLOY.md "Not implemented".
       DIVERGENCE_INTERVAL: ${DIVERGENCE_INTERVAL:-15m}
       # How long a pending delivery may sit before the sweep calls its
       # acceptance stale. The report's one crying-wolf knob; 12h is derived from
@@ -268,7 +269,7 @@ services:
       # divergence.go), not picked.
       DIVERGENCE_ACCEPTANCE_STALE_AFTER: ${DIVERGENCE_ACCEPTANCE_STALE_AFTER:-12h}
 
-      # Bridged handle resolution over DNS (docs PRD_HANDLE_DNS). Empty
+      # Bridged handle resolution over DNS (docs/HANDLE_SCHEME.md). Empty
       # DNS_LISTEN disables the server; the port publish above is then idle.
       # Cloudflare answers for the tdpl.io zone and delegates each instance
       # label to ns1/ns2.tdpl.io (A records → this host), which is this server.
@@ -283,12 +284,12 @@ services:
       CLOUDFLARE_ZONE_ID: ${CLOUDFLARE_ZONE_ID:-}
       DELEGATION_MAX_NS_RECORDS: ${DELEGATION_MAX_NS_RECORDS:-}
 
-      # Blob byte store (docs/PRD_BLOB_OBJECT_STORAGE.md). Unset keeps bytes in
+      # Blob byte store (docs/CONFIGURATION.md). Unset keeps bytes in
       # the Postgres blobs table. BLOB_STORE=s3 needs all five BLOB_S3_* values
       # (a partial set fails boot) and one bucket HEAD at startup, so a restart
       # during a bucket outage keeps the bridge down. After the first s3-mode
       # write there is no way back to postgres. `docker compose run tidepool
-      # migrate-blobs` inherits this environment. See DEPLOY.md §6, "Blob
+      # migrate-blobs` inherits this environment. See docs/DEPLOY.md §6, "Blob
       # object storage".
       BLOB_STORE: ${BLOB_STORE:-postgres}
       BLOB_S3_ENDPOINT: ${BLOB_S3_ENDPOINT:-}

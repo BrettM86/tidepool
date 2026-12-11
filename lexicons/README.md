@@ -51,9 +51,10 @@ renamed or repurposed):
 }
 ```
 
-- `platform` — the origin software family (`"lemmy"` for anything
-  speaking Lemmy's dialect; PieFed/Mbin get their own values if and
-  when quirk handling diverges).
+- `platform` — the origin host's NodeInfo platform label (`software.name`,
+  lowercased: `"lemmy"`, `"piefed"`, `"mbin"`), except PyLova (which reports
+  `"piefed"`) is labelled `"pylova"` when its `software.repository` names the
+  PyLova project. Omitted when the origin's NodeInfo was never read.
 - `instance` — the origin host of the object.
 - `apId` — the object's canonical AP id (the same id `ap_objects` maps).
 

@@ -288,9 +288,11 @@ is left with the Group-actor AP surface and the admission-policy wiring.
       deletes the acceptance without writing a removal, because an author's
       deletion is not moderation, and enqueues a Delete to Lemmy from outbound
       state.
-    - Blobs in native posts live on the author's PDS. Outbound image
-      attachments are not built: image embeds are dropped
-      (`internal/apobject/object.go` `linkAttachment`). See FOLLOWUPS.md.
+    - Blobs in native posts and comments live on the author's PDS and federate
+      through the Coves image proxy (`COVES_MEDIA_BASE_URL`): `#image` facets
+      render inline in the body and unplaced gallery images are sent in
+      `attachment[]` as `Image` objects, probed by the delivery worker before
+      sending.
     - Comments and votes stay in users' own repos and also arrive through
       Jetstream.
     - Coves' acceptance consumer fetches an unindexed subject directly from the

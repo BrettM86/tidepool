@@ -145,7 +145,7 @@ On the box (`/opt/tidepool`), after `git pull`:
    The relay tails the PDSs from the moment it subscribes. It does not
    replay older history, the same as bsky.network on a cold start. Records
    that predate the subscription reach Coves through `POST /admin/reemit`
-   (see the [admin API](docs/ADMIN_API.md)), not through this path.
+   (see the [admin API](ADMIN_API.md)), not through this path.
 
 ## Ongoing ops
 

@@ -150,51 +150,11 @@ instances:
     skip_nsfw: true
     # TEMPORARY PAUSE, 2026-12-11: about an hour into onboarding reddthat.com
     # (Cloudflare) stopped answering prod's IPv4 address while IPv6 still
-    # worked, the infosec.pub volume-ban pattern. These are the 144 listed
+    # worked, the infosec.pub volume-ban pattern. These are the 104 listed
     # communities not yet followed at the pause; excluding them stops new
     # follows and their backfills, and the 100 already followed stay. Remove
     # this exclude list to resume once IPv4 answers again.
     exclude:
-      - "!reddthatsupport@reddthat.com"
-      - "!foodporn@reddthat.com"
-      - "!ynab@reddthat.com"
-      - "!unraid@reddthat.com"
-      - "!fantasyfootball@reddthat.com"
-      - "!sydney@reddthat.com"
-      - "!hololive@reddthat.com"
-      - "!sysadmin@reddthat.com"
-      - "!leopardsatemyface@reddthat.com"
-      - "!dog_doesnt_eat@reddthat.com"
-      - "!procreate@reddthat.com"
-      - "!memes@reddthat.com"
-      - "!firetwirling@reddthat.com"
-      - "!youtubedrama@reddthat.com"
-      - "!perfectlycutmeows@reddthat.com"
-      - "!futurology@reddthat.com"
-      - "!songcovers@reddthat.com"
-      - "!test_posts@reddthat.com"
-      - "!sailing@reddthat.com"
-      - "!termux@reddthat.com"
-      - "!solareclipse@reddthat.com"
-      - "!kakegurui@reddthat.com"
-      - "!hotlinemiami@reddthat.com"
-      - "!metalgearsolid@reddthat.com"
-      - "!lycorisrecoil@reddthat.com"
-      - "!nerf@reddthat.com"
-      - "!methadone@reddthat.com"
-      - "!staff_of_life@reddthat.com"
-      - "!golang@reddthat.com"
-      - "!steamdeck@reddthat.com"
-      - "!gnunet@reddthat.com"
-      - "!dolls@reddthat.com"
-      - "!osrs@reddthat.com"
-      - "!y2kpics@reddthat.com"
-      - "!testees@reddthat.com"
-      - "!rva@reddthat.com"
-      - "!initiald@reddthat.com"
-      - "!kodi@reddthat.com"
-      - "!denpasong@reddthat.com"
-      - "!schooluniforms@reddthat.com"
       - "!pixie_pie@reddthat.com"
       - "!kidsinthehall@reddthat.com"
       - "!norse@reddthat.com"

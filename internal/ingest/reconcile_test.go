@@ -932,11 +932,11 @@ func TestParseFollowList_RepoFile(t *testing.T) {
 	list, err := ParseFollowList("../../communities.yaml")
 	require.NoError(t, err)
 	assert.Len(t, list.Communities, 13)
-	// reddthat.com's onboarding is paused by a temporary exclude of its 118
+	// reddthat.com's onboarding is paused by a temporary exclude of its 110
 	// not-yet-followed communities (see communities.yaml); check it apart.
 	reddthat := list.Instances[len(list.Instances)-2]
 	require.Equal(t, "reddthat.com", reddthat.Host)
-	assert.Len(t, reddthat.Exclude, 118)
+	assert.Len(t, reddthat.Exclude, 110)
 	assert.False(t, list.Desires("https://reddthat.com/c/southafricanews", "reddthat.com", "", false))
 	list.Instances[len(list.Instances)-2].Exclude = nil
 	assert.Equal(t, []InstanceEntry{

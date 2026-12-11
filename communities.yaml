@@ -159,18 +159,11 @@ instances:
     # second during onboarding, and again at 1 a second (20:00 UTC, after 8
     # new follows), so Tidepool paces this host at 0.5 a second.
     requests_per_second: 0.5
-    # TEMPORARY PAUSE, 2026-12-11 20:00 UTC: the 118 listed communities not
-    # yet followed; the 126 already followed stay. Remove this exclude list to
-    # resume onboarding.
+    # TEMPORARY PAUSE, 2026-12-11 20:00 UTC: the listed communities not yet
+    # followed (118, less 8 released at 20:20 UTC for a monitored test); the
+    # ones already followed stay. Remove this exclude list to resume
+    # onboarding.
     exclude:
-      - "!reddthatsupport@reddthat.com"
-      - "!ynab@reddthat.com"
-      - "!unraid@reddthat.com"
-      - "!sydney@reddthat.com"
-      - "!sysadmin@reddthat.com"
-      - "!procreate@reddthat.com"
-      - "!youtubedrama@reddthat.com"
-      - "!perfectlycutmeows@reddthat.com"
       - "!songcovers@reddthat.com"
       - "!test_posts@reddthat.com"
       - "!sailing@reddthat.com"

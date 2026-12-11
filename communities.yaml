@@ -150,11 +150,33 @@ instances:
     skip_nsfw: true
     # TEMPORARY PAUSE, 2026-12-11: about an hour into onboarding reddthat.com
     # (Cloudflare) stopped answering prod's IPv4 address while IPv6 still
-    # worked, the infosec.pub volume-ban pattern. These are the 104 listed
+    # worked, the infosec.pub volume-ban pattern. These are the 125 listed
     # communities not yet followed at the pause; excluding them stops new
-    # follows and their backfills, and the 100 already followed stay. Remove
-    # this exclude list to resume once IPv4 answers again.
+    # follows and their backfills, and the 119 already followed stay. Remove
+    # this exclude list to resume once IPv4 answers again. A 40-community
+    # release at 12:10 tripped IPv4 again within 20 follows, so it is back on hold.
     exclude:
+      - "!reddthatsupport@reddthat.com"
+      - "!ynab@reddthat.com"
+      - "!unraid@reddthat.com"
+      - "!sydney@reddthat.com"
+      - "!sysadmin@reddthat.com"
+      - "!dog_doesnt_eat@reddthat.com"
+      - "!procreate@reddthat.com"
+      - "!youtubedrama@reddthat.com"
+      - "!perfectlycutmeows@reddthat.com"
+      - "!songcovers@reddthat.com"
+      - "!test_posts@reddthat.com"
+      - "!sailing@reddthat.com"
+      - "!termux@reddthat.com"
+      - "!solareclipse@reddthat.com"
+      - "!staff_of_life@reddthat.com"
+      - "!steamdeck@reddthat.com"
+      - "!osrs@reddthat.com"
+      - "!y2kpics@reddthat.com"
+      - "!testees@reddthat.com"
+      - "!rva@reddthat.com"
+      - "!schooluniforms@reddthat.com"
       - "!pixie_pie@reddthat.com"
       - "!kidsinthehall@reddthat.com"
       - "!norse@reddthat.com"

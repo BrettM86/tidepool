@@ -17,7 +17,7 @@
             "name": {
               "type": "string",
               "maxLength": 63,
-              "description": "Short community name used as the local part of the handle (e.g., 'gaming'). Must be a valid DNS label: ASCII letters, digits, and hyphens only. Communities provisioned on this instance's PDS accept 3 to 18 characters, the PDS limits on the handle's first label, and the handle is '{name}.{instance domain}'."
+              "description": "Short community name used as the local part of the handle (e.g., 'gaming'). Must be a valid DNS label: ASCII letters, digits, and hyphens only. Names are 3 to 24 characters. A name on the PDS reserved-name list needs the instance's PDS admin route; an instance without it refuses reserved names and says so in the name validation error. The handle is '{name}.{instance domain}'."
             },
             "displayName": {
               "type": "string",

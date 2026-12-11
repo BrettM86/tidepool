@@ -281,3 +281,11 @@ instances:
       - "!vocabulary@reddthat.com"
       - "!worldnewsnonus@reddthat.com"
       - "!southafricanews@reddthat.com"
+  # added 2026-12-11 on request: ninth whole instance, small general-interest
+  # PieFed host. PieFed 1.9.4, 78 local communities, about 230 monthly active
+  # users. Its 2 NSFW-flagged communities are skipped; a name scan of the rest
+  # found nothing explicit. feddit.online blocks many bridges, so Tidepool
+  # paces it at 1 request a second from the start.
+  - host: "feddit.online"
+    skip_nsfw: true
+    requests_per_second: 1

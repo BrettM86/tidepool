@@ -934,11 +934,11 @@ func TestParseFollowList_RepoFile(t *testing.T) {
 	assert.Len(t, list.Communities, 13)
 	// reddthat.com's onboarding is paused by a temporary exclude of its 118
 	// not-yet-followed communities (see communities.yaml); check it apart.
-	reddthat := list.Instances[len(list.Instances)-1]
+	reddthat := list.Instances[len(list.Instances)-2]
 	require.Equal(t, "reddthat.com", reddthat.Host)
 	assert.Len(t, reddthat.Exclude, 118)
 	assert.False(t, list.Desires("https://reddthat.com/c/southafricanews", "reddthat.com", "", false))
-	list.Instances[len(list.Instances)-1].Exclude = nil
+	list.Instances[len(list.Instances)-2].Exclude = nil
 	assert.Equal(t, []InstanceEntry{
 		{Host: "lemmy.zip"},
 		{Host: "programming.dev"},
@@ -955,6 +955,7 @@ func TestParseFollowList_RepoFile(t *testing.T) {
 		{Host: "lemmy.ca", SkipNSFW: true},
 		{Host: "sopuli.xyz", SkipNSFW: true},
 		{Host: "reddthat.com", SkipNSFW: true, RequestsPerSecond: 0.5},
+		{Host: "feddit.online", SkipNSFW: true, RequestsPerSecond: 1},
 	}, list.Instances)
 	assert.False(t, list.Desires("https://sh.itjust.works/c/boysjerking", "sh.itjust.works", "", false))
 	assert.False(t, list.Desires("https://sh.itjust.works/c/combatvideos", "sh.itjust.works", "", false))
@@ -974,6 +975,8 @@ func TestParseFollowList_RepoFile(t *testing.T) {
 	assert.False(t, list.Desires("https://sopuli.xyz/c/somensfw", "sopuli.xyz", "", true))
 	assert.True(t, list.Desires("https://reddthat.com/c/general", "reddthat.com", "", false))
 	assert.False(t, list.Desires("https://reddthat.com/c/somensfw", "reddthat.com", "", true))
+	assert.True(t, list.Desires("https://feddit.online/c/general", "feddit.online", "", false))
+	assert.False(t, list.Desires("https://feddit.online/c/somensfw", "feddit.online", "", true))
 	assert.Empty(t, list.OutboundDisabledHosts)
 	assert.Empty(t, list.OutboundDisabledCommunities)
 }

@@ -1,0 +1,27 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.community.hosting",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "A declaration, written in the hosting server's own repo, that this server hosts a community. The record key is the community DID; a record whose community differs from its key is ignored.",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": ["community", "createdAt"],
+        "properties": {
+          "community": {
+            "type": "string",
+            "format": "did",
+            "description": "DID of the hosted community; must equal the record key"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "datetime",
+            "description": "When the hosting record was first written"
+          }
+        }
+      }
+    }
+  }
+}

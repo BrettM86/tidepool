@@ -13,9 +13,10 @@ import (
 
 // WebFingerLink is one entry of a JRD document's links array.
 type WebFingerLink struct {
-	Rel  string `json:"rel,omitempty"`
-	Type string `json:"type,omitempty"`
-	Href string `json:"href,omitempty"`
+	Rel        string         `json:"rel,omitempty"`
+	Type       string         `json:"type,omitempty"`
+	Href       string         `json:"href,omitempty"`
+	Properties map[string]any `json:"properties,omitempty"`
 }
 
 // WebFingerResponse is the JRD document served at /.well-known/webfinger.

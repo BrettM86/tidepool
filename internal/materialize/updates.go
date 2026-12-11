@@ -138,7 +138,7 @@ func (m *Materializer) HandleAuthorDeleteRecord(ctx context.Context, apID string
 		return m.HandleDeleteRecord(ctx, apID)
 	}
 	return m.deleteMappingWith(ctx, mapping, func(ctx context.Context) error {
-		return m.deleteAuthorRecord(ctx, mapping)
+		return m.deleteAuthorRecord(ctx, mapping, nil)
 	})
 }
 
@@ -211,7 +211,10 @@ func (m *Materializer) HandleAuthorDeleteRecord(ctx context.Context, apID string
 // that references the CID and commits after this one, for example a Lemmy
 // cross-post of the same image, the bytes are gone: nothing logs it, and
 // getBlob answers not-found for that record until it is materialized again.
-func (m *Materializer) deleteAuthorRecord(ctx context.Context, mapping *store.APObjectMapping) error {
+//
+// then, when not nil, runs first in the commit's transaction; its error rolls
+// the delete back.
+func (m *Materializer) deleteAuthorRecord(ctx context.Context, mapping *store.APObjectMapping, then repo.TxSideEffect) error {
 	record, recordCID, err := m.repos.GetRecord(ctx, mapping.DID, mapping.Collection, mapping.RKey)
 	if err != nil && !errors.IsNotFound(err) {
 		return fmt.Errorf("materialize: read record %s before delete: %w", mapping.ATURI, err)
@@ -231,7 +234,12 @@ func (m *Materializer) deleteAuthorRecord(ctx context.Context, mapping *store.AP
 		Collection:    mapping.Collection,
 		RKey:          mapping.RKey,
 		ExpectPrevCID: &recordCID,
-	}}, func(ctx context.Context, tx *sql.Tx, _ *repo.CommitResult) error {
+	}}, func(ctx context.Context, tx *sql.Tx, res *repo.CommitResult) error {
+		if then != nil {
+			if err := then(ctx, tx, res); err != nil {
+				return err
+			}
+		}
 		communityLabeled, err := m.keepCommunityLabelWithholdsOnAuthorDelete(ctx, tx, mapping.DID, communityDID, subjectCIDs)
 		if err != nil {
 			return err
@@ -378,9 +386,18 @@ func (m *Materializer) SuppressActor(ctx context.Context, apActorID string) erro
 	if err := m.actors.SetConsentState(ctx, apActorID, store.ConsentStateNoBridge); err != nil {
 		return fmt.Errorf("materialize: record nobridge for %s: %w", apActorID, err)
 	}
+	m.followsEnded(ctx, apActorID)
 	// Again after the flip: a vote that became a record between the first
-	// scrub and the flip would otherwise survive it.
+	// scrub and the flip would otherwise survive it, as would the record of
+	// a direct Create that read the old state, which commits before the flip
+	// (the flip takes the account lock it holds).
+	if _, err := m.scrubActorRecords(ctx, actor.DID); err != nil {
+		return err
+	}
 	if err := m.scrubActorVotes(ctx, apActorID); err != nil {
+		return err
+	}
+	if err := m.optedOut(ctx, apActorID); err != nil {
 		return err
 	}
 	m.logger.Info("actor opted out; bridged records scrubbed and bridging suspended",
@@ -401,10 +418,24 @@ func (m *Materializer) SuppressActor(ctx context.Context, apActorID string) erro
 // (reversible), so the consent decision is separate from the scrub
 // mechanism.
 func (m *Materializer) scrubActorRecords(ctx context.Context, actorDID string) (int, error) {
+	mappings, err := m.listActorRecords(ctx, actorDID)
+	if err != nil {
+		return 0, err
+	}
+	return m.scrubListedRecords(ctx, mappings)
+}
+
+// listActorRecords lists the live mappings scrubActorRecords scrubs.
+func (m *Materializer) listActorRecords(ctx context.Context, actorDID string) ([]*store.APObjectMapping, error) {
 	mappings, err := m.objects.ListByActorDID(ctx, actorDID)
 	if err != nil {
-		return 0, fmt.Errorf("materialize: list records for %s: %w", actorDID, err)
+		return nil, fmt.Errorf("materialize: list records for %s: %w", actorDID, err)
 	}
+	return mappings, nil
+}
+
+// scrubListedRecords scrubs mappings as scrubActorRecords does.
+func (m *Materializer) scrubListedRecords(ctx context.Context, mappings []*store.APObjectMapping) (int, error) {
 	for _, mapping := range mappings {
 		// Delete the referenced blobs BEFORE soft-deleting the mapping, and
 		// fail the whole scrub (a retryable error — NOT a skip) if any blob
@@ -518,6 +549,10 @@ func (m *Materializer) DeleteActor(ctx context.Context, apActorID string) error 
 	if err := m.actors.SetConsentState(ctx, apActorID, store.ConsentStateDeleted); err != nil {
 		return fmt.Errorf("materialize: tombstone actor %s: %w", apActorID, err)
 	}
+	// The flip ended the actor's follows of hosted Groups: their
+	// subscription records go before the #account frame (best-effort; the
+	// subscription sweep retries).
+	m.followsEnded(ctx, apActorID)
 	// Again after the flip (a vote can become a record between the first
 	// scrub and the flip), and before the #account frame. Best-effort: once
 	// the consent flip has committed, a retry stops at the already-deleted

@@ -244,3 +244,46 @@ func TestOutboundDeliveries_ParksAreNetZeroAndFailuresRetain(t *testing.T) {
 		"two real failures with a park between them cost exactly two attempts — an attempt cap counts "+
 			"what was TRIED, never what was held")
 }
+
+// ReleaseRateLimited is an attempt-neutral park that counts consecutive 429s;
+// a tried failure (Release) ends the run.
+func TestOutboundDeliveries_ReleaseRateLimitedCountsConsecutive429s(t *testing.T) {
+	database := deliveryTestDB(t)
+	activities := NewOutboundActivities(database)
+	repo := NewOutboundDeliveries(database)
+	ctx := context.Background()
+
+	seedActivity(t, activities, testActivity())
+	_, err := repo.Enqueue(ctx, testDelivery())
+	require.NoError(t, err)
+
+	claimAndThen := func(release func(token time.Time) (bool, bool, error)) *OutboundDelivery {
+		t.Helper()
+		_, err := database.ExecContext(ctx, `UPDATE outbound_deliveries SET next_attempt_at = now() - interval '1 second'
+			WHERE activity_id = $1 AND target_inbox = $2`, delActivityID, delTargetInbox)
+		require.NoError(t, err)
+		claimed, err := repo.ClaimNext(ctx, time.Minute)
+		require.NoError(t, err)
+		require.NotNil(t, claimed)
+		_, applied, err := release(*claimed.ClaimedUntil)
+		require.NoError(t, err)
+		require.True(t, applied)
+		got, err := repo.Get(ctx, delActivityID, delTargetInbox)
+		require.NoError(t, err)
+		return got
+	}
+	rateLimited := func(token time.Time) (bool, bool, error) {
+		return repo.ReleaseRateLimited(ctx, delActivityID, delTargetInbox, "4xx", "", 429, time.Now(), token)
+	}
+
+	got := claimAndThen(rateLimited)
+	assert.Equal(t, 1, got.RateLimitedStreak)
+	assert.Equal(t, 0, got.Attempts, "a 429 costs no attempt")
+	got = claimAndThen(rateLimited)
+	assert.Equal(t, 2, got.RateLimitedStreak, "a second consecutive 429")
+	got = claimAndThen(func(token time.Time) (bool, bool, error) {
+		return repo.Release(ctx, delActivityID, delTargetInbox, "5xx", "", 503, time.Now(), token)
+	})
+	assert.Equal(t, 0, got.RateLimitedStreak, "a tried failure ends the run of 429s")
+	assert.Equal(t, 1, got.Attempts)
+}

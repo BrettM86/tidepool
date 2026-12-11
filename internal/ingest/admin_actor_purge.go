@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -37,7 +38,8 @@ type actorPurgeSummary struct {
 // (TERMINAL). A spammer never writes the deleteRemote record or deletes their
 // account, and Tidepool, as the actor's home instance, is the only server
 // that can send that Delete. dryRun is required so a forgotten flag never
-// purges; a community (kind group) is never purgeable here.
+// purges; a community (kind group) and the service moderation Person are never
+// purgeable here.
 //
 // A real run first pauses and disables the actor, before it reads the purge
 // targets: content admitted while the purge prepares must not be delivered
@@ -63,6 +65,12 @@ func (a *Admin) handleActorPurge(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := syntax.ParseDID(req.DID); err != nil {
 		http.Error(w, "did is not a valid DID", http.StatusBadRequest)
+		return
+	}
+	if req.DID == store.ModerationPersonDID {
+		// The service moderation Person acts for every hosted Group's
+		// moderation, which no operator switch stops.
+		http.Error(w, "the service moderation Person cannot be purged", http.StatusUnprocessableEntity)
 		return
 	}
 	ctx := r.Context()
@@ -92,6 +100,7 @@ func (a *Admin) handleActorPurge(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
+		a.invalidateGroupsShowing(ctx, req.DID)
 	}
 	inboxes, err := a.deliveries.DistinctInboxesForActor(ctx, req.DID)
 	if err != nil {
@@ -133,5 +142,23 @@ func (a *Admin) handleActorPurge(w http.ResponseWriter, r *http.Request) {
 		DryRun:         dryRun,
 	}); err != nil {
 		a.logger.Warn("write actor purge summary", "did", req.DID, "error", err)
+	}
+}
+
+// invalidateGroupsShowing drops the cached entries of the Groups whose served
+// documents show did, after its persona was disabled: the moderators
+// collection leaves out a disabled persona. A failed read is logged; the
+// entries expire with the cache's TTL.
+func (a *Admin) invalidateGroupsShowing(ctx context.Context, did string) {
+	if a.groupCache == nil || a.groupsShowing == nil {
+		return
+	}
+	groups, err := a.groupsShowing.GroupsShowingActor(ctx, did)
+	if err != nil {
+		a.logger.Warn("actor purge: Group cache not invalidated; entries expire with the cache TTL", "did", did, "error", err)
+		return
+	}
+	for _, groupDID := range groups {
+		a.groupCache.Invalidate(groupDID)
 	}
 }

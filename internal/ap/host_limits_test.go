@@ -225,3 +225,32 @@ func TestHostLimits_OutOfRangeOverrideIsIgnored(t *testing.T) {
 		})
 	}
 }
+
+// A token reserved with ReserveToken is the request's own: a request carrying
+// WithReservedHostToken does not wait on the bucket again, and the token is
+// gone from the bucket for everyone else. TokenDelay reads the bucket without
+// taking from it.
+func TestHostLimits_ReservedTokenIsSpentOnce(t *testing.T) {
+	limits := NewHostLimits()
+	limits.SetOverrides(map[string]float64{"slow.example": 0.001})
+	client, _ := newHostLimitsClient(t, limits, 1000, 1000)
+	now := time.Now()
+
+	assert.Zero(t, limits.TokenDelay("slow.example", now), "a full bucket has a token at hand")
+	assert.Zero(t, limits.TokenDelay("slow.example", now), "reading the bucket takes nothing")
+	at, ok := limits.ReserveToken("Slow.Example.", now)
+	require.True(t, ok)
+	assert.False(t, at.After(now), "the bucket's only token is due at once")
+	assert.Greater(t, limits.TokenDelay("slow.example", now), time.Minute, "the reserved token is gone from the bucket")
+
+	reservedCtx, cancel := context.WithTimeout(WithReservedHostToken(context.Background()), 50*time.Millisecond)
+	defer cancel()
+	require.NoError(t, client.WaitForHost(reservedCtx, "https://slow.example/x"),
+		"a request holding the reserved token does not wait on the bucket")
+	err := waitWithin(client, 50*time.Millisecond, "https://slow.example/x")
+	require.ErrorIs(t, err, ErrRateLimitWait, "anyone else waits for the next token")
+
+	_, ok = limits.ReserveToken("fast.example", now)
+	assert.False(t, ok, "a host with no override has no bucket to reserve from")
+	assert.Zero(t, limits.TokenDelay("fast.example", now))
+}

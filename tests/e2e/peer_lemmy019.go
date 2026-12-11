@@ -4,12 +4,14 @@ package e2e
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -402,6 +404,13 @@ func (c *lemmyClient) likePost(t *testing.T, postID, score int) {
 		map[string]any{"post_id": postID, "score": score}, nil); err != nil {
 		t.Fatalf("vote %+d on post %d: %v", score, postID, err)
 	}
+}
+
+// reportPost reports postID to its community's moderators with reason
+// (POST /api/v3/post/report); Lemmy federates it as a Flag to the community.
+func (c *lemmyClient) reportPost(postID int, reason string) error {
+	return c.do(http.MethodPost, "/api/v3/post/report",
+		map[string]any{"post_id": postID, "reason": reason}, nil)
 }
 
 // likeComment casts a comment vote: score 1 (up), -1 (down), 0 (retract).
@@ -1127,30 +1136,132 @@ func (c *lemmyClient) resolveCommunity(t *testing.T, handle string) int {
 	}
 }
 
-// followCommunity follows a community as the client's user and polls until
-// the community's instance accepted the follow.
-func (c *lemmyClient) followCommunity(t *testing.T, communityID int) {
+// resolveCommunityByName looks a remote community up by name@host through
+// Lemmy's typed community lookup (GET /api/v3/community?name=), polling until
+// the instance has fetched it, and returns its local id and the actor_id
+// Lemmy stored for it. Unlike resolve_object, the typed lookup WebFingers the
+// name as a community only: Lemmy 0.19 dereferences each WebFinger link as a
+// Group and skips a Person sharing the name (crates/apub/src/api/
+// read_community.rs get_community -> crates/apub/src/fetcher/mod.rs
+// resolve_actor_identifier::<ApubCommunity, Community>).
+func (c *lemmyClient) resolveCommunityByName(t *testing.T, identifier string) lemmyCommunityActor {
 	t.Helper()
-	if err := c.do(http.MethodPost, "/api/v3/community/follow",
-		map[string]any{"community_id": communityID, "follow": true}, nil); err != nil {
-		t.Fatalf("follow community %d on Lemmy %s: %v", communityID, c.base(), err)
-	}
 	deadline := time.Now().Add(eventTimeout)
 	var last string
 	for {
 		var out struct {
 			CommunityView struct {
-				Subscribed string `json:"subscribed"`
+				Community lemmyCommunityActor `json:"community"`
 			} `json:"community_view"`
 		}
-		err := c.do(http.MethodGet, fmt.Sprintf("/api/v3/community?id=%d", communityID), nil, &out)
+		err := c.do(http.MethodGet, "/api/v3/community?name="+url.QueryEscape(identifier), nil, &out)
 		switch {
 		case err != nil:
 			last = "error: " + err.Error()
-		case out.CommunityView.Subscribed == "Subscribed":
-			return
+		case out.CommunityView.Community.ID == 0:
+			last = "answered without a community"
 		default:
-			last = "subscribed = " + out.CommunityView.Subscribed
+			return out.CommunityView.Community
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Lemmy %s never found community %s within %s (last: %s)", c.base(), identifier, eventTimeout, last)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// lemmyCommunityActor is a community as Lemmy stores it: its local id and
+// its ActivityPub actor id.
+type lemmyCommunityActor struct {
+	ID      int    `json:"id"`
+	ActorID string `json:"actor_id"`
+}
+
+// resolvePersonByName looks a remote person up by name@host through Lemmy's
+// typed person lookup (GET /api/v3/user?username=), polling until the
+// instance has fetched it, and returns its local id and the actor_id Lemmy
+// stored for it. The typed lookup WebFingers the name as a person only
+// (crates/apub/src/api/read_person.rs read_person ->
+// resolve_actor_identifier::<ApubPerson, Person>).
+func (c *lemmyClient) resolvePersonByName(t *testing.T, identifier string) lemmyPerson {
+	t.Helper()
+	deadline := time.Now().Add(eventTimeout)
+	var last string
+	for {
+		var out struct {
+			PersonView struct {
+				Person struct {
+					ID      int    `json:"id"`
+					ActorID string `json:"actor_id"`
+				} `json:"person"`
+			} `json:"person_view"`
+		}
+		err := c.do(http.MethodGet, "/api/v3/user?username="+url.QueryEscape(identifier), nil, &out)
+		switch {
+		case err != nil:
+			last = "error: " + err.Error()
+		case out.PersonView.Person.ID == 0:
+			last = "answered without a person"
+		default:
+			return lemmyPerson{ID: out.PersonView.Person.ID, ActorID: out.PersonView.Person.ActorID}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Lemmy %s never found person %s within %s (last: %s)", c.base(), identifier, eventTimeout, last)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// awaitCommunityModerators polls Lemmy's community view (GET
+// /api/v3/community?id=) until its moderators' actor_ids are exactly want,
+// in any order and with no other entry, and fails naming the last list
+// seen. Lemmy fetches a remote community's moderators collection in a
+// background task after storing the community itself, so the list fills in
+// after the community lookup returns.
+func (c *lemmyClient) awaitCommunityModerators(t *testing.T, communityID int, want []string) {
+	t.Helper()
+	wantSorted := slices.Sorted(slices.Values(want))
+	deadline := time.Now().Add(eventTimeout)
+	var last string
+	for {
+		var out struct {
+			Moderators []struct {
+				Moderator struct {
+					ActorID string `json:"actor_id"`
+				} `json:"moderator"`
+			} `json:"moderators"`
+		}
+		err := c.do(http.MethodGet, fmt.Sprintf("/api/v3/community?id=%d", communityID), nil, &out)
+		if err != nil {
+			last = "error: " + err.Error()
+		} else {
+			got := make([]string, 0, len(out.Moderators))
+			for _, moderator := range out.Moderators {
+				got = append(got, moderator.Moderator.ActorID)
+			}
+			if slices.Equal(slices.Sorted(slices.Values(got)), wantSorted) {
+				return
+			}
+			last = fmt.Sprintf("moderators %v", got)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("community %d on Lemmy %s never listed moderators %v within %s (last: %s)",
+				communityID, c.base(), want, eventTimeout, last)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// followCommunity follows a community as the client's user and polls until
+// the community's instance accepted the follow.
+func (c *lemmyClient) followCommunity(t *testing.T, communityID int) {
+	t.Helper()
+	c.sendFollow(t, communityID)
+	deadline := time.Now().Add(eventTimeout)
+	for {
+		subscribed, last := c.followState(communityID)
+		if subscribed {
+			return
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("follow of community %d on Lemmy %s was never accepted within %s (last: %s)",
@@ -1158,6 +1269,109 @@ func (c *lemmyClient) followCommunity(t *testing.T, communityID int) {
 		}
 		time.Sleep(time.Second)
 	}
+}
+
+// followHostedGroup is followCommunity for a Coves-hosted community whose
+// Group actor id is groupActorID, so its Follow goes to Tidepool. Lemmy
+// 0.19's federation queue skips every activity queued before its worker for
+// an instance first starts, and a first follow of a community on an instance
+// this Lemmy has never sent to is queued just before that worker spawns. So
+// a follow still Pending after 10 seconds is checked against Tidepool's
+// inbox: when Tidepool never recorded the Follow it is sent once more (a
+// fresh Follow id); when Tidepool did record it, nothing is re-sent, and a
+// follow that then stays Pending fails as a lost Accept, not as the race.
+func (c *lemmyClient) followHostedGroup(t *testing.T, communityID int, groupActorID string) {
+	t.Helper()
+	actorID := c.myActorID(t)
+	db := openTidepoolDB(t)
+	c.sendFollow(t, communityID)
+	deadline := time.Now().Add(eventTimeout)
+	checkAt := time.Now().Add(10 * time.Second)
+	checked, resent := false, false
+	for {
+		subscribed, last := c.followState(communityID)
+		if subscribed {
+			return
+		}
+		if !checked && last == "subscribed = Pending" && time.Now().After(checkAt) {
+			checked = true
+			if !tidepoolReceivedFollow(t, db, actorID, groupActorID) {
+				t.Logf("Tidepool never received %s's Follow of %s; sending it once more (Lemmy first-contact race)",
+					actorID, groupActorID)
+				c.sendFollow(t, communityID)
+				resent = true
+			}
+		}
+		if time.Now().After(deadline) {
+			if tidepoolReceivedFollow(t, db, actorID, groupActorID) {
+				t.Fatalf("Tidepool received %s's Follow of %s, but Lemmy %s never showed it accepted within %s (last: %s): the Accept was lost, cancelled or never sent",
+					actorID, groupActorID, c.base(), eventTimeout, last)
+			}
+			t.Fatalf("Tidepool never received a Follow of %s from %s within %s (re-sent: %t; Lemmy last: %s)",
+				groupActorID, actorID, eventTimeout, resent, last)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// sendFollow asks Lemmy to follow communityID as the client's user.
+func (c *lemmyClient) sendFollow(t *testing.T, communityID int) {
+	t.Helper()
+	if err := c.do(http.MethodPost, "/api/v3/community/follow",
+		map[string]any{"community_id": communityID, "follow": true}, nil); err != nil {
+		t.Fatalf("follow community %d on Lemmy %s: %v", communityID, c.base(), err)
+	}
+}
+
+// followState reads whether the client's user is subscribed to communityID,
+// with a description of the last state read.
+func (c *lemmyClient) followState(communityID int) (bool, string) {
+	var out struct {
+		CommunityView struct {
+			Subscribed string `json:"subscribed"`
+		} `json:"community_view"`
+	}
+	if err := c.do(http.MethodGet, fmt.Sprintf("/api/v3/community?id=%d", communityID), nil, &out); err != nil {
+		return false, "error: " + err.Error()
+	}
+	return out.CommunityView.Subscribed == "Subscribed", "subscribed = " + out.CommunityView.Subscribed
+}
+
+// myActorID is the AP actor id of the client's user.
+func (c *lemmyClient) myActorID(t *testing.T) string {
+	t.Helper()
+	var out struct {
+		MyUser struct {
+			LocalUserView struct {
+				Person struct {
+					ActorID string `json:"actor_id"`
+				} `json:"person"`
+			} `json:"local_user_view"`
+		} `json:"my_user"`
+	}
+	if err := c.do(http.MethodGet, "/api/v3/site", nil, &out); err != nil {
+		t.Fatalf("read the signed-in user on Lemmy %s: %v", c.base(), err)
+	}
+	if out.MyUser.LocalUserView.Person.ActorID == "" {
+		t.Fatalf("Lemmy %s reported no signed-in user", c.base())
+	}
+	return out.MyUser.LocalUserView.Person.ActorID
+}
+
+// tidepoolReceivedFollow reports whether Tidepool's inbox recorded a Follow of
+// groupActorID by actorID.
+func tidepoolReceivedFollow(t *testing.T, db *sql.DB, actorID, groupActorID string) bool {
+	t.Helper()
+	var received bool
+	if err := db.QueryRowContext(t.Context(), `
+		SELECT EXISTS (
+			SELECT 1 FROM inbox_events
+			WHERE type = 'Follow' AND actor_id = $1
+			  AND convert_from(payload, 'UTF8')::jsonb->>'object' = $2)`,
+		actorID, groupActorID).Scan(&received); err != nil {
+		t.Fatalf("read Tidepool's inbox for %s's Follow: %v", actorID, err)
+	}
+	return received
 }
 
 // HideCommunity sets a community's hidden flag (admin only).
@@ -1297,6 +1511,21 @@ func (c *lemmyClient) CommentContent(commentID int) (string, error) {
 	return out.CommentView.Comment.Content, nil
 }
 
+// CommentParentID reads a comment's parent comment id from its Lemmy path.
+func (c *lemmyClient) CommentParentID(commentID int) (int, error) {
+	var out struct {
+		CommentView struct {
+			Comment struct {
+				Path string `json:"path"`
+			} `json:"comment"`
+		} `json:"comment_view"`
+	}
+	if err := c.do(http.MethodGet, fmt.Sprintf("/api/v3/comment?id=%d", commentID), nil, &out); err != nil {
+		return 0, err
+	}
+	return commentParentFromPath(out.CommentView.Comment.Path)
+}
+
 // CommentIDByContent reads the community's newest comments on Lemmy once and
 // returns the id of the one with exactly content.
 func (c *lemmyClient) CommentIDByContent(communityID int, content string) (id int, found bool, err error) {
@@ -1338,6 +1567,57 @@ func (c *lemmyClient) PostScore(postID int) (int, error) {
 		return 0, err
 	}
 	return out.PostView.Counts.Score, nil
+}
+
+// PostRemovalLog reads the post's ModRemovePost modlog entries (GET
+// /api/v3/modlog; lemmy crates/api/src/site/mod_log.rs). Lemmy logs a
+// federated removal or restore under the activity's actor (lemmy
+// crates/apub/src/activities/deletion/delete.rs:142-145, undo_delete.rs:123-126)
+// and names the moderator only to an admin or moderator while
+// hide_modlog_mod_names is on (mod_log.rs:50), so read it as the lane's admin.
+func (c *lemmyClient) PostRemovalLog(postID int) ([]peerPostRemoval, error) {
+	var out lemmyModlogRemovedPosts
+	if err := c.do(http.MethodGet, fmt.Sprintf("/api/v3/modlog?type_=ModRemovePost&post_id=%d", postID), nil, &out); err != nil {
+		return nil, err
+	}
+	return out.removals(), nil
+}
+
+// CommunityBanLog reads the person's ModBanFromCommunity modlog entries in
+// the community (GET /api/v3/modlog with community_id and other_person_id;
+// lemmy crates/api_common/src/site.rs:124-133,
+// crates/db_views_moderator/src/mod_ban_from_community_view.rs:49-55). Lemmy
+// logs a federated Block or Undo Block under the activity's actor (lemmy
+// crates/apub/src/activities/block/block_user.rs:161, :214-222,
+// undo_block_user.rs:102, :136-144) and names the moderator only to an admin
+// or moderator while hide_modlog_mod_names is on (crates/api/src/site/mod_log.rs:50),
+// so read it as the lane's admin.
+func (c *lemmyClient) CommunityBanLog(communityID, personID int) ([]peerCommunityBan, error) {
+	var out lemmyModlogBannedFromCommunity
+	if err := c.do(http.MethodGet, fmt.Sprintf("/api/v3/modlog?type_=ModBanFromCommunity&community_id=%d&other_person_id=%d",
+		communityID, personID), nil, &out); err != nil {
+		return nil, err
+	}
+	return out.bans(), nil
+}
+
+// CommentCreatorBannedFromCommunity reads comment_view.creator_banned_from_community
+// (GET /api/v3/comment; lemmy crates/db_views/src/structs.rs:61-67), which
+// Lemmy computes from the community_person_ban rows a Block adds and an Undo
+// Block deletes (crates/db_views/src/comment_view.rs:48-54).
+func (c *lemmyClient) CommentCreatorBannedFromCommunity(commentID int) (bool, error) {
+	var out struct {
+		CommentView struct {
+			CreatorBannedFromCommunity *bool `json:"creator_banned_from_community"`
+		} `json:"comment_view"`
+	}
+	if err := c.do(http.MethodGet, fmt.Sprintf("/api/v3/comment?id=%d", commentID), nil, &out); err != nil {
+		return false, err
+	}
+	if out.CommentView.CreatorBannedFromCommunity == nil {
+		return false, fmt.Errorf("comment %d view carries no creator_banned_from_community", commentID)
+	}
+	return *out.CommentView.CreatorBannedFromCommunity, nil
 }
 
 // LockComment has no Lemmy 0.19 route: the /api/v3/comment scope has no

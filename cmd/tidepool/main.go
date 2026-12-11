@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -30,11 +31,15 @@ import (
 	"tidepool/internal/blobwithhold"
 	"tidepool/internal/config"
 	"tidepool/internal/consume"
+	"tidepool/internal/covesreports"
 	"tidepool/internal/db"
 	"tidepool/internal/delegation"
 	"tidepool/internal/dns"
 	"tidepool/internal/echo"
+	"tidepool/internal/fanout"
+	"tidepool/internal/groupcache"
 	"tidepool/internal/handlemigration"
+	"tidepool/internal/hostedcommunities"
 	"tidepool/internal/identity"
 	"tidepool/internal/ingest"
 	"tidepool/internal/labels"
@@ -293,6 +298,8 @@ func run(logger *slog.Logger) error {
 			return err
 		}
 	}
+	// After the migrations: its first refresh reads the federation tables.
+	startFederationMetrics(ctx, database, logger)
 
 	// A database that holds bytes in the object store, or bucket deletes
 	// still queued, cannot run in postgres mode: stop before anything binds.
@@ -372,7 +379,8 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	repoManager, err := repo.NewManager(database, identity.NewActorKeys(actors, custodian), logger,
+	actorKeys := identity.NewActorKeys(actors, custodian)
+	repoManager, err := repo.NewManager(database, actorKeys, logger,
 		repo.WithTreeCacheSize(cfg.MSTCacheSize), repo.WithBlobStore(blobStore))
 	if err != nil {
 		return err
@@ -601,6 +609,26 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
+	// Remote followers of hosted Groups get a subscription record in their
+	// Tidepool repo, minted first through the MintGate when needed. Ending a
+	// follow deletes the record at once where it can (Undo, self-Delete,
+	// consent withdrawal, admin removal) and through the sweep otherwise
+	// (host block, cancelled Accept, retries). With the switch off the sweep
+	// only finishes removals left from when it was on.
+	followerSubscriptions, err := ingest.NewFollowerSubscriptions(ingest.FollowerSubscriptionOptions{
+		DB:                  database,
+		Materializer:        materializer,
+		Repo:                repoManager,
+		MintsPerHostPerHour: cfg.PerHostIdentityMintsPerHour,
+		RemovalsOnly:        !cfg.NativeCommunityFederationEnabled,
+		Logger:              logger,
+	})
+	if err != nil {
+		return fmt.Errorf("follower subscriptions: %w", err)
+	}
+	// Set before anything else uses the materializer.
+	materializer.SetFollowsEndedHook(followerSubscriptions.AfterFollowsEnded)
+
 	// Task 11 retention pruners: ap_tombstones markers and undone
 	// vote_events rows age out like firehose events do.
 	go prune.Run(ctx, "ap_tombstones", cfg.TombstoneRetention, 0, tombstones.Prune, logger)
@@ -618,7 +646,6 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	go statsRefresher.Run(ctx)
 
 	// Per-voter feed.vote records (PLAN.md decision 21): a bridged voter with
 	// a repo gets their votes as records in that repo; everyone else stays in
@@ -678,7 +705,6 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	voteAggregator.SetRecordWriter(recordWriter)
-	go recordWriter.Run(ctx)
 	logger.Info("bridged vote records configured",
 		"mode", recordMode.String(), "dry_run", cfg.BridgedVoteRecordsDryRun,
 		"interval", cfg.BridgedVoteRecordsInterval.String(), "batch", cfg.BridgedVoteRecordsBatch,
@@ -716,7 +742,6 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	go communityReconciler.Run(ctx)
 
 	backfill, err := ingest.NewBackfill(ingest.BackfillOptions{
 		Fetcher:      apClient,
@@ -741,15 +766,50 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	// Items a walk skipped because their host was dead are retried on their
-	// schedule: one sweep at startup, then one per interval. The shutdown
-	// drain waits for the loop, so a sweep ends before the database closes.
-	var deferredRetries sync.WaitGroup
-	deferredRetries.Add(1)
-	go func() {
-		defer deferredRetries.Done()
-		runDeferredBackfillRetries(ctx, backfill, cfg.BackfillDeferredRetryInterval, cfg.BackfillDeferredRetryBatch, logger)
-	}()
+	// A hosted Group's Accept of a Follow is written by the ingest handler and
+	// delivered by the outbound worker; this enqueuer only writes the Group's
+	// activity and deliveries.
+	groupDeliveries, err := outbound.NewEnqueuer(outbound.EnqueuerOptions{
+		DB:         database,
+		Translator: outbound.NewTranslator(cfg.APUserOrigin, cfg.CovesMediaBaseURL),
+		Inboxes:    outbound.NewInboxResolver(apClient, outboundInboxTTL),
+		Actors:     store.NewAPActors(database),
+		UserOrigin: cfg.APUserOrigin,
+		Logger:     logger,
+		// Group fan-out holds deliveries to dropped follower hosts (docs/PROTOCOL.md "Dead-follower shedding").
+		HostContacts: fanoutHostContacts(cfg, database),
+	})
+	if err != nil {
+		return fmt.Errorf("group delivery enqueuer: %w", err)
+	}
+	// One instance of each, shared by the worker, the inbox door and the
+	// admin API.
+	hostedCommunities := store.NewHostedCommunities(database)
+	groupFollowers := store.NewGroupFollowers(database)
+	blockedHosts := store.NewBlockedHosts(database)
+	// One Group document cache, shared by the user origin that serves from
+	// it and every writer that invalidates it.
+	groupCache := groupcache.New(groupcache.Options{})
+	// Remote Flags of hosted Groups' subjects are filed as reports by their
+	// reporters on the Coves labeler (docs/PROTOCOL.md "Remote reports in hosted Groups"); with the switch off nothing
+	// is filed.
+	var reports ingest.ReportFiler
+	var reporterMints *ingest.FollowerSubscriptions
+	if cfg.NativeCommunityFederationEnabled {
+		labelerDID := cmp.Or(cfg.CovesLabelerDID, cfg.CovesInstanceDID)
+		reportsClient, err := covesreports.New(covesreports.Options{
+			AppViewURL: cfg.CovesAppViewURL,
+			LabelerDID: labelerDID,
+			HTTPClient: ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 20*time.Second),
+			Keys:       actorKeys,
+			Logger:     logger,
+		})
+		if err != nil {
+			return err
+		}
+		logger.Info("remote reports are filed on the Coves labeler", "audience", labelerDID+"#atproto_labeler")
+		reports, reporterMints = reportsClient, followerSubscriptions
+	}
 	handler, err := ingest.NewHandler(ingest.HandlerOptions{
 		Materializer: materializer,
 		Fetcher:      apClient,
@@ -769,10 +829,40 @@ func run(logger *slog.Logger) error {
 		Bans:           store.NewCommunityBans(database),
 		ServiceActorID: serviceActor.ID,
 		Logger:         logger,
+
+		DB:                        database,
+		UserOrigin:                cfg.APUserOrigin,
+		HostedCommunities:         hostedCommunities,
+		GroupFollowers:            groupFollowers,
+		GroupDeliveries:           groupDeliveries,
+		NativeCommunityFederation: cfg.NativeCommunityFederationEnabled,
+		HoldGroupFollows:          holdGroupFollows(cfg),
+		BlockedHosts:              blockedHosts,
+		FollowerSubscriptions:     followerSubscriptions,
+		GroupCache:                groupCache,
+		Reports:                   reports,
+		ReporterMints:             reporterMints,
 	})
 	if err != nil {
 		return err
 	}
+	// The loops that run the materializer start only now: NewHandler
+	// installs the materializer's opted-out hook, and an opt-out a loop saw
+	// before it was installed would be stamped without retracting the
+	// author's posts and comments from hosted Groups' followers.
+	go followerSubscriptions.Run(ctx, cfg.FollowerSubscriptionSweepInterval)
+	go statsRefresher.Run(ctx)
+	go recordWriter.Run(ctx)
+	go communityReconciler.Run(ctx)
+	// Items a walk skipped because their host was dead are retried on their
+	// schedule: one sweep at startup, then one per interval. The shutdown
+	// drain waits for the loop, so a sweep ends before the database closes.
+	var deferredRetries sync.WaitGroup
+	deferredRetries.Add(1)
+	go func() {
+		defer deferredRetries.Done()
+		runDeferredBackfillRetries(ctx, backfill, cfg.BackfillDeferredRetryInterval, cfg.BackfillDeferredRetryBatch, logger)
+	}()
 	queue, err := ingest.NewQueue(ingest.QueueOptions{
 		Events:    inboxEvents,
 		Processor: handler,
@@ -795,6 +885,7 @@ func run(logger *slog.Logger) error {
 		Service:                       serviceActor,
 		Fetcher:                       apClient,
 		Logger:                        logger,
+		HostContacts:                  inboundHostContacts(cfg, database),
 		IPRatePerSecond:               float64(cfg.InboxIPRatePerSecond),
 		IPRateBurst:                   cfg.InboxIPRateBurst,
 		SignerRatePerSecond:           float64(cfg.InboxSignerRatePerSecond),
@@ -802,6 +893,11 @@ func run(logger *slog.Logger) error {
 		TombstoneConfirmRatePerSecond: float64(cfg.InboxTombstoneConfirmsPerMinute) / 60,
 		TombstoneConfirmBurst:         cfg.InboxTombstoneConfirmBurst,
 		ClientIPs:                     clientIPs,
+		UserOrigin:                    cfg.APUserOrigin,
+		HostedCommunities:             hostedCommunities,
+		BlockedHosts:                  blockedHosts,
+		NativeCommunityFederation:     cfg.NativeCommunityFederationEnabled,
+		FlagsPerHostPerMinute:         cfg.FlagsPerHostPerMinute,
 	})
 	if err != nil {
 		return err
@@ -839,6 +935,14 @@ func run(logger *slog.Logger) error {
 		// below with the consumer.
 		APActors:      store.NewAPActors(database),
 		OutboundVotes: store.NewOutboundVotes(database),
+		// The instance block list and the hosted Groups' followers.
+		BlockedHosts:          blockedHosts,
+		GroupFollowers:        groupFollowers,
+		FollowerSubscriptions: followerSubscriptions,
+		// The operator purge's disable changes the moderators collections
+		// that list the persona.
+		GroupCache:    groupCache,
+		GroupsShowing: store.NewAnnounceStates(database),
 		// The refresh-profile walks derive from the run context so they
 		// stop at their next community or user once shutdown starts; the
 		// drain below waits for them, like the backfill drain.
@@ -956,6 +1060,32 @@ func run(logger *slog.Logger) error {
 	admin.SetDivergenceReconciler(divergence)
 	go divergence.Run(ctx)
 
+	// The vote-aggregate XRPC (the AppView's side-channel read).
+	votesXRPC, err := votes.NewXRPC(votes.XRPCOptions{DB: database, Logger: logger, ClientIPs: clientIPs})
+	if err != nil {
+		return err
+	}
+	votesXRPC.Routes(router)
+
+	// The Coves user origin (task 13): AP Person actors for Coves users,
+	// served on AP_USER_ORIGIN's Host. It shares this listener with the
+	// bridge's own surface, and the Host router below decides which one a
+	// request belongs to. The inbox is handed the EXISTING ingest handler —
+	// the user origin publishes a shared inbox but never a second verify
+	// pipeline.
+	personasService, err := startPersonas(ctx, cfg, personas.Options{
+		DB:           database,
+		Custodian:    custodian,
+		UserOrigin:   cfg.APUserOrigin,
+		ServiceActor: serviceActor,
+		InboxHandler: inbox.InboxHandler(),
+		MediaBaseURL: cfg.CovesMediaBaseURL,
+		GroupCache:   groupCache,
+	}, logger)
+	if err != nil {
+		return fmt.Errorf("user origin: %w", err)
+	}
+
 	// The Coves label consumer: follows the configured labeler's
 	// subscribeLabels stream and applies `!takedown` labels on hosted bridged
 	// records as blob withholds, and on native records as takedowns (Delete
@@ -968,9 +1098,12 @@ func run(logger *slog.Logger) error {
 	// records, and take down native work in it until the negation, which
 	// re-follows by provenance. The store is built after the Admin, whose
 	// community applier it runs, and started after the follow reconciler is
-	// set on it, which the negation reads to decide a re-follow. The three
-	// appliers run in the label's commit tx in this order and each activates
-	// stored labels on start.
+	// set on it, which the negation reads to decide a re-follow. With native
+	// community federation on, the hosted-Group applier (fanout) also makes
+	// the labels removal sources of hosted Group subjects, and of a hosted
+	// community itself. The appliers run in the label's commit tx in the
+	// order listed; the bridged ones activate stored labels on start, and the
+	// hosted-Group one honors a stored label at a subject's first announce.
 	// Off unless COVES_LABELER_DID is set.
 	// DID resolution and the websocket both go through the SSRF egress guard.
 	var labelsDone <-chan struct{}
@@ -982,6 +1115,8 @@ func run(logger *slog.Logger) error {
 			Actors:     store.NewAPActors(database),
 			UserOrigin: cfg.APUserOrigin,
 			Logger:     logger,
+			// Group fan-out holds deliveries to dropped follower hosts (docs/PROTOCOL.md "Dead-follower shedding").
+			HostContacts: fanoutHostContacts(cfg, database),
 		})
 		if err != nil {
 			return fmt.Errorf("takedown enqueuer: %w", err)
@@ -992,6 +1127,27 @@ func run(logger *slog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("takedowns: %w", err)
 		}
+		labelAppliers := []labels.Applier{materializer.LabelApplier()}
+		// Hosted Group subjects: the community's removal sources. It
+		// locks the hosted community row before any author or subject
+		// lock, so it runs before the bridged takedowns applier, which
+		// skips hosted Group subjects. It announces through the Group
+		// delivery enqueuer and mints and fetches nothing. It is a second
+		// fan-out Service beside the consumer's: every owed state lives
+		// in the database, so the two share nothing in memory; both take
+		// their Options from hostedFanoutOptions. The materializer applier
+		// before it takes a bare-DID label's account lock (and a record
+		// label's repo commit lock) first. It is registered whatever the
+		// native community federation switch: with the switch off it still
+		// moves removal sources and records each transition unsent, so a
+		// takedown or its negation consumed meanwhile is sent once the
+		// switch is back on.
+		hostedLabels, err := hostedLabelApplier(cfg, database, personasService, groupDeliveries, groupCache, logger)
+		if err != nil {
+			return err
+		}
+		labelAppliers = append(labelAppliers, hostedLabels)
+		labelAppliers = append(labelAppliers, takedowns.LabelApplier(), admin.CommunityLabelApplier())
 		labelConsumer, err := labels.NewConsumer(labels.ConsumerOptions{
 			LabelerDID: cfg.CovesLabelerDID,
 			Resolver: &labels.Resolver{
@@ -999,8 +1155,7 @@ func run(logger *slog.Logger) error {
 				HTTPClient:            ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second),
 				AllowInsecureEndpoint: cfg.AllowPrivateAddresses,
 			},
-			Store: labels.NewPostgresStore(database,
-				materializer.LabelApplier(), takedowns.LabelApplier(), admin.CommunityLabelApplier()),
+			Store:          labels.NewPostgresStore(database, labelAppliers...),
 			Logger:         logger,
 			NetDialContext: ap.NewGuardedDialContext(cfg.AllowPrivateAddresses),
 		})
@@ -1016,29 +1171,16 @@ func run(logger *slog.Logger) error {
 		}()
 	}
 
-	// The vote-aggregate XRPC (the AppView's side-channel read).
-	votesXRPC, err := votes.NewXRPC(votes.XRPCOptions{DB: database, Logger: logger, ClientIPs: clientIPs})
+	// Native community federation (docs/PROTOCOL.md "Hosted community Groups"): reconcile the communities the
+	// configured Coves instance hosts into Groups, then keep their subscriber
+	// counts fresh. Off, nothing here runs or reaches the AppView.
+	//
+	// communityRecords is the consumer's community record handler, a nil
+	// interface with the switch off (hostedCommunityRecords).
+	newHostedResolver := func() (hostedcommunities.HandleResolver, error) { return newHandleResolver(cfg, logger) }
+	communityRecords, err := hostedCommunityRecords(ctx, cfg, personasService, database, newHostedResolver, logger)
 	if err != nil {
 		return err
-	}
-	votesXRPC.Routes(router)
-
-	// The Coves user origin (task 13): AP Person actors for Coves users,
-	// served on AP_USER_ORIGIN's Host. It shares this listener with the
-	// bridge's own surface, and the Host router below decides which one a
-	// request belongs to. The inbox is handed the EXISTING ingest handler —
-	// the user origin publishes a shared inbox but never a second verify
-	// pipeline.
-	personasService, err := personas.New(personas.Options{
-		DB:           database,
-		Custodian:    custodian,
-		UserOrigin:   cfg.APUserOrigin,
-		ServiceActor: serviceActor,
-		InboxHandler: inbox.InboxHandler(),
-		MediaBaseURL: cfg.CovesMediaBaseURL,
-	})
-	if err != nil {
-		return fmt.Errorf("user origin: %w", err)
 	}
 
 	// The Jetstream consumer (task 14): the atproto half of the world this
@@ -1049,7 +1191,7 @@ func run(logger *slog.Logger) error {
 	if cfg.ConsumerEnabled {
 		var acceptEngine *accept.Engine
 		var purger *outbound.Purger
-		consumerDone, acceptEngine, purger, err = startConsumer(ctx, cfg, database, repoManager, personasService, apClient, personasService, outboundSwitches, logger)
+		consumerDone, acceptEngine, purger, err = startConsumer(ctx, cfg, database, repoManager, personasService, apClient, hostLimits, personasService, outboundSwitches, communityRecords, groupCache, logger)
 		if err != nil {
 			return err
 		}
@@ -1283,26 +1425,14 @@ func startConsumer(
 	repoManager *repo.Manager,
 	minter consume.ActorMinter,
 	apClient *ap.Client,
+	hostLimits *ap.HostLimits,
 	signers outbound.SignerProvider,
 	switches *outbound.ConfigSwitches,
+	communityRecords consume.CommunityRecordHandler,
+	groupCache *groupcache.Cache,
 	logger *slog.Logger,
 ) (<-chan struct{}, *accept.Engine, *outbound.Purger, error) {
-	// The most SSRF-exposed egress in the bridge: the well-known host comes
-	// from a DID document a stranger controls, so it shares the AP client's
-	// guard rather than using a bare http.Client.
-	resolver, err := consume.NewHandleResolver(consume.ResolverOptions{
-		PLCDirectoryURL: cfg.PLCDirectoryURL,
-		HTTPClient:      ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second),
-		UserAgent:       cfg.UserAgent,
-		// DNS is the first half of handle verification and covers every
-		// self-hosted handle that publishes no well-known.
-		LookupTXT: consume.DefaultLookupTXT,
-		Logger:    logger,
-		// The #account confirmation read (getRepoStatus) may use an http PDS
-		// endpoint only where the egress guard is off too (development); the
-		// terminal deleted confirmation stays https-only regardless.
-		AllowInsecureStatusEndpoint: cfg.AllowPrivateAddresses,
-	})
+	resolver, err := newHandleResolver(cfg, logger)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("consumer: handle resolver: %w", err)
 	}
@@ -1322,12 +1452,15 @@ func startConsumer(
 		Actors:     store.NewAPActors(database),
 		UserOrigin: cfg.APUserOrigin,
 		Logger:     logger,
+		// Group fan-out holds deliveries to dropped follower hosts (docs/PROTOCOL.md "Dead-follower shedding").
+		HostContacts: fanoutHostContacts(cfg, database),
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("consumer: outbound enqueuer: %w", err)
 	}
 
 	var worker *outbound.Worker
+	var hostProbe *outbound.HostProbe
 	if cfg.OutboundWorkers > 0 {
 		worker, err = outbound.NewWorker(outbound.WorkerOptions{
 			DB:       database,
@@ -1342,9 +1475,27 @@ func startConsumer(
 			// serves every image it carries.
 			MediaBaseURL:     cfg.CovesMediaBaseURL,
 			MediaProbeClient: ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, mediaProbeTimeout),
+			// Group-signed deliveries (a hosted Group's Announces and its
+			// Accept of a Follow) go out only to its followers, and only
+			// while the Group federates, but for a deleted Group's
+			// Delete{Group} and a removed Group's moderation Announce{Delete}.
+			HostedCommunities:         store.NewHostedCommunities(database),
+			GroupFollowers:            store.NewGroupFollowers(database),
+			NativeCommunityFederation: cfg.NativeCommunityFederationEnabled,
+			GroupCache:                groupCache,
+			// Group fan-out is capped and paced per host (docs/PROTOCOL.md "Group fan-out pacing"), and a
+			// host's delivery outcomes feed its fan-out contact state.
+			HostConcurrency: cfg.OutboundHostConcurrency,
+			HostRate:        cfg.OutboundHostRate,
+			HostLimits:      hostLimits,
+			HostContacts:    store.NewHostContacts(database),
 		})
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("consumer: outbound worker: %w", err)
+		}
+		hostProbe, err = followerHostProbe(cfg, database, logger)
+		if err != nil {
+			return nil, nil, nil, err
 		}
 	}
 
@@ -1379,7 +1530,10 @@ func startConsumer(
 	// every vote peers still hold, and a 410 on the actor document. Reached from
 	// TWO doors — an explicit deleteRemote=true record, and a CONFIRMED account
 	// deletion — and never inferred from either.
-	purger := outbound.NewPurger(database, cfg.APUserOrigin, enqueuer).WithLogger(logger)
+	purger := outbound.NewPurger(database, cfg.APUserOrigin, enqueuer).
+		WithNativeCommunityFederation(cfg.NativeCommunityFederationEnabled).
+		WithGroupCache(groupCache).
+		WithLogger(logger)
 
 	// The TERMINAL tier (decision 19): a #account status of deleted is a claim
 	// about a moment that may have passed, so this confirms it against PLC and
@@ -1407,27 +1561,30 @@ func startConsumer(
 		return nil, nil, nil, fmt.Errorf("consumer: account takedowns: %w", err)
 	}
 
-	dispatcher, err := consume.NewDispatcher(consume.Options{
-		DB:         database,
-		Actors:     minter,
-		Resolver:   resolver,
-		Enqueuer:   enqueuer,
-		Engine:     engine,
-		Terminator: terminator,
-		// The record door: enabled=false + deleteRemote=true, written by the
-		// user themselves, so no confirmation is owed — the record IS the
-		// instruction.
-		RemoteDeleter: purger,
-		// Reads committed records so a subject's community resolves for
-		// mappings written before migration 016 filled community_did.
-		Records:    repoManager,
-		UserOrigin: cfg.APUserOrigin,
-		Logger:     logger,
-		// A transient #account status is confirmed against the DID's PDS
-		// before it moves an object takedown source, in both directions.
-		AccountStatus:    resolver,
+	// The hosted-community fan-out (native community federation): acceptance
+	// records in hosted Group repos and native posts in them are announced by
+	// the Group to its followers; it also consumes community removal records
+	// and moves the PDS account-status takedown source of a DID's hosted-Group
+	// subjects. It is wired whatever the switch: with the switch off it skips
+	// acceptances, creates and edits unclaimed and records removals, author
+	// deletes and takedown lifts unsent, for the owed-transition retry once
+	// the switch is back on.
+	seams, err := withHostedFanout(cfg, database, dispatcherSeams{
+		Minter:           minter,
+		Resolver:         resolver,
+		Enqueuer:         enqueuer,
+		Engine:           engine,
+		Terminator:       terminator,
+		Purger:           purger,
+		Records:          repoManager,
 		AccountTakedowns: accountTakedowns,
+		GroupCache:       groupCache,
+		Logger:           logger,
 	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dispatcher, err := consume.NewDispatcher(dispatcherOptions(cfg, database, communityRecords, seams))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("consumer: dispatcher: %w", err)
 	}
@@ -1480,6 +1637,15 @@ func startConsumer(
 		}
 		logger.Info("outbound delivery workers started",
 			"count", cfg.OutboundWorkers, "dry_run", cfg.OutboundDryRun, "global_disabled", cfg.OutboundDisabled)
+		// The dead-host sweep and nodeinfo probe run where the worker
+		// does: a restore releases deliveries only a worker sends.
+		if hostProbe != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				hostProbe.Run(ctx, hostProbeTick)
+			}()
+		}
 	}
 
 	done := make(chan struct{})
@@ -1561,6 +1727,225 @@ func startDelegation(ctx context.Context, cfg *config.Config, actors store.Bridg
 	admin.SetDNSReconciler(reconciler)
 	go reconciler.Run(ctx)
 	return reconciler, nil
+}
+
+// startPersonas builds the user origin's personas service under the native
+// community federation switch and ensures the service moderation Person.
+// Only a persona already holding the name (personas.ErrModerationNameTaken)
+// is logged at ERROR and does not stop the bridge: only native community
+// federation needs that Person, and the rest of the bridge serves without it.
+// Any other ensure error fails start.
+func startPersonas(ctx context.Context, cfg *config.Config, opts personas.Options, logger *slog.Logger) (*personas.Service, error) {
+	opts.NativeCommunityFederation = cfg.NativeCommunityFederationEnabled
+	service, err := personas.New(opts)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := service.EnsureModerationPerson(ctx); err != nil {
+		if !errors.Is(err, personas.ErrModerationNameTaken) {
+			return nil, fmt.Errorf("ensure service moderation person: %w", err)
+		}
+		logger.Error("service moderation person not minted; native community federation has no moderation actor",
+			"local_part", personas.ModerationLocalPart, "error", err)
+	}
+	return service, nil
+}
+
+// dispatcherSeams are the consumer dispatcher's collaborators built in
+// startConsumer.
+type dispatcherSeams struct {
+	// HostedPosts is the hosted-community fan-out, wired whatever the switch.
+	HostedPosts consume.HostedPostHandler
+	// CommunityRemovals is the same fan-out's removal record handler.
+	CommunityRemovals consume.CommunityRemovalHandler
+	// HostedAccountStatus is the same fan-out's account-status takedown
+	// source of hosted-Group subjects.
+	HostedAccountStatus consume.HostedAccountStatus
+	Minter              consume.ActorMinter
+	Resolver            *consume.HandleResolver
+	Enqueuer            *outbound.Enqueuer
+	Engine              *accept.Engine
+	Terminator          *optout.Terminator
+	Purger              *outbound.Purger
+	Records             *repo.Manager
+	AccountTakedowns    *outbound.Takedowns
+	Logger              *slog.Logger
+	// GroupCache is invalidated after a federation record changes a persona.
+	GroupCache groupcache.Invalidator
+}
+
+// withHostedFanout builds the hosted-community fan-out from seams'
+// collaborators and sets it as seams' hosted post, community removal and
+// account-status handlers. It is wired whatever the native community
+// federation switch (see startConsumer).
+func withHostedFanout(cfg *config.Config, database *sql.DB, seams dispatcherSeams) (dispatcherSeams, error) {
+	fanoutService, err := fanout.New(hostedFanoutOptions(cfg, database, cfg.APUserOrigin, seams.Enqueuer,
+		seams.Resolver, seams.Minter, seams.Resolver, seams.GroupCache, seams.Logger))
+	if err != nil {
+		return seams, fmt.Errorf("consumer: hosted-community fan-out: %w", err)
+	}
+	seams.HostedPosts, seams.CommunityRemovals, seams.HostedAccountStatus = fanoutService, fanoutService, fanoutService
+	return seams, nil
+}
+
+// hostedLabelApplier builds the hosted-Group label applier: a hosted Group
+// fan-out Service's LabelApplier, announcing through groupDeliveries. It is
+// built whatever the native community federation switch (see run).
+func hostedLabelApplier(cfg *config.Config, database *sql.DB, personasService *personas.Service,
+	groupDeliveries *outbound.Enqueuer, groupCache groupcache.Invalidator, logger *slog.Logger) (labels.Applier, error) {
+	handleResolver, err := newHandleResolver(cfg, logger)
+	if err != nil {
+		return nil, fmt.Errorf("hosted-Group label applier: handle resolver: %w", err)
+	}
+	hostedLabels, err := fanout.New(hostedFanoutOptions(cfg, database, personasService.UserOrigin(),
+		groupDeliveries, handleResolver, personasService, handleResolver, groupCache, logger))
+	if err != nil {
+		return nil, fmt.Errorf("hosted-Group label applier: %w", err)
+	}
+	return hostedLabels.LabelApplier(), nil
+}
+
+// dispatcherOptions is the consumer dispatcher's configuration.
+// communityRecords is a required argument, not a seams field, so a caller
+// cannot leave it out: it is hostedCommunityRecords' result.
+func dispatcherOptions(cfg *config.Config, database *sql.DB, communityRecords consume.CommunityRecordHandler, seams dispatcherSeams) consume.Options {
+	return consume.Options{
+		DB:         database,
+		Actors:     seams.Minter,
+		Resolver:   seams.Resolver,
+		Enqueuer:   seams.Enqueuer,
+		Engine:     seams.Engine,
+		Terminator: seams.Terminator,
+		// The record door: enabled=false + deleteRemote=true, written by the
+		// user themselves, so no confirmation is owed — the record IS the
+		// instruction.
+		RemoteDeleter: seams.Purger,
+		// Reads committed records so a subject's community resolves for
+		// mappings written before migration 016 filled community_did.
+		Records:    seams.Records,
+		UserOrigin: cfg.APUserOrigin,
+		Logger:     seams.Logger,
+		// A transient #account status is confirmed against the DID's PDS
+		// before it moves an object takedown source, in both directions.
+		AccountStatus:    seams.Resolver,
+		AccountTakedowns: seams.AccountTakedowns,
+		// Hosted community profile and roster records (native community
+		// federation); nil with the switch off.
+		CommunityRecords:    communityRecords,
+		HostedPosts:         seams.HostedPosts,
+		CommunityRemovals:   seams.CommunityRemovals,
+		HostedAccountStatus: seams.HostedAccountStatus,
+		CommunityBans:       communityBans(communityRecords),
+		// A hosted community repo's #account frame queues its durable
+		// account check whatever the switch; the reconciler drains the
+		// queue once the switch is on.
+		CommunityAccounts: hostedcommunities.NewAccountChecks(database),
+		// An opt-out or re-enable changes the moderators collections that
+		// list the persona.
+		GroupCache: seams.GroupCache,
+	}
+}
+
+// holdGroupFollows reports whether the inbox parks every Follow of a hosted
+// Group: only with the consumer off. Delivery workers run only inside the
+// consumer, so with it off a Follow's Accept could not go out, and Follows
+// wait in the queue.
+func holdGroupFollows(cfg *config.Config) bool {
+	return !cfg.ConsumerEnabled
+}
+
+// The hosted community reconciler is the consumer's ban handler
+// (communityBans), asserted at compile time so the runtime type assertion
+// there cannot silently answer nil.
+var _ consume.CommunityBanHandler = (*hostedcommunities.Reconciler)(nil)
+
+// communityBans is the consumer's ban record handler: the hosted community
+// reconciler that handles community records, or, with the switch off (no
+// community record handler), a nil interface and never a typed nil, so ban
+// records are skipped before the rev gate. They are not replayed: the start
+// reconcile with the switch on reloads each Group's ban mirror instead.
+func communityBans(communityRecords consume.CommunityRecordHandler) consume.CommunityBanHandler {
+	bans, ok := communityRecords.(consume.CommunityBanHandler)
+	if !ok {
+		return nil
+	}
+	return bans
+}
+
+// newHandleResolver builds the verified DID-to-handle resolver.
+func newHandleResolver(cfg *config.Config, logger *slog.Logger) (*consume.HandleResolver, error) {
+	// The most SSRF-exposed egress in the bridge: the well-known host comes
+	// from a DID document a stranger controls, so it shares the AP client's
+	// guard rather than using a bare http.Client.
+	return consume.NewHandleResolver(consume.ResolverOptions{
+		PLCDirectoryURL: cfg.PLCDirectoryURL,
+		HTTPClient:      ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second),
+		UserAgent:       cfg.UserAgent,
+		// DNS is the first half of handle verification and covers every
+		// self-hosted handle that publishes no well-known.
+		LookupTXT: consume.DefaultLookupTXT,
+		Logger:    logger,
+		// The #account confirmation read (getRepoStatus) may use an http PDS
+		// endpoint only where the egress guard is off too (development); the
+		// terminal deleted confirmation stays https-only regardless.
+		AllowInsecureStatusEndpoint: cfg.AllowPrivateAddresses,
+	})
+}
+
+// hostProbeTick is how often the dead-host sweep runs: it holds, expires
+// and probes, and each dead host is probed on its schedule
+// (store.HostProbeOffset). A verified inbound delivery from a dead
+// host restores it sooner.
+const hostProbeTick = 5 * time.Minute
+
+// fanoutHostContacts is the host contact store Group fan-out writes new
+// deliveries to dropped hosts held with, or nil when no outbound worker runs
+// here (workers run only inside the consumer) or OUTBOUND_DISABLED is set:
+// only a worker's failures drop a host, and under an emergency stop rows
+// only queue (written pending; the claim holds them after the stop).
+func fanoutHostContacts(cfg *config.Config, database *sql.DB) store.HostContacts {
+	if !cfg.ConsumerEnabled || cfg.OutboundWorkers <= 0 || cfg.OutboundDisabled {
+		return nil
+	}
+	return store.NewHostContacts(database)
+}
+
+// inboundHostContacts is the host contact store the inbox restores a dead
+// host through on its verified inbound activity, or nil under an emergency
+// stop (OUTBOUND_WORKERS=0 or OUTBOUND_DISABLED): a stop restores nothing.
+func inboundHostContacts(cfg *config.Config, database *sql.DB) store.HostContacts {
+	if cfg.OutboundWorkers <= 0 || cfg.OutboundDisabled {
+		return nil
+	}
+	return store.NewHostContacts(database)
+}
+
+// followerHostProbe builds the nodeinfo probe of dead follower hosts, or
+// nil while the native community federation switch is off: no follower host
+// is then sent nodeinfo requests. The caller runs it only where delivery
+// workers run.
+func followerHostProbe(cfg *config.Config, database *sql.DB, logger *slog.Logger) (*outbound.HostProbe, error) {
+	if !cfg.NativeCommunityFederationEnabled {
+		return nil, nil
+	}
+	probeFetcher, err := nodeinfo.NewFetcher(ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second), cfg.UserAgent)
+	if err != nil {
+		return nil, fmt.Errorf("consumer: host probe fetcher: %w", err)
+	}
+	probe, err := outbound.NewHostProbe(outbound.HostProbeOptions{
+		Contacts:   store.NewHostContacts(database),
+		Instances:  store.NewInstances(database),
+		Discoverer: probeFetcher,
+		Scheme:     cfg.BridgeScheme,
+		Logger:     logger,
+		// OUTBOUND_DISABLED: the sweep holds, expires, probes and restores
+		// nothing.
+		Disabled: cfg.OutboundDisabled,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("consumer: host probe: %w", err)
+	}
+	return probe, nil
 }
 
 // newPLCUpdateBudget builds the separate handle-update budget when

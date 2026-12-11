@@ -267,6 +267,19 @@ func postV2Frame(did, rev, rkey, communityDID string) []byte {
 		did, rev, rkey, communityDID))
 }
 
+// communityRecordFrame is a commit in a community's own repo: a
+// community.profile or community.moderator record. A delete carries no record.
+func communityRecordFrame(did, rev, collection, rkey, operation, record string) []byte {
+	body := ""
+	if operation != "delete" {
+		body = fmt.Sprintf(`,"cid":"bafyreievgu2ty7qbiaaom5zhmkznsnajuzideek3lo7e65dwqlrvrxnmo4","record":%s`, record)
+	}
+	return []byte(fmt.Sprintf(
+		`{"did":%q,"time_us":6250,"kind":"commit","commit":{"rev":%q,"operation":%q,`+
+			`"collection":%q,"rkey":%q%s}}`,
+		did, rev, operation, collection, rkey, body))
+}
+
 // unwantedFrame is a collection this consumer never subscribed to. Jetstream's
 // wantedCollections should keep them off the wire, but a shared feed or a
 // redriven legacy frame can still deliver one.

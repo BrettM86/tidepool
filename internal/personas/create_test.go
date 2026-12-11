@@ -158,6 +158,68 @@ func TestCreateActorForDID_CollisionSuffix(t *testing.T) {
 	}
 }
 
+// insertTestGroup writes a Group actor row named localPart on the user
+// origin straight through the store (nothing mints Groups yet) and removes it
+// when the test ends.
+func insertTestGroup(t *testing.T, database *sql.DB, localPart string) *store.APActor {
+	t.Helper()
+	did := testDID(t)
+	group, err := store.NewAPActors(database).Create(t.Context(), store.APActor{
+		DID:              did,
+		Kind:             store.ActorTypeGroup,
+		ActorID:          userOrigin + "/ap/actor/" + did,
+		NormalizedOrigin: userHost,
+		LocalPart:        localPart,
+		RSAKeySealed:     []byte{0x01, 0x02, 0x03},
+		RSAKeyVersion:    1,
+		PublicKeyPEM:     "-----BEGIN PUBLIC KEY-----\nGROUP\n-----END PUBLIC KEY-----\n",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, group)
+	t.Cleanup(func() {
+		_, _ = database.ExecContext(context.Background(), `DELETE FROM ap_actors WHERE did = $1`, did)
+	})
+	return group
+}
+
+// insertFederatingTestGroup is insertTestGroup plus the public
+// hosted_communities row that makes the Group federate once the service's
+// NativeCommunityFederation switch is on.
+func insertFederatingTestGroup(t *testing.T, database *sql.DB, localPart string) *store.APActor {
+	t.Helper()
+	group := insertTestGroup(t, database, localPart)
+	require.NoError(t, store.NewHostedCommunities(database).Upsert(t.Context(), store.HostedCommunity{
+		DID:        group.DID,
+		ActorID:    group.ActorID,
+		Name:       localPart,
+		Handle:     "c-" + localPart + ".coves.social",
+		Visibility: "public",
+	}))
+	t.Cleanup(func() {
+		_, _ = database.ExecContext(context.Background(), `DELETE FROM hosted_communities WHERE did = $1`, group.DID)
+	})
+	return group
+}
+
+// TestCreateActorForDID_GroupNameDoesNotSuffixPerson: local parts are unique
+// per kind, so a Group already named tech does not push a Person minted from
+// tech.coves.social to tech-2.
+func TestCreateActorForDID_GroupNameDoesNotSuffixPerson(t *testing.T) {
+	database := personasTestDB(t)
+	svc, _ := newTestService(t, database)
+	insertTestGroup(t, database, "tech")
+
+	person, err := svc.CreateActorForDID(t.Context(), testDID(t), "tech.coves.social")
+	t.Cleanup(func() {
+		if person != nil {
+			_, _ = database.ExecContext(context.Background(), `DELETE FROM ap_actors WHERE did = $1`, person.DID)
+		}
+	})
+	require.NoError(t, err)
+	require.NotNil(t, person)
+	assert.Equal(t, "tech", person.LocalPart, "a Group tech must not suffix the Person to tech-2")
+}
+
 // TestCreateActorForDID_ConcurrentDistinctDIDs proves the suffix search is
 // driven by the unique violation, not by a SELECT-then-INSERT pre-check: N
 // simultaneous mints of the same derived local part must all land, each with
@@ -378,4 +440,28 @@ func TestCreateActorForDID_NamespaceExhaustion(t *testing.T) {
 		"exhaustion is a branchable condition, not a message to grep: got %v", err)
 	assert.False(t, errors.IsAlreadyExists(err),
 		"exhaustion is not a conflict a caller can resolve by re-reading: got %v", err)
+}
+
+// TestCreateGroupForCommunity_NameKeepsItsOwnPrefix (final review
+// suggestion): a Group's name is its Coves community name, lowercased. The
+// "c-" handle prefix is never part of a Coves name, so a name that itself
+// starts with "c-" in any case keeps it (Coves serves "c-tech" as
+// !c-tech@, from its handle c-c-tech.<domain>), and the communities "tech"
+// and "c-tech" mint distinct Groups instead of colliding.
+func TestCreateGroupForCommunity_NameKeepsItsOwnPrefix(t *testing.T) {
+	database := personasTestDB(t)
+	svc, _ := newTestService(t, database)
+	ctx := t.Context()
+
+	plain, err := svc.CreateGroupForCommunity(ctx, "did:plc:groupnametech", "tech")
+	require.NoError(t, err)
+	assert.Equal(t, "tech", plain.LocalPart)
+
+	prefixed, err := svc.CreateGroupForCommunity(ctx, "did:plc:groupnamectech", "c-tech")
+	require.NoError(t, err, "a community named c-tech does not collide with one named tech")
+	assert.Equal(t, "c-tech", prefixed.LocalPart)
+
+	mixed, err := svc.CreateGroupForCommunity(ctx, "did:plc:groupnamecdocs", "C-Docs")
+	require.NoError(t, err)
+	assert.Equal(t, "c-docs", mixed.LocalPart, "the name's case does not change what is kept")
 }

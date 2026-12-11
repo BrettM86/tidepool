@@ -276,12 +276,12 @@ type failAbandonOnce struct {
 	failed bool
 }
 
-func (a *failAbandonOnce) AbandonPendingHandle(ctx context.Context, did, expectedPending string, onPLCReverted func(ctx context.Context, tx *sql.Tx, actor *store.BridgedActor) error) (*store.BridgedActor, error) {
+func (a *failAbandonOnce) AbandonPendingHandle(ctx context.Context, did, expectedPending string, lockCommits func(ctx context.Context, tx *sql.Tx) error, onPLCReverted func(ctx context.Context, tx *sql.Tx, actor *store.BridgedActor) error) (*store.BridgedActor, error) {
 	if !a.failed {
 		a.failed = true
 		return nil, stderrors.New("abandon unavailable")
 	}
-	return a.BridgedActors.AbandonPendingHandle(ctx, did, expectedPending, onPLCReverted)
+	return a.BridgedActors.AbandonPendingHandle(ctx, did, expectedPending, lockCommits, onPLCReverted)
 }
 
 // cancelDuringPostTransport lets the POST land at PLC, then cancels the run

@@ -73,6 +73,14 @@ func (c *manualClock) Advance(delay time.Duration) {
 	}
 }
 
+// AdvanceHoldingWaiters moves the clock like Advance but releases no
+// waiter: a later Advance(0) does.
+func (c *manualClock) AdvanceHoldingWaiters(delay time.Duration) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.now = c.now.Add(delay)
+}
+
 // Wait blocks until the clock reaches now+delay or ctx ends.
 func (c *manualClock) Wait(ctx context.Context, delay time.Duration) error {
 	c.mutex.Lock()
@@ -179,7 +187,8 @@ type plcPost struct {
 // renameRateLimited the first POST to renameDID is answered 429 Retry-After 60,
 // with mintRateLimited so is the first POST to any other DID, and with
 // rateLimitedPost so is the POST of that ordinal, counting from 1. A set
-// retryAfter replaces the 60.
+// retryAfter replaces the 60. A hook set by setOnPost runs inside each POST,
+// outside the mutex and before the answer, with the POSTed path.
 type scriptedPLC struct {
 	clock             *manualClock
 	last              map[string]any
@@ -188,8 +197,16 @@ type scriptedPLC struct {
 	rateLimitedPost   int
 	retryAfter        string
 
-	mutex sync.Mutex
-	posts []plcPost
+	mutex  sync.Mutex
+	posts  []plcPost
+	onPost func(path string)
+}
+
+// setOnPost installs hook to run inside every later POST.
+func (p *scriptedPLC) setOnPost(hook func(path string)) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.onPost = hook
 }
 
 func (p *scriptedPLC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -208,7 +225,11 @@ func (p *scriptedPLC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if p.rateLimitedPost == len(p.posts) {
 			rateLimited = true
 		}
+		onPost := p.onPost
 		p.mutex.Unlock()
+		if onPost != nil {
+			onPost(r.URL.Path)
+		}
 		if rateLimited {
 			w.Header().Set("Retry-After", cmp.Or(p.retryAfter, "60"))
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -851,4 +872,48 @@ func TestMint_HeldInHandleCheckTakesItsTokenAtSubmit(t *testing.T) {
 				"the mint POST arrived at clock offset %s, inside the pause", mintPosts[0].at.Sub(clockStart))
 		})
 	}
+}
+
+// countingAdmission admits every follower mint and counts the admissions.
+type countingAdmission struct {
+	mutex    sync.Mutex
+	admitted int
+}
+
+func (a *countingAdmission) admit(context.Context) (func(), error) {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+	a.admitted++
+	return func() {
+		a.mutex.Lock()
+		defer a.mutex.Unlock()
+		a.admitted--
+	}, nil
+}
+
+// A follower mint does not take a token that has come free while an author
+// mint waits for it in-process (withBudgetWait) but has not woken yet: the
+// follower is refused without charging its admission, and the author takes
+// the token.
+func TestMintGate_FollowerMintLeavesTheTokenToAWaitingAuthor(t *testing.T) {
+	fixture := newMintFixture(t, false)
+	close(fixture.actors.release)
+	gate := fixture.gate(t)
+	ctx := t.Context()
+	require.NoError(t, fixture.budget.Wait(ctx), "a fresh budget admits one write")
+
+	author := fixture.startMint(withBudgetWait(ctx), gate, "author")
+	fixture.clock.AwaitWaiters(author)
+	requireStillBlocked(t, author, "the author waits for the next slot")
+	fixture.clock.AdvanceHoldingWaiters(12 * time.Second)
+
+	admission := &countingAdmission{}
+	err := fixture.startMint(withFollowerMint(ctx, admission), gate, "follower").result(t)
+	require.ErrorIs(t, err, ErrMintRateExceeded, "the follower is refused while the author waits")
+	assert.Equal(t, 0, admission.admitted, "the refused follower charged nothing")
+	assert.Empty(t, fixture.plc.recordedPosts(), "the follower took no token")
+
+	fixture.clock.Advance(0)
+	require.NoError(t, author.result(t), "the author takes the slot's token")
+	require.Len(t, fixture.plc.recordedPosts(), 1, "one PLC POST: the author's")
 }

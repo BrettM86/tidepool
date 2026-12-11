@@ -153,15 +153,17 @@ endif
 # AP_USER_ORIGIN's host (docker-compose.e2e.yml), which the suite also reads
 # (apUserHost): PieFed rejects a comment ap_id whose host has no top-level
 # domain, so the piefed, pylova and mbin lanes name native authors' origin
-# coves-users.test.
-ifneq ($(filter piefed pylova mbin,$(PEER)),)
+# coves-users.test. The lemmy019 lane does too: a native-space account
+# <label>.coves-users.test is then the Person <label>, which the hosted
+# community scenario needs for a user and a community sharing one name.
+ifneq ($(filter lemmy019 piefed pylova mbin,$(PEER)),)
 e2e e2e-up e2e-test: export AP_USER_E2E_HOST := coves-users.test
 endif
 # The peer API ports e2e-up reports: each lane's handle-tls loopback ports.
 ifeq ($(PEER),lemmy10)
 E2E_PEER_PORTS = lemmy10 127.0.0.1:$(or $(LEMMY10_E2E_PORT),8543) (via handle-tls)
 else ifeq ($(PEER),piefed)
-E2E_PEER_PORTS = piefed 127.0.0.1:$(or $(PIEFED_E2E_PORT),8544) (via handle-tls, https, SNI and Host piefed.test)
+E2E_PEER_PORTS = piefed 127.0.0.1:$(or $(PIEFED_E2E_PORT),8544) and piefed2 127.0.0.1:$(or $(PIEFED2_E2E_PORT),8547) (via handle-tls, https, SNI and Host piefed.test / piefed2.test)
 else ifeq ($(PEER),pylova)
 E2E_PEER_PORTS = pylova 127.0.0.1:$(or $(PYLOVA_E2E_PORT),8545) (via handle-tls, https, SNI and Host pylova.test)
 else ifeq ($(PEER),mbin)
@@ -169,6 +171,11 @@ E2E_PEER_PORTS = mbin 127.0.0.1:$(or $(MBIN_E2E_PORT),8546) (via handle-tls, htt
 else
 E2E_PEER_PORTS = lemmy 127.0.0.1:$(or $(LEMMY_E2E_PORT),8541) and lemmy2 127.0.0.1:$(or $(LEMMY2_E2E_PORT),8542) (via handle-tls)
 endif
+
+# The suite's go test timeout. The relay (indigo cmd/relay) redials the
+# bridge with a 2s, 4s, 6s... backoff after each restartTidepool, about 10s
+# per restart, so a full lane runs close to 30 minutes.
+E2E_TEST_TIMEOUT := 45m
 
 e2e: ## Full e2e run: build + start the stack, run the suite, tear down (-v)
 	@echo "$(GREEN)Starting e2e stack (first run builds Lemmy from source — grab a coffee)...$(RESET)"
@@ -181,7 +188,7 @@ e2e: ## Full e2e run: build + start the stack, run the suite, tear down (-v)
 		exit $$up_status; \
 	fi; \
 	echo "$(GREEN)Stack healthy; running e2e suite...$(RESET)"; \
-	status=0; go test -tags e2e,nodynamic -count=1 -parallel 8 -timeout 30m ./tests/e2e/... || status=$$?; \
+	status=0; go test -tags e2e,nodynamic -count=1 -parallel 8 -timeout $(E2E_TEST_TIMEOUT) ./tests/e2e/... || status=$$?; \
 	echo "$(YELLOW)Tearing down e2e stack...$(RESET)"; \
 	down_status=0; $(E2E_COMPOSE) down -v --remove-orphans --timeout 1 || down_status=$$?; \
 	if [ $$down_status -ne 0 ]; then \
@@ -195,7 +202,7 @@ e2e-up: ## Start the e2e stack and leave it running (for iterating on tests)
 	@echo "$(GREEN)✓ e2e stack up: tidepool 127.0.0.1:8092, DNS 127.0.0.1:$(or $(TIDEPOOL_E2E_DNS_PORT),5380) (UDP/TCP), $(E2E_PEER_PORTS), relay 127.0.0.1:2480, reference pds 127.0.0.1:3081, jetstream 127.0.0.1:6028, coves appview 127.0.0.1:$(or $(COVES_APPVIEW_E2E_PORT),8093) (instance admin coves-admin.pds.test)$(RESET)"
 
 e2e-test: ## Run the e2e suite against an already-running stack (make e2e-up)
-	@go test -tags e2e,nodynamic -count=1 -parallel 8 -v -timeout 30m ./tests/e2e/...
+	@go test -tags e2e,nodynamic -count=1 -parallel 8 -v -timeout $(E2E_TEST_TIMEOUT) ./tests/e2e/...
 
 e2e-logs: ## Tail all e2e stack logs
 	@$(E2E_COMPOSE) logs -f

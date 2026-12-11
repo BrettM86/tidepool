@@ -10,11 +10,13 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"mime"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -234,6 +236,9 @@ func (e *CollectionTruncatedError) Unwrap() error { return ErrCollectionTruncate
 type HTTPError struct {
 	URL        string
 	StatusCode int
+	// RetryAfter is the delivery POST's parsed Retry-After header, as
+	// delta-seconds or an HTTP-date; 0 when absent, unparseable or past.
+	RetryAfter time.Duration
 	// Body is a bounded excerpt of the response body, populated on delivery
 	// POSTs and on a 400 to a GET so the caller can classify peer-specific
 	// signals (task 15's worker keys Lemmy's duplicate-activity response — a
@@ -1011,7 +1016,34 @@ func (c *Client) SendActivityAs(ctx context.Context, signer *Signer, inboxURL st
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
 	}
-	return HTTPError{URL: inboxURL, StatusCode: resp.StatusCode, Body: string(body), Method: http.MethodPost}
+	return HTTPError{
+		URL: inboxURL, StatusCode: resp.StatusCode, Body: string(body), Method: http.MethodPost,
+		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+	}
+}
+
+// parseRetryAfter reads a Retry-After value (RFC 9110 10.2.3): delta-seconds
+// or an HTTP-date. It returns 0 when the value is absent, unparseable or
+// already past, and the longest Duration when the seconds overflow one.
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil || stderrors.Is(err, strconv.ErrRange) {
+		if seconds <= 0 {
+			return 0
+		}
+		if seconds > int64(math.MaxInt64/time.Second) {
+			return math.MaxInt64
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	at, err := http.ParseTime(value)
+	if err != nil || !at.After(now) {
+		return 0
+	}
+	return at.Sub(now)
 }
 
 // sendActivityWith is the RETRYING POST loop: it marshals the activity once,
@@ -1724,6 +1756,9 @@ func (c *Client) waitForHost(ctx context.Context, rawURL string) error {
 	host := normalizeLimiterHost(parsed.Hostname())
 
 	if override := c.hostLimits.limiterFor(host); override != nil {
+		if hasReservedHostToken(ctx) {
+			return nil
+		}
 		if err := override.Wait(ctx); err != nil {
 			return fmt.Errorf("ap: rate limit wait for %s: %w: %w", host, ErrRateLimitWait, err)
 		}

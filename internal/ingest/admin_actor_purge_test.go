@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"tidepool/internal/outbound"
 	"tidepool/internal/store"
+	"tidepool/internal/testutil"
 )
 
 // THE OPERATOR PURGE: POST /admin/actors/purge.
@@ -333,6 +335,17 @@ func TestOperatorPurgeRefusals(t *testing.T) {
 		PublicKeyPEM:     "pem",
 	})
 	require.NoError(t, err, "seed a native actor of kind group")
+	_, err = store.NewAPActors(h.db).Create(ctx, store.APActor{
+		DID:              store.ModerationPersonDID,
+		Kind:             store.ActorTypePerson,
+		ActorID:          "https://coves.social/ap/actor/" + store.ModerationPersonDID,
+		NormalizedOrigin: "coves.social",
+		LocalPart:        "moderation",
+		RSAKeySealed:     []byte("sealed"),
+		RSAKeyVersion:    1,
+		PublicKeyPEM:     "pem",
+	})
+	require.NoError(t, err, "seed the service moderation Person")
 
 	// An Admin with no purger wired, over the same dependencies.
 	unwired, err := NewAdmin(h.adminOptions())
@@ -352,6 +365,7 @@ func TestOperatorPurgeRefusals(t *testing.T) {
 		{name: "missing dryRun", body: map[string]any{"did": mtAuthorDID}, bearer: true, want: http.StatusBadRequest},
 		{name: "unknown did", body: map[string]any{"did": apUnknownDID, "dryRun": false}, bearer: true, want: http.StatusNotFound},
 		{name: "group actor", body: map[string]any{"did": apGroupActorDID, "dryRun": false}, bearer: true, want: http.StatusUnprocessableEntity},
+		{name: "service moderation Person", body: map[string]any{"did": store.ModerationPersonDID, "dryRun": false}, bearer: true, want: http.StatusUnprocessableEntity},
 		{name: "no bearer", body: map[string]any{"did": mtAuthorDID, "dryRun": false}, bearer: false, want: http.StatusUnauthorized},
 		{name: "purger not wired", body: map[string]any{"did": mtAuthorDID, "dryRun": false}, bearer: true, router: unwiredRouter, want: http.StatusNotImplemented},
 	}
@@ -373,11 +387,51 @@ func TestOperatorPurgeRefusals(t *testing.T) {
 
 			assert.Empty(t, activityOfKind(t, h.db, mtAuthorDID, "Delete"), "no Delete is enqueued")
 			assert.Empty(t, activityOfKind(t, h.db, apGroupActorDID, "Delete"), "no Delete is enqueued for the group")
-			for _, did := range []string{mtAuthorDID, apGroupActorDID} {
+			for _, did := range []string{mtAuthorDID, apGroupActorDID, store.ModerationPersonDID} {
 				actor, err := store.NewAPActors(h.db).GetByDID(ctx, did)
 				require.NoError(t, err)
 				assert.Nil(t, actor.TombstonedAt, "%s is not tombstoned", did)
 			}
+			service, err := store.NewAPActors(h.db).GetByDID(ctx, store.ModerationPersonDID)
+			require.NoError(t, err)
+			assert.True(t, service.Enabled, "the service moderation Person stays enabled")
+			assert.False(t, service.DeliveryPaused, "the service moderation Person is not paused")
 		})
 	}
+}
+
+// failingPurger fails every purge.
+type failingPurger struct{}
+
+func (failingPurger) DeleteRemoteContent(context.Context, string) error {
+	return stderrors.New("injected purge failure")
+}
+
+// I1 (chunk 19): the purge's disable invalidates the cached Groups whose
+// roster holds the actor once it commits, even when the purge itself then
+// fails.
+func TestOperatorPurgeDisableInvalidatesModeratedGroups(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	newPurgeWorld(t, h, false)
+	testutil.TruncateIfExists(t, h.db, "hosted_community_roles", "hosted_communities")
+	const groupDID = "did:plc:appurgemodgroup00001"
+	_, err := h.db.ExecContext(ctx, `
+		INSERT INTO hosted_communities (did, actor_id, name, visibility)
+		VALUES ($1, 'https://coves.social/ap/actor/' || $1, 'g', 'public')`, groupDID)
+	require.NoError(t, err)
+	_, err = h.db.ExecContext(ctx, `
+		INSERT INTO hosted_community_roles (community_did, member_did, role, record_uri, record_created_at)
+		VALUES ($1, $2, 'moderator', 'at://r/1', now())`, groupDID, mtAuthorDID)
+	require.NoError(t, err)
+	invalidator := &recordingGroupInvalidator{}
+	h.admin.groupCache = invalidator
+	h.admin.groupsShowing = store.NewAnnounceStates(h.db)
+	h.admin.SetActorPurger(failingPurger{})
+
+	rec := h.adminRequest(http.MethodPost, "/admin/actors/purge",
+		map[string]any{"did": mtAuthorDID, "dryRun": false})
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+
+	assert.Equal(t, []string{groupDID}, invalidator.take())
 }

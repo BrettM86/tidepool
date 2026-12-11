@@ -34,7 +34,6 @@ var longRunningServicesWithoutHealthcheck = map[string]bool{
 // so it can never quietly find none.
 var knownOneShotServices = []string{
 	"tidepool-migrate",
-	"relay-bootstrap",
 	"pds-bootstrap",
 }
 

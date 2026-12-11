@@ -4,26 +4,22 @@ package e2e
 
 // Task 09: relay-specific assertions. Every OTHER scenario already
 // exercises the relay implicitly — Jetstream consumes the relay's firehose,
-// so no event reaches any listener without surviving bigsky's DID
-// resolution (against the local PLC), per-commit signature verification,
-// and indexing. The tests here assert the relay-side STATE that implicit
-// transit doesn't: the bridge present in the crawled-PDS registry (the
-// bridge-originated requestCrawl, task 09's definition of done) and repos
-// listed/served by the relay's own sync surface.
+// so no event reaches any listener without surviving the relay's DID
+// resolution (against the local PLC), per-commit validation, rev ordering,
+// and indexing. The relay is production's (indigo cmd/relay at the pin
+// docker-compose.prod.yml builds) with the e2e-only host-check patch
+// (e2e/relay/e2e-host-checks.patch). The tests here assert the relay-side
+// STATE that implicit transit doesn't: the bridge present in the
+// crawled-PDS registry (the bridge-originated requestCrawl, task 09's
+// definition of done) and repos listed/served by the relay's own sync
+// surface.
 //
-// Posture notes (verified against the pinned image's source, indigo bgs/):
-//   - Handle verification: the compose stack points bigsky's trial-host
-//     resolver at the bridge (HANDLE_RESOLVER_HOSTS=tidepool), so bridged
-//     handles — DNS-invisible names like alice.lemmy.tidepool — resolve via
-//     the bridge's Host-header-keyed /.well-known/atproto-did and actually
-//     verify. Had that failed, bigsky's createExternalUser treats handle
-//     failure as NON-fatal (repo kept, handle marked invalid), so this is
-//     belt on top of a safe default.
-//   - Tombstones: bigsky FILTERS tombstoned/taken-down repos out of
-//     listRepos and serves no getRepoStatus, and the bridge does not emit
-//     #account frames yet (deferred to task 11) — so consent-revoked
-//     (active:false) repo status is NOT yet observable through the relay.
-//     Tracked in FOLLOWUPS.md.
+// Posture notes (verified against the relay source, indigo cmd/relay/):
+//   - Handle verification: cmd/relay skips it (SkipHandleVerification in
+//     main.go), so bridged handles are not checked by the relay at all.
+//   - Repo status: cmd/relay lists only active accounts in listRepos and
+//     serves getRepoStatus; TestDeleteActor_ScrubsAndTombstones asserts both
+//     after the bridge's #account frame.
 
 import (
 	"testing"
@@ -33,9 +29,8 @@ import (
 // TestRelay_BridgeCrawledBySelfAnnouncement proves the bridge-originated
 // requestCrawl: the bridge's startup RequestCrawlAll (RELAY_HOSTS +
 // ALLOW_DEV_REQUEST_CRAWL, the REAL production code path) is the only
-// requestCrawl sender in the stack — the compose bootstrap merely raises
-// the relay's new-PDS-per-day limit from its fresh-database 0 — so the
-// bridge hostname appearing in the relay's PDS registry as registered,
+// requestCrawl sender for the bridge host in the stack — pds-bootstrap
+// announces only the reference PDS — so the bridge hostname appearing in the relay's PDS registry as registered,
 // with a live subscribeRepos connection, is the announcement observed
 // end-to-end rather than eyeballed in logs.
 func TestRelay_BridgeCrawledBySelfAnnouncement(t *testing.T) {

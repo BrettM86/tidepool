@@ -2,7 +2,12 @@
 
 package e2e
 
-import "testing"
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"testing"
+)
 
 // peer is one logged-in account on the fediverse peer a lane runs against,
 // selected by TIDEPOOL_E2E_PEER. It carries only the calls the
@@ -110,18 +115,115 @@ type lemmyPeer interface {
 	AwaitCommentByContent(t *testing.T, communityID int, content, commentURI string) int
 	// CommentContent reads one comment's stored content.
 	CommentContent(commentID int) (string, error)
+	// CommentParentID reads the id of the comment a comment replies to, from
+	// its stored path ("0.<ancestors>.<id>"); 0 for a top-level comment.
+	CommentParentID(commentID int) (int, error)
 	// CommentIDByContent reads the community's newest comments once and
 	// returns the id of the one with exactly content. found is false with a
 	// nil err only when the peer answered and the comment is not there.
 	CommentIDByContent(communityID int, content string) (id int, found bool, err error)
 	// PostScore reads a post's score as the peer stores it.
 	PostScore(postID int) (int, error)
+	// PostRemovalLog reads the peer's modlog entries for the removal and
+	// restore of a post, newest first, as the client's account; the lane's
+	// admin sees every entry and the acting moderator of each.
+	PostRemovalLog(postID int) ([]peerPostRemoval, error)
+	// CommunityBanLog reads the peer's modlog entries for the ban and unban
+	// of the person from the community, newest first, as the client's
+	// account; the lane's admin sees every entry and the acting moderator of
+	// each.
+	CommunityBanLog(communityID, personID int) ([]peerCommunityBan, error)
+	// CommentCreatorBannedFromCommunity reads whether the comment's creator
+	// is banned, now, from the comment's community, as the peer's comment
+	// view serves it.
+	CommentCreatorBannedFromCommunity(commentID int) (bool, error)
 
 	// LockComment and WarnPost are Lemmy 1.0 moderator actions with no Lemmy
 	// 0.19 route: LockComment locks a comment and its subtree (locked false
 	// lifts it); WarnPost warns the post's creator.
 	LockComment(t *testing.T, commentID int, locked bool, reason string)
 	WarnPost(t *testing.T, postID int, reason string)
+}
+
+// peerPostRemoval is one modlog entry of a post removal (Removed true) or
+// restore (Removed false) and the actor id of the moderator who acted.
+type peerPostRemoval struct {
+	Removed          bool
+	ModeratorActorID string
+	When             string
+}
+
+// lemmyModlogRemovedPosts is the removed_posts part of a Lemmy 0.19 GET
+// /api/v3/modlog answer (lemmy crates/api_common/src/site.rs GetModlogResponse,
+// crates/db_views_moderator/src/structs.rs ModRemovePostView), which PieFed's
+// GET /api/alpha/modlog copies (piefed app/api/alpha/utils/misc.py:533-549).
+// moderator is null when the peer hides moderator names from the reader.
+type lemmyModlogRemovedPosts struct {
+	RemovedPosts []struct {
+		ModRemovePost struct {
+			Removed bool   `json:"removed"`
+			When    string `json:"when_"`
+		} `json:"mod_remove_post"`
+		Moderator *struct {
+			ActorID string `json:"actor_id"`
+		} `json:"moderator"`
+	} `json:"removed_posts"`
+}
+
+// removals converts the entries, in the peer's order (newest first: lemmy
+// crates/db_views_moderator/src/mod_remove_post_view.rs orders by when_ desc,
+// piefed app/api/alpha/utils/misc.py:525 by created_at desc).
+func (log lemmyModlogRemovedPosts) removals() []peerPostRemoval {
+	removals := make([]peerPostRemoval, 0, len(log.RemovedPosts))
+	for _, entry := range log.RemovedPosts {
+		removal := peerPostRemoval{Removed: entry.ModRemovePost.Removed, When: entry.ModRemovePost.When}
+		if entry.Moderator != nil {
+			removal.ModeratorActorID = entry.Moderator.ActorID
+		}
+		removals = append(removals, removal)
+	}
+	return removals
+}
+
+// peerCommunityBan is one modlog entry of a community ban (Banned true) or
+// unban (Banned false) and the actor id of the moderator who acted.
+type peerCommunityBan struct {
+	Banned           bool
+	ModeratorActorID string
+	When             string
+}
+
+// lemmyModlogBannedFromCommunity is the banned_from_community part of a Lemmy
+// 0.19 GET /api/v3/modlog answer (lemmy crates/api_common/src/site.rs:146,
+// crates/db_views_moderator/src/structs.rs:65-70 ModBanFromCommunityView),
+// which PieFed's GET /api/alpha/modlog copies (piefed
+// app/api/alpha/utils/misc.py:623-640). moderator is null when the peer hides
+// moderator names from the reader.
+type lemmyModlogBannedFromCommunity struct {
+	BannedFromCommunity []struct {
+		ModBanFromCommunity struct {
+			Banned bool   `json:"banned"`
+			When   string `json:"when_"`
+		} `json:"mod_ban_from_community"`
+		Moderator *struct {
+			ActorID string `json:"actor_id"`
+		} `json:"moderator"`
+	} `json:"banned_from_community"`
+}
+
+// bans converts the entries, in the peer's order (newest first: lemmy
+// crates/db_views_moderator/src/mod_ban_from_community_view.rs:67 orders by
+// when_ desc, piefed app/api/alpha/utils/misc.py:525 by created_at desc).
+func (log lemmyModlogBannedFromCommunity) bans() []peerCommunityBan {
+	bans := make([]peerCommunityBan, 0, len(log.BannedFromCommunity))
+	for _, entry := range log.BannedFromCommunity {
+		ban := peerCommunityBan{Banned: entry.ModBanFromCommunity.Banned, When: entry.ModBanFromCommunity.When}
+		if entry.Moderator != nil {
+			ban.ModeratorActorID = entry.Moderator.ActorID
+		}
+		bans = append(bans, ban)
+	}
+	return bans
 }
 
 // lemmy returns the lane's peer as a lemmyPeer; a lane whose peer is not of
@@ -155,4 +257,19 @@ func (h *harness) selectedPeer(t *testing.T) peer {
 		t.Fatalf("TIDEPOOL_E2E_PEER %q has no peer implementation", name)
 		return nil
 	}
+}
+
+// commentParentFromPath reads the parent comment id out of a Lemmy-style
+// comment path ("0.<ancestors>.<id>", as Lemmy and PieFed serve it): the
+// second-to-last element, 0 for a top-level comment.
+func commentParentFromPath(path string) (int, error) {
+	parts := strings.Split(path, ".")
+	if len(parts) < 2 {
+		return 0, fmt.Errorf("comment path %q has no parent element", path)
+	}
+	parent, err := strconv.Atoi(parts[len(parts)-2])
+	if err != nil {
+		return 0, fmt.Errorf("comment path %q: %w", path, err)
+	}
+	return parent, nil
 }

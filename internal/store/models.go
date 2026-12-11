@@ -1,6 +1,9 @@
 package store
 
-import "time"
+import (
+	"database/sql"
+	"time"
+)
 
 // ActorType is the kind of AP actor a bridged identity represents.
 type ActorType string
@@ -455,8 +458,16 @@ type OutboundVote struct {
 	RetractionActivityID string
 	// ActivitySeq feeds ActivityID for this vote's operations.
 	ActivitySeq int
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	// RecordCID is the vote record CID a hosted Group's Announce of the vote
+	// went out under, so a replayed commit at that CID announces nothing;
+	// "" on direct-path rows.
+	RecordCID string
+	// UnsentTransition is UnsentUndoOwed on a hosted Group's vote retracted
+	// while the Group did not federate (its Undo is owed to the resume
+	// replay), "" otherwise. Every upsert restates it.
+	UnsentTransition string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 // FederationPref is a Coves user's federation preference (decision 11). The
@@ -513,6 +524,10 @@ type InboxEvent struct {
 	ReceivedAt  time.Time
 	ProcessedAt *time.Time
 	Error       string // last processing error; empty if none
+	// CovesInbox is set when the Coves user origin's /ap/inbox received the
+	// activity rather than the bridge /inbox: only those deliveries pass the
+	// direct-delivery gate of hosted Groups.
+	CovesInbox bool
 }
 
 // DeliveryState tracks a single per-inbox delivery attempt through its
@@ -556,7 +571,10 @@ func (s DeliveryState) Valid() bool {
 // (task 15, decision 15). One row fans out to many outbound_deliveries; GET
 // /ap/activity/{hash} serves Payload verbatim, and a redelivery re-sends it
 // byte-for-byte so a peer dedupes on the stable id. Its payload never changes
-// once written — a later edit is a NEW activity, not a rewrite of this one.
+// once written — a later edit is a NEW activity, not a rewrite of this one —
+// with one exception: a hosted Group's moderation Announce (a removal's
+// Delete) whose moderator cannot act at claim is rewritten once for the
+// service moderation Person (ReassignModerationActivityTx).
 type OutboundActivity struct {
 	// ActivityID is the deterministic AP activity id (consume.ActivityID) and
 	// the row's primary key.
@@ -575,8 +593,36 @@ type OutboundActivity struct {
 	// (every image URL served, or the wait budget exhausted). Nil means a
 	// delivery of it still probes its image URLs first.
 	MediaReadyAt *time.Time
-	// ObjectATURI is the at-URI of the native object a Create/Update carries; "" = no linked object.
+	// ObjectATURI is the at-URI of the native object a Create/Update (or a
+	// Group's Announce of one) carries; "" = no linked object.
 	ObjectATURI string
+	// InnerAuthorDID is the inner activity's actor DID on a Group-signed
+	// Announce; null otherwise.
+	InnerAuthorDID sql.NullString
+	// InnerKind is the inner activity's type on a Group-signed Announce;
+	// null otherwise.
+	InnerKind sql.NullString
+}
+
+// AuthorDID is the DID whose per-author rules (consent, takedown pause,
+// per-actor kill switch) govern this activity: the inner author on a
+// Group-signed Announce, "" when that inner actor has no DID, and ActorDID
+// for every other row. authoredBySQL is the same rule in SQL.
+func (a *OutboundActivity) AuthorDID() string {
+	if a.InnerKind.Valid {
+		return a.InnerAuthorDID.String
+	}
+	return a.ActorDID
+}
+
+// AuthorKind is the kind the retraction rules classify: the inner kind on a
+// Group-signed Announce (an Announce{Delete} retracts as a bare Delete does),
+// Kind for every other row. authorKindSQL is the same rule in SQL.
+func (a *OutboundActivity) AuthorKind() string {
+	if a.InnerKind.Valid {
+		return a.InnerKind.String
+	}
+	return a.Kind
 }
 
 // OutboundDelivery is one delivery attempt of an activity to one inbox (task
@@ -599,8 +645,9 @@ type OutboundDelivery struct {
 	// on every claim, and a park that the fence applied hands its own charge
 	// back (ReleaseParked). What is left standing is claims charged and never
 	// handed back — deliveries genuinely TRIED, plus abandoned claims whose
-	// worker died or lost its lease before settling. The attempt cap counts
-	// this, so it counts attempts made rather than holds endured.
+	// worker died or lost its lease before settling. A legacy delivery's
+	// attempt cap counts this, so it counts attempts made rather than holds
+	// endured. A Group delivery never settles on it (counted_failures).
 	Attempts int
 	// NextAttemptAt is the retry-backoff schedule; claimable when <= now.
 	NextAttemptAt time.Time
@@ -623,8 +670,26 @@ type OutboundDelivery struct {
 	// RejectedStatusCode is the first definitive 4xx a POST of this delivery
 	// was refused with (nil when none was).
 	RejectedStatusCode *int
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
+	// RerouteReason is why the delivery must not go out as the actor its
+	// payload names ("" or DeliveryAwaitingServicePerson). No release or
+	// park writes it.
+	RerouteReason string
+	// RateLimitedStreak counts the 429 answers since the delivery's last
+	// tried failure (ReleaseRateLimited adds one, Release resets it). A 429
+	// costs no attempt, so this, not Attempts, grows a 429's backoff.
+	RateLimitedStreak int
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	// KillSwitchCommunity is set on a Group-signed delivery to the Group's
+	// actor id, and on no other row: it is the Group-row discriminator
+	// (outbound isGroupDelivery). A row with it set takes the Group gates in
+	// the worker (kill switch scoped on the Group, claim-time federating
+	// check, follower-inbox check in place of same-authority, no inbox
+	// re-resolve), and it is the row's community for the kill switches and
+	// the admin cancel and redrive by community. The row's OrderingKey is
+	// "<Group actor id> <inbox>" (a CHECK enforces the prefix). Never set it
+	// for scoping alone.
+	KillSwitchCommunity string
 }
 
 // InstanceLabel describes a bridged instance's DNS label and whether at least

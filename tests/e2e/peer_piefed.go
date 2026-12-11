@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -118,6 +119,18 @@ type piefedClient struct {
 	// account (DeleteAccount).
 	username string
 	password string
+	// client is the HTTP client of a peer that is not the lane's own
+	// (piefed2Peer), whose loopback redirect the harness client lacks; nil
+	// means the harness client.
+	client *http.Client
+}
+
+// httpClient is the client the account's API calls go through.
+func (c *piefedClient) httpClient() *http.Client {
+	if c.client != nil {
+		return c.client
+	}
+	return c.h.http
 }
 
 var _ lemmyPeer = (*piefedClient)(nil)
@@ -147,7 +160,7 @@ func (c *piefedClient) send(req *http.Request, out any) error {
 	if c.jwt != "" {
 		req.Header.Set("Authorization", "Bearer "+c.jwt)
 	}
-	resp, err := c.h.http.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return err
 	}
@@ -224,14 +237,79 @@ func (c *piefedClient) script(t *testing.T, args ...string) string {
 // it (pylova app/models.py, app/api/alpha/routes.py).
 func (h *harness) setupPiefedSite(cfg *piefedConfig) error {
 	admin := &piefedClient{h: h, config: cfg}
-	if err := admin.login(cfg.adminUsername, cfg.adminPassword); err != nil {
-		return fmt.Errorf("admin login: %w", err)
-	}
-	if _, err := runPiefedScript(cfg, "site"); err != nil {
-		return fmt.Errorf("site settings: %w", err)
+	if err := admin.setupSite(); err != nil {
+		return err
 	}
 	piefedAdminJWT = admin.jwt
 	return nil
+}
+
+// setupSite logs the admin account in with its peer's admin credentials and
+// applies the site settings (setupPiefedSite).
+func (c *piefedClient) setupSite() error {
+	if err := c.login(c.config.adminUsername, c.config.adminPassword); err != nil {
+		return fmt.Errorf("admin login: %w", err)
+	}
+	if _, err := runPiefedScript(c.config, "site"); err != nil {
+		return fmt.Errorf("site settings: %w", err)
+	}
+	return nil
+}
+
+// piefed2Peer is the piefed lane's second PieFed instance
+// (docker-compose.e2e.yml service piefed2, profile piefed), the PieFed
+// counterpart of lemmy2. It runs the piefed lane's image, so its admin and
+// seeder script are piefed's. It is not a lane: the harness client redirects
+// only the lane's peer, so its accounts carry their own client
+// (piefed2Admin).
+var piefed2Peer = piefedConfig{
+	name:          "piefed2",
+	host:          "piefed2.test",
+	service:       "piefed2",
+	portVariable:  "PIEFED2_E2E_PORT",
+	defaultPort:   "8547",
+	adminUsername: piefedLane.adminUsername,
+	adminPassword: piefedLane.adminPassword,
+	script:        piefedLane.script,
+	nameLimit:     piefedLane.nameLimit,
+}
+
+// The second PieFed's site setup runs once, on first use by a test, and
+// keeps its own admin token and client apart from the lane's.
+var (
+	piefed2SetupOnce  sync.Once
+	piefed2SetupErr   error
+	piefed2AdminJWT   string
+	piefed2HTTPClient *http.Client
+)
+
+// piefed2Admin returns the second PieFed instance's admin, applying its site
+// settings once (setupSite). Its client trusts handle-tls's CA and sends
+// requests for the instance's loopback port to handle-tls with SNI and Host
+// piefed2.test. Fatal, naming the address, when the instance cannot be
+// reached.
+func (h *harness) piefed2Admin(t *testing.T) *piefedClient {
+	t.Helper()
+	piefed2SetupOnce.Do(func() {
+		roots, err := loadHandleTLSRootCAs()
+		if err != nil {
+			piefed2SetupErr = fmt.Errorf("handle-tls root CA: %w", err)
+			return
+		}
+		client := peerHTTPClient(roots, h.http.Timeout, &piefed2Peer)
+		admin := &piefedClient{h: h, config: &piefed2Peer, client: client}
+		if err := admin.setupSite(); err != nil {
+			piefed2SetupErr = err
+			return
+		}
+		piefed2AdminJWT, piefed2HTTPClient = admin.jwt, client
+	})
+	if piefed2SetupErr != nil {
+		t.Fatalf("second PieFed instance at %s not ready: %v (it is compose service %s, profile piefed)",
+			piefed2Peer.tlsAddress(), piefed2SetupErr, piefed2Peer.service)
+	}
+	return &piefedClient{h: h, jwt: piefed2AdminJWT, config: &piefed2Peer, client: piefed2HTTPClient,
+		username: piefed2Peer.adminUsername, password: piefed2Peer.adminPassword}
 }
 
 // ── peer implementation: PieFed ────────────────────────────────────────────
@@ -269,7 +347,7 @@ func (c *piefedClient) RegisterPiefedUser(t *testing.T, username string) *piefed
 	t.Helper()
 	password := "password_" + username
 	c.script(t, "user", username, password)
-	user := &piefedClient{h: c.h, config: c.config}
+	user := &piefedClient{h: c.h, config: c.config, client: c.client}
 	if err := user.login(username, password); err != nil {
 		t.Fatalf("log in new %s user %s: %v", c.config.name, username, err)
 	}
@@ -585,7 +663,7 @@ func (c *piefedClient) StartContainer(t *testing.T) {
 	peerCompose(t, c.ComposeService(), "start")
 	deadline := time.Now().Add(stackTimeout)
 	for {
-		err := probeHTTP(c.h.http, c.URL()+"/api/alpha/site")
+		err := probeHTTP(c.httpClient(), c.URL()+"/api/alpha/site")
 		if err == nil {
 			return
 		}
@@ -786,6 +864,82 @@ func (c *piefedClient) AwaitRemoteFollowers(t *testing.T, communityID, want int,
 		if time.Now().After(deadline) {
 			t.Fatalf("%s community %d %s never had %d remote followers within %s (last: %s)",
 				c.config.name, communityID, when, want, eventTimeout, last)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// resolveCommunityByName looks a remote community up by name@host (GET
+// /api/alpha/community?name=) and returns its local id and the actor_id
+// PieFed stored for it. PieFed answers an authenticated lookup of a community
+// it does not have with an error, after it has WebFingered and fetched it
+// (piefed app/api/alpha/utils/community.py:126-148, search_for_community), so
+// the lookup is polled until the community is there.
+func (c *piefedClient) resolveCommunityByName(t *testing.T, identifier string) lemmyCommunityActor {
+	t.Helper()
+	deadline := time.Now().Add(eventTimeout)
+	var last string
+	for {
+		var out struct {
+			CommunityView struct {
+				Community lemmyCommunityActor `json:"community"`
+			} `json:"community_view"`
+		}
+		err := c.do(http.MethodGet, "/community?name="+url.QueryEscape(identifier), nil, &out)
+		switch {
+		case err != nil:
+			last = "error: " + err.Error()
+		case out.CommunityView.Community.ID == 0:
+			last = "answered without a community"
+		default:
+			return out.CommunityView.Community
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never found community %s within %s (last: %s)", c.config.name, identifier, eventTimeout, last)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// piefedFollowState is the seeder's view of a local user's Follow of a
+// remote community (e2e_piefed.py follow-state): the Follow's id and
+// "accepted", "pending" or "not-followed".
+type piefedFollowState struct {
+	FollowID string `json:"follow_id"`
+	State    string `json:"state"`
+}
+
+// followHostedCommunity follows a remote community as this user (POST
+// /api/alpha/community/follow) and polls until PieFed has processed the
+// community's Accept of that Follow. The API cannot show it: PieFed adds
+// the membership as it sends the Follow, so community_view.subscribed is
+// "Subscribed" whether or not an Accept ever comes (piefed
+// app/shared/community.py:32-48, app/api/alpha/views.py:657-668). The seeder
+// reads PieFed's inbox log for a successful Accept embedding this Follow.
+func (c *piefedClient) followHostedCommunity(t *testing.T, community lemmyCommunityActor) {
+	t.Helper()
+	if err := c.do(http.MethodPost, "/community/follow",
+		map[string]any{"community_id": community.ID, "follow": true}, nil); err != nil {
+		t.Fatalf("follow community %d (%s) on %s: %v", community.ID, community.ActorID, c.config.name, err)
+	}
+	deadline := time.Now().Add(eventTimeout)
+	var last string
+	for {
+		out, err := runPiefedScript(c.config, "follow-state", c.username, strconv.Itoa(community.ID))
+		var state piefedFollowState
+		switch {
+		case err != nil:
+			last = "error: " + err.Error()
+		case json.Unmarshal([]byte(lastLine(out)), &state) != nil:
+			last = fmt.Sprintf("unparsable follow state %q", out)
+		case state.State == "accepted":
+			return
+		default:
+			last = fmt.Sprintf("follow %s state = %s", state.FollowID, state.State)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("follow of community %d (%s) by %s on %s was never accepted within %s (last: %s)",
+				community.ID, community.ActorID, c.username, c.config.name, eventTimeout, last)
 		}
 		time.Sleep(time.Second)
 	}
@@ -994,6 +1148,23 @@ func (c *piefedClient) CommentContent(commentID int) (string, error) {
 	return out.CommentView.Comment.Body, nil
 }
 
+// CommentParentID reads a comment's parent comment id from the path PieFed
+// serves for it (GET /api/alpha/comment; piefed v1.8.8
+// app/api/alpha/views.py:809 joins post_reply.path, [0, ancestors..., id]).
+func (c *piefedClient) CommentParentID(commentID int) (int, error) {
+	var out struct {
+		CommentView struct {
+			Comment struct {
+				Path string `json:"path"`
+			} `json:"comment"`
+		} `json:"comment_view"`
+	}
+	if err := c.do(http.MethodGet, fmt.Sprintf("/comment?id=%d", commentID), nil, &out); err != nil {
+		return 0, err
+	}
+	return commentParentFromPath(out.CommentView.Comment.Path)
+}
+
 func (c *piefedClient) CommentIDByContent(communityID int, content string) (id int, found bool, err error) {
 	comments, err := c.listComments("community_id", communityID)
 	if err != nil {
@@ -1019,6 +1190,56 @@ func (c *piefedClient) PostScore(postID int) (int, error) {
 		return 0, fmt.Errorf("post %d carries no score", postID)
 	}
 	return *out.PostView.Counts.Score, nil
+}
+
+// PostRemovalLog reads the post's ModRemovePost modlog entries (GET
+// /api/alpha/modlog; piefed app/api/alpha/utils/misc.py:470-549). PieFed logs
+// a federated removal or restore by another account under the acting user
+// (piefed app/activitypub/util.py:2004-2007, :2063-2066) and shows a
+// non-admin only public entries (misc.py:485-486, public_modlog off by
+// default), so read it as the lane's admin.
+func (c *piefedClient) PostRemovalLog(postID int) ([]peerPostRemoval, error) {
+	var out lemmyModlogRemovedPosts
+	if err := c.do(http.MethodGet, fmt.Sprintf("/modlog?type_=ModRemovePost&post_id=%d", postID), nil, &out); err != nil {
+		return nil, err
+	}
+	return out.removals(), nil
+}
+
+// CommunityBanLog reads the person's ModBanFromCommunity modlog entries in
+// the community (GET /api/alpha/modlog with community_id and other_person_id;
+// piefed app/api/alpha/utils/misc.py:470-549, :623-640). PieFed logs a
+// federated community Block or Undo Block under the blocker, the activity's
+// actor (piefed app/activitypub/util.py:2273-2275, :2335-2337), and shows a
+// non-admin only public entries (misc.py:485-486), so read it as the lane's
+// admin.
+func (c *piefedClient) CommunityBanLog(communityID, personID int) ([]peerCommunityBan, error) {
+	var out lemmyModlogBannedFromCommunity
+	if err := c.do(http.MethodGet, fmt.Sprintf("/modlog?type_=ModBanFromCommunity&community_id=%d&other_person_id=%d",
+		communityID, personID), nil, &out); err != nil {
+		return nil, err
+	}
+	return out.bans(), nil
+}
+
+// CommentCreatorBannedFromCommunity reads comment_view.creator_banned_from_community
+// (GET /api/alpha/comment; piefed app/api/alpha/utils/reply.py:417-423,
+// app/api/alpha/views.py:877-880, :907), which PieFed computes from the
+// community_ban rows a Block adds and an Undo Block deletes
+// (app/utils.py:1553-1559; app/activitypub/util.py:2212-2240, :2309-2310).
+func (c *piefedClient) CommentCreatorBannedFromCommunity(commentID int) (bool, error) {
+	var out struct {
+		CommentView struct {
+			CreatorBannedFromCommunity *bool `json:"creator_banned_from_community"`
+		} `json:"comment_view"`
+	}
+	if err := c.do(http.MethodGet, fmt.Sprintf("/comment?id=%d", commentID), nil, &out); err != nil {
+		return false, err
+	}
+	if out.CommentView.CreatorBannedFromCommunity == nil {
+		return false, fmt.Errorf("comment %d view carries no creator_banned_from_community", commentID)
+	}
+	return *out.CommentView.CreatorBannedFromCommunity, nil
 }
 
 // LockComment locks a comment and its replies (POST /api/alpha/comment/lock;

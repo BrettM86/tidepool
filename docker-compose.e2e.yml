@@ -1,56 +1,44 @@
 # Tidepool end-to-end stack: a real Lemmy federating with the bridge, a real
-# did:plc directory backing DID minting, a real atproto relay (indigo
-# BigSky) crawling the bridge like a hostile consumer — DID resolution
-# against the local PLC, per-commit signature verification, getRepo crawls —
-# a real reference PDS (@atproto/pds) hosting a native account, and a real
-# Jetstream decoding the RELAY's firehose. `make e2e` builds it,
-# waits for health, runs tests/e2e (tagged `e2e`) from the host, and tears
-# it down. The tested pipeline is:
+# did:plc directory backing DID minting, the relay production runs (indigo
+# cmd/relay at the production pin) crawling the bridge like a hostile
+# consumer — DID resolution against the local PLC, per-commit validation,
+# rev ordering — a real reference PDS (@atproto/pds) hosting a native
+# account, and a real Jetstream decoding the RELAY's firehose. `make e2e`
+# builds it, waits for health, runs tests/e2e (tagged `e2e`) from the host,
+# and tears it down. The tested pipeline is:
 #
-#   Lemmy ──AP──▶ tidepool ──subscribeRepos──▶ relay (BigSky) ──▶ jetstream
+#   Lemmy ──AP──▶ tidepool ──subscribeRepos──▶ relay (cmd/relay) ──▶ jetstream
 #                      pds ──subscribeRepos──▶ ┘
 #
 # so every scenario's records transit relay validation for free. A direct
 # bridge→Jetstream tap exists behind the `direct` compose profile for
 # debugging only (jetstream-direct below) — it is NOT the tested path.
 #
-# ── BigSky facts this file depends on (verified against the pinned image's
-#    --help output and the indigo source, bgs/ + cmd/bigsky/) ─────────────
-# * PLC host is the `--plc-host` flag / ATP_PLC_HOST env (defaults to the
-#   PUBLIC https://plc.directory — it MUST be pointed at the compose `plc`
-#   service or the relay fails closed resolving our did:plc identities).
-# * `--crawl-insecure-ws` (ws:// to the PDS, and http:// for requestCrawl
-#   hostname validation) has NO env-var binding — it must be a command-line
-#   arg. Coves' BGS_CRAWL_INSECURE_WS env var does not exist in the image
-#   and is silently ignored; same for BGS_PORT and LOG_LEVEL (the real log
-#   knob is BSKYLOG_LOG_LEVEL).
-# * A fresh relay's slurp config has new_pds_per_day_limit = 0, and that
-#   limiter is checked BEFORE the trusted-domain list — a brand-new relay
-#   refuses every non-admin requestCrawl until an admin raises the limit.
-#   The one-shot `relay-bootstrap` service does exactly that (and nothing
-#   else): the crawl itself is still bridge-originated (RequestCrawlAll),
-#   which is the thing under test.
-# * requestCrawl validates the hostname by calling back into the PDS's
-#   /xrpc/com.atproto.server.describeServer before subscribing — hence the
-#   bridge's retrying announcement (internal/sync/crawl.go) and tidepool's
-#   depends_on relay-bootstrap.
-# * Handle verification: HANDLE_RESOLVER_HOSTS switches bigsky to its
-#   TestHandleResolver, which GETs http://<trial-host>/.well-known/atproto-did
-#   with the HANDLE in the Host header — exactly the resolution surface the
-#   bridge already serves. Bridged handles (alice.lemmy.tidepool) do not
-#   exist in compose DNS, so without this the prod resolver would fail —
-#   which is NON-fatal in bigsky (bgs.createExternalUser logs and keeps the
-#   repo with an invalid handle), but with it handles actually verify.
-# * RESOLVE_ADDRESS defaults to the PUBLIC 1.1.1.1:53 resolver; pointed at
-#   Docker's embedded DNS (127.0.0.11) as defense-in-depth on a dead code
-#   path — NOT what makes the stack local-only. Docker's embedded DNS
-#   forwards unknown names to its upstream resolver, so this alone would
-#   not be hermetic; the invariant actually holds because
-#   HANDLE_RESOLVER_HOSTS fully REPLACES the DNS-TXT handle resolver with
-#   the TestHandleResolver (above) and ATP_PLC_HOST keeps did:plc
-#   resolution on the compose plc, leaving no code path that queries DNS.
-# * The image has no arm64 manifest (`platform: linux/amd64`; Apple Silicon
-#   runs it under emulation — fine at e2e volume).
+# ── Relay facts this file depends on (indigo cmd/relay at a20146f, the
+#    commit docker-compose.prod.yml builds) ───────────────────────────────
+# * The image is built by e2e/relay/Dockerfile: production's build steps
+#   plus e2e/relay/e2e-host-checks.patch. The patch only lets the relay's
+#   host checks reach private and loopback compose addresses on any port,
+#   and lets ParseHostname accept the single-label name `tidepool` (a bare
+#   label defaults to http, like `localhost:<port>`). Ingest, including the
+#   drop of any commit whose rev is not newer than the stored one, is
+#   production's code unchanged.
+# * The PLC host is RELAY_PLC_HOST (default: the PUBLIC
+#   https://plc.directory). It points at the compose `plc` service, or the
+#   relay fails closed resolving our did:plc identities.
+# * The relay skips handle verification (SkipHandleVerification in
+#   cmd/relay/main.go), so it makes no DNS or well-known handle lookups.
+# * The bridge's public requestCrawl names `tidepool`, a plain-http host, so
+#   RELAY_ALLOW_INSECURE_HOSTS is set. The new-hosts-per-day limit defaults
+#   to 50, so a fresh relay accepts it with no admin bootstrap. requestCrawl
+#   validates the host by calling its describeServer before subscribing —
+#   hence the bridge's retrying announcement (internal/sync/crawl.go).
+# * The public requestCrawl refuses `localhost:` hosts, so pds-bootstrap
+#   announces the reference PDS through the admin /admin/pds/requestCrawl.
+#   Admin auth is HTTP Basic, user `admin`, password RELAY_ADMIN_PASSWORD.
+# * State is sqlite plus the disk event persister, both under /data/relay in
+#   the container, as in production. Recreating the relay container resets
+#   both together.
 #
 # ── How Lemmy↔Tidepool federation works over plain HTTP ──────────────────
 # Lemmy only accepts http:// federation URLs in a DEBUG build (a compile-time
@@ -97,7 +85,10 @@
 #   127.0.0.1:8546  Mbin (mbin, profile mbin) over HTTPS through handle-tls:
 #                   SNI mbin.test, handle-tls's local CA, Host rewritten to
 #                   mbin.test (MBIN_E2E_PORT overrides)
-#   127.0.0.1:2480  Relay (BigSky) XRPC + admin API
+#   127.0.0.1:8547  Second PieFed (piefed2, profile piefed) over HTTPS through
+#                   handle-tls: SNI and Host piefed2.test (PIEFED2_E2E_PORT
+#                   overrides)
+#   127.0.0.1:2480  Relay (cmd/relay) XRPC + admin API
 #   127.0.0.1:3081  Reference PDS XRPC — PUBLISHED ON THE `relay` SERVICE (the
 #                   pds shares its network namespace and so cannot publish its
 #                   own ports); 3081 rather than the PDS's natural 3001
@@ -286,6 +277,19 @@ services:
       # above), and the #atproto_labeler endpoint that document names is
       # served in this namespace by coves-appview-forwarder.
       COVES_LABELER_DID: did:web:coves-appview.test
+      # Native community federation: start reconciles the communities the
+      # stack's Coves instance hosts into Groups on AP_USER_ORIGIN, reading
+      # the AppView in relay's namespace. The 30s refresh interval shows a
+      # changed subscriber count within a scenario's wait while keeping the
+      # refresh far under the AppView's 100 requests a minute per IP.
+      NATIVE_COMMUNITY_FEDERATION_ENABLED: "true"
+      COVES_APPVIEW_URL: http://relay:8081
+      COVES_INSTANCE_DID: did:web:coves-appview.test
+      HOSTED_COMMUNITY_SUBSCRIBER_REFRESH_INTERVAL: 30s
+      # A follower left pending (its mint or subscription record not done at
+      # the Follow) is retried by the follower subscription sweep; a few
+      # seconds keeps that retry inside a scenario's wait.
+      FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL: 5s
       LOG_LEVEL: debug
     volumes:
       - handle-tls-ca:/handle-tls-ca:ro
@@ -324,11 +328,10 @@ services:
         condition: service_healthy
       plc-fixture:
         condition: service_healthy
-      # The relay must be up AND willing to accept new PDS subscriptions
-      # (see relay-bootstrap) before the bridge's startup requestCrawl fires,
-      # or the announcement burns its retry budget against a 0-limit relay.
-      relay-bootstrap:
-        condition: service_completed_successfully
+      # The relay must be up before the bridge's startup requestCrawl fires,
+      # or the announcement burns its retry budget against a dead relay.
+      relay:
+        condition: service_healthy
       # `up --wait` fails as soon as its poll sees a one-shot's container
       # exited, even with code 0, unless some service depends on that
       # one-shot with `condition: service_completed_successfully`. Awaiting
@@ -405,79 +408,42 @@ services:
       timeout: 5s
       retries: 30
 
-  # ── BigSky relay (indigo) ───────────────────────────────────────────────
-  relay-postgres:
-    image: postgres:16
-    environment:
-      POSTGRES_DB: bgs
-      POSTGRES_USER: relay
-      POSTGRES_PASSWORD: relay
-    volumes:
-      # First-boot init: creates the second database (`carstore`) — bigsky
-      # keeps BGS state and carstore shard metadata in separate databases.
-      - ./e2e/relay/init-carstore.sql:/docker-entrypoint-initdb.d/init-carstore.sql:ro
-    networks: [tidepool-e2e]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U relay -d bgs"]
-      interval: 2s
-      timeout: 5s
-      retries: 30
-
+  # ── Relay (indigo cmd/relay, the production build) ──────────────────────
   relay:
-    # Pinned bigsky build (same pin Coves uses). All flag/env names below
-    # are verified against this image's --help output — see the header
-    # comment for the ones that look plausible but do NOT exist.
-    image: ghcr.io/bluesky-social/indigo:bigsky-0a2d4173e6e89e49b448f6bb0a6e1ab58d12b385
-    # No arm64 manifest; Apple Silicon hosts run it under emulation.
-    platform: linux/amd64
-    # --crawl-insecure-ws has no env binding (verified): ws:// to the bridge
-    # and http:// hostname validation. The image entrypoint is `dumb-init --`
-    # so the command must restate the binary.
-    command: ["/bigsky", "--crawl-insecure-ws"]
+    # Production's relay (docker-compose.prod.yml, service relay) built from
+    # the same pinned indigo commit with the same steps, plus the e2e-only
+    # host-check patch: see e2e/relay/Dockerfile and the header above.
+    build:
+      context: ./e2e/relay
+    image: tidepool-e2e-relay:a20146f
     environment:
-      DATABASE_URL: postgresql://relay:relay@relay-postgres:5432/bgs?sslmode=disable
-      CARSTORE_DATABASE_URL: postgresql://relay:relay@relay-postgres:5432/carstore?sslmode=disable
-      DATA_DIR: /data
-      # LOCAL-ONLY, twice over: DID resolution against the compose PLC (the
-      # default is the public plc.directory), and DNS against Docker's
-      # embedded resolver (the default is the public 1.1.1.1).
-      ATP_PLC_HOST: http://plc:3000
-      RESOLVE_ADDRESS: 127.0.0.11:53
-      # Bridged handles live under the bridge hostname and resolve via the
-      # bridge's own /.well-known/atproto-did (Host-header keyed) — bigsky's
-      # trial-host resolver speaks exactly that. Without this, handle
-      # verification fails non-fatally (repo kept, handle marked invalid).
-      # Comma-separated (a StringSliceFlag): the second host is the reference
-      # PDS, which serves the same well-known for its `.pds.test` handles and
-      # is reachable at localhost:3001 from THIS namespace (see the `pds`
-      # service). Nice-to-have, not a gate — the failure mode is non-fatal.
-      HANDLE_RESOLVER_HOSTS: tidepool,localhost:3001
-      RELAY_ADMIN_KEY: e2e-relay-admin-key
-      # Default is 100 repos per PDS — a long-lived stack under repeated
-      # suite runs mints past that.
-      RELAY_DEFAULT_REPO_LIMIT: "10000"
-      # Disk persister gives real event playback (with TTL) for downstream
-      # cursor replay instead of the DB persister's unbounded table. Note
-      # that it keeps its log-file REFS in relay-postgres while the files
-      # themselves live in this container's writable layer, so recreating
-      # this container alone (any edit to this service does) makes bigsky
-      # exit at boot on "open /data/persister/evts-0: no such file or
-      # directory". Recreate the stack with `make e2e-down` first.
-      RELAY_PERSISTER_DIR: /data/persister
-      BSKYLOG_LOG_LEVEL: info
+      # Production's settings, with e2e hosts in place of production's.
+      ENVIRONMENT: e2e
+      RELAY_ADMIN_PASSWORD: e2e-relay-admin-key
+      DATABASE_URL: sqlite:///data/relay/relay.sqlite
+      RELAY_PERSIST_DIR: /data/relay/persist
+      RELAY_DEFAULT_ACCOUNT_LIMIT: "10000000"
+      # Production trusts its two repo hosts, the bridge and the Coves PDS,
+      # so they skip the baseline event-rate limiters. These are the e2e
+      # equivalents.
+      RELAY_TRUSTED_DOMAINS: tidepool,localhost:3001
+      RELAY_REPLAY_WINDOW: 72h
+      # LOCAL-ONLY: DID resolution against the compose PLC (the default is
+      # the public plc.directory).
+      RELAY_PLC_HOST: http://plc:3000
+      # The bridge announces itself as the plain-http host `tidepool` over
+      # the public requestCrawl, which refuses non-SSL hosts without this.
+      RELAY_ALLOW_INSECURE_HOSTS: "true"
+      RELAY_LOG_LEVEL: info
       # Under the `https` profile minted DID documents name https://tidepool
       # as the PDS endpoint, whose TLS certificate handle-tls's local CA
-      # signs. The crawl stays ws:// (bigsky 0a2d4173): with
-      # --crawl-insecure-ws (above) the relay is not in SSL mode, so
-      # requestCrawl rejects an https:// host with 400 "this server does not
-      # support https" (bgs/handlers.go:154-156) and the subscription
-      # protocol follows that global mode (bgs/fedmgr.go:476-479). This trust
-      # covers createExternalUser's describeServer call over https, made only
-      # for an endpoint host that is not yet a peering (bgs/bgs.go:1041-1080).
-      # No current path reaches it: tidepool is always already peered and the
-      # reference PDS is http. Both variables point at the volume for the
-      # reason given on the bridge: SSL_CERT_FILE alone still leaves the
-      # default directories.
+      # signs. The crawl stays ws:// (the bridge announces the bare name
+      # `tidepool`, which the patched ParseHostname reads as http), and the
+      # relay resolves the account's host from the DID document's hostname
+      # alone, scheme ignored. This trust covers the relay's getRepoStatus
+      # call to https://tidepool, made when it checks an account's upstream
+      # status. Both variables point at the volume for the reason given on
+      # the bridge: SSL_CERT_FILE alone still leaves the default directories.
       SSL_CERT_FILE: /handle-tls-ca/root.crt
       SSL_CERT_DIR: /handle-tls-ca
     volumes:
@@ -501,8 +467,6 @@ services:
     # route stays on tidepool-e2e.
     networks: [tidepool-e2e, tidepool-e2e-peers]
     depends_on:
-      relay-postgres:
-        condition: service_healthy
       plc:
         condition: service_healthy
       # root.crt (above) is in the volume once handle-tls is healthy.
@@ -514,27 +478,6 @@ services:
       timeout: 5s
       retries: 30
       start_period: 30s
-
-  # One-shot bootstrap: raise the new-PDS-per-day limit from its fresh-DB
-  # default of 0 (which refuses ALL non-admin requestCrawl — checked before
-  # the trusted-domain list, so there is no config-only bypass). This is the
-  # sanctioned admin-API bootstrap; the crawl announcement itself still
-  # comes from the bridge (the code path under test). Reuses the bigsky
-  # image (has busybox wget) to avoid pulling another one.
-  relay-bootstrap:
-    image: ghcr.io/bluesky-social/indigo:bigsky-0a2d4173e6e89e49b448f6bb0a6e1ab58d12b385
-    platform: linux/amd64
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - >-
-        wget -q -O- --post-data=''
-        --header='Authorization: Bearer e2e-relay-admin-key'
-        'http://relay:2470/admin/subs/setPerDayLimit?limit=1000'
-    restart: "no"
-    networks: [tidepool-e2e]
-    depends_on:
-      relay:
-        condition: service_healthy
 
   # ── Reference PDS (@atproto/pds — a repo host we did NOT write) ─────────
   #
@@ -549,23 +492,15 @@ services:
   # `localhost` → http://localhost:${PDS_PORT}; ANY other hostname becomes
   # https://…, which this plain-HTTP harness cannot serve. So the DID
   # documents this PDS writes name http://localhost:3001 — and that string
-  # has to be TRUE for the relay, because bigsky's createExternalUser takes
-  # the service endpoint out of the DID DOCUMENT, looks the PDS peering up
-  # by THAT host, and calls describeServer against THAT url from inside its
-  # own namespace — special-casing a `localhost:` prefix back to http,
-  # because indigo is built for exactly this topology — then refuses commits
-  # from a PDS that is not authoritative for the repo. (Line numbers as of
-  # indigo 8f2296e — 2025-10-10, ~11 days after the pinned image's commit:
-  # bgs/bgs.go:1013-1045 createExternalUser, :1035-1037 the localhost case,
-  # :823-836 the authority check. Neither the image's own commit nor the
-  # indigo in go.mod is that snapshot, so treat these as landmarks to search
-  # for, not addresses to trust.)
+  # has to be TRUE for the relay: cmd/relay takes the service endpoint out
+  # of the DID DOCUMENT, and refuses an account whose endpoint hostname is
+  # not the host the event arrived from (relay/account.go CreateAccountHost,
+  # "new account from a different host"). `localhost:<port>` is the one
+  # host form with a port that its ParseHostname accepts, read as http.
   # `network_mode: "service:relay"` makes localhost:3001 the same listener
   # for both containers, so the DID document tells the truth. The obvious
-  # alternative — a `pds` hostname of its own on the compose network — fails
-  # SILENTLY and expensively: the relay accepts the crawl, registers the
-  # host, then logs and advances its cursor forever (bgs/fedmgr.go:556-563 at
-  # the same snapshot) with RepoCount 0 and not one event delivered.
+  # alternative — a `pds` hostname of its own on the compose network — has
+  # the relay refuse every account the PDS hosts.
   #
   # Consequences encoded elsewhere in this file:
   #   * The host port is published on the `relay` service, not here.
@@ -582,11 +517,6 @@ services:
   # Unlike the relay image, this digest is multi-arch — arm64 hosts run it
   # natively and it needs no `platform:` pin.
   #
-  # Expected noise, not a fault: at account creation this PDS emits a #sync
-  # frame that the pinned bigsky predates, and the relay logs one
-  # `ERROR failed handling event … err="invalid fed event"` for it. The
-  # #identity and #account frames around it are consumed normally, the
-  # handle verifies, and every #commit that follows is indexed.
   pds:
     # Pinned by tag and digest: sha256:3a8feb34… is ghcr.io/bluesky-social/pds:0.4.5037
     # (resolved 2026-10-20). Coves' CI stack (coves/docker-compose.ci.yml)
@@ -618,7 +548,9 @@ services:
       # pylova lanes): an account <label>.coves-users.test gets the persona
       # local part <label> itself (internal/personas/localpart.go), which the
       # pylova lane's 8-character persona needs (newNativeSpaceAccount).
-      PDS_SERVICE_HANDLE_DOMAINS: .pds.test,.coves-users.test
+      # .coves-appview.test is the Coves instance domain: community.create
+      # provisions each hosted community's account as c-<name>.coves-appview.test.
+      PDS_SERVICE_HANDLE_DOMAINS: .pds.test,.coves-users.test,.coves-appview.test
       PDS_DEV_MODE: "true"
       # No invite codes, so pds-bootstrap creates its account over the plain
       # public createAccount endpoint rather than the admin API — the same
@@ -656,8 +588,15 @@ services:
       retries: 30
       start_period: 20s
 
-  # One-shot: create the native test account on the reference PDS, prove its
-  # credentials work, and tell the relay to crawl it.
+  # One-shot: tell the relay to crawl the reference PDS, wait until it is
+  # subscribed, then create the native test account and prove its
+  # credentials work.
+  #
+  # The crawl comes FIRST because cmd/relay subscribes without a cursor and
+  # sees only events emitted after it connects: an account created before
+  # the subscription has no #identity or #commit at the relay until its next
+  # write, and native_pds_test.go demands the relay already serve a head for
+  # native-alice before the scenario writes anything.
   #
   # It also creates coves-admin.pds.test, the Coves AppView's instance admin,
   # the same way. The PDS mints a fresh did:plc for it on every stack, so its
@@ -679,18 +618,20 @@ services:
   # "handle already taken" is indistinguishable from "the PDS rejected our
   # configuration" at the createAccount call alone.
   #
-  # Then requestCrawl, which is the PUBLIC sync endpoint (no admin bearer):
-  # relay-bootstrap has already raised the new-PDS-per-day limit that would
-  # otherwise refuse it, and the hostname announced is `localhost:3001` —
-  # the host in the DID documents this PDS writes, which is what the relay
-  # keys its peering on. The relay validates it by calling describeServer
-  # back at that url; no race to lose here, since `pds` is healthy first.
-  # A 200 here means the relay ACCEPTED the request, which is not the same
-  # as crawling: the silent RepoCount-0 mode in the `pds` header above
-  # begins with exactly this 200. What proves the crawl is the smoke test's
-  # pre-write relay-head poll (tests/e2e/native_pds_test.go), which demands
-  # the relay already serve a head for the native repo before the scenario
-  # writes anything.
+  # The crawl is the relay's ADMIN requestCrawl (/admin/pds/requestCrawl; the
+  # Basic credential is base64 of `admin:e2e-relay-admin-key`, the relay's
+  # RELAY_ADMIN_PASSWORD): the public endpoint refuses `localhost:` hosts.
+  # The hostname announced is `localhost:3001` — the host in the DID
+  # documents this PDS writes, which is what the relay keys accounts on. The
+  # relay validates it by calling describeServer back at that url; no race
+  # to lose here, since `pds` is healthy first. A 200 means the relay
+  # ACCEPTED the request; the one-shot then polls the relay's /admin/pds/list
+  # until localhost:3001 shows HasActiveConnection true. Even that is not
+  # proof of crawling: an account whose DID document names another host is
+  # refused later. What proves the crawl is the smoke test's pre-write
+  # relay-head poll (tests/e2e/native_pds_test.go), which demands the relay
+  # already serve a head for the native repo before the scenario writes
+  # anything.
   #
   # Runs in its own namespace on the compose network, so the PDS is
   # relay:3001 from here — the same listener, seen from outside.
@@ -699,6 +640,25 @@ services:
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
+        echo '▶ announcing localhost:3001 (the DID-doc host) to the relay'
+        wget -q -O- --header='Content-Type: application/json' \
+          --header='Authorization: Basic YWRtaW46ZTJlLXJlbGF5LWFkbWluLWtleQ==' \
+          --post-data='{"hostname":"localhost:3001"}' \
+          http://relay:2470/admin/pds/requestCrawl
+        echo '  ✓ relay accepted the crawl request'
+        echo '▶ waiting for the relay to subscribe to localhost:3001'
+        tries=0
+        until wget -q -O- --header='Authorization: Basic YWRtaW46ZTJlLXJlbGF5LWFkbWluLWtleQ==' \
+            http://relay:2470/admin/pds/list \
+            | grep -q '"Host":"localhost:3001"[^}]*"HasActiveConnection":true'; do
+          tries=$$((tries + 1))
+          if [ "$$tries" -ge 60 ]; then
+            echo '  the relay never connected to localhost:3001 within 60s' >&2
+            exit 1
+          fi
+          sleep 1
+        done
+        echo '  ✓ relay subscribed'
         echo '▶ creating native-alice.pds.test on the reference PDS'
         if ! wget -q -O- --header='Content-Type: application/json' \
           --post-data='{"handle":"native-alice.pds.test","email":"native-alice@pds.test","password":"native-alice-e2e-pass"}' \
@@ -734,11 +694,6 @@ services:
         chmod 0644 /coves-admin/admin.did.tmp
         mv /coves-admin/admin.did.tmp /coves-admin/admin.did
         echo "  ✓ wrote $$admin_did to /coves-admin/admin.did"
-        echo '▶ announcing localhost:3001 (the DID-doc host) to the relay'
-        wget -q -O- --header='Content-Type: application/json' \
-          --post-data='{"hostname":"localhost:3001"}' \
-          http://relay:2470/xrpc/com.atproto.sync.requestCrawl
-        echo '  ✓ relay accepted the crawl request'
     restart: "no"
     networks: [tidepool-e2e]
     volumes:
@@ -749,10 +704,96 @@ services:
     depends_on:
       pds:
         condition: service_healthy
-      # A fresh relay refuses every non-admin requestCrawl until this
-      # one-shot raises new_pds_per_day_limit off its default of 0.
-      relay-bootstrap:
+
+  # One-shot: the Coves AppView's server account, whose repo is the instance
+  # DID itself (did:web:coves-appview.test), as in Coves CI and production.
+  # A Coves that writes community hosting records (Coves 94f5ee2e and later)
+  # writes each one into this repo, and its consumer admits a native
+  # community only when the community's hostedBy repo holds that record.
+  #
+  # It runs Coves's own cmd/provision-server-account, built from the same
+  # checkout as coves-appview (the Dockerfile's builder stage, whose module
+  # cache makes the build offline). The command proves control of the DID
+  # with a throwaway key listed in the did:web document it writes to the
+  # server-did-document volume, creates the account on the reference PDS,
+  # re-renders the document with the key the PDS holds and activates the
+  # account; on a re-run (`make e2e-up`) it finds the account and prints
+  # "exists". handle-tls serves that document as
+  # https://coves-appview.test/.well-known/did.json in place of the
+  # AppView's own, so the PDS, the relay, the AppView and Tidepool all read
+  # it. It lists the PDS-held #atproto key, http://localhost:3001 as
+  # #atproto_pds, and the same #atproto_label key and #atproto_labeler
+  # endpoint the AppView's own document lists.
+  #
+  # In the relay's namespace because PDS_URL is both where the command calls
+  # the PDS and the #atproto_pds endpoint it writes, which has to be
+  # http://localhost:3001 for the relay (see the `pds` service header).
+  #
+  # A Coves checkout without the command (older than hosting records) needs
+  # no server account: this exits 0 without writing a document, handle-tls
+  # keeps proxying the AppView's own, and coves-appview starts without
+  # SERVER_HANDLE / SERVER_REPO_PASSWORD.
+  coves-server-account:
+    build:
+      context: ${COVES_SOURCE:-../coves}
+      dockerfile: Dockerfile
+      target: builder
+      # The same arguments and platform as coves-appview, so the builder
+      # stage is the cached one that build already made.
+      args:
+        GOARCH: ${COVES_E2E_GOARCH:-amd64}
+        BUILD_TAGS: dev
+    platform: linux/${COVES_E2E_GOARCH:-amd64}
+    network_mode: "service:relay"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        cd /build
+        if [ ! -d cmd/provision-server-account ]; then
+          echo 'this Coves has no cmd/provision-server-account (no hosting records); no server account'
+          exit 0
+        fi
+        echo '▶ building cmd/provision-server-account'
+        CGO_ENABLED=0 go build -o /tmp/provision-server-account ./cmd/provision-server-account
+        echo "▶ provisioning $$SERVER_HANDLE under $$SERVER_DID"
+        /tmp/provision-server-account
+    environment:
+      # Offline: every module is already in the builder stage's cache.
+      GOPROXY: "off"
+      GOTOOLCHAIN: local
+      GOFLAGS: -buildvcs=false
+      # coves-appview's INSTANCE_DID.
+      SERVER_DID: did:web:coves-appview.test
+      # Under the PDS's .pds.test service domain, outside the
+      # .coves-appview.test community handle space; coves-appview's
+      # SERVER_HANDLE and SERVER_REPO_PASSWORD match these.
+      SERVER_HANDLE: coves-server.pds.test
+      SERVER_REPO_PASSWORD: coves-server-e2e-pass
+      COVES_CI_SERVER_EMAIL: coves-server@pds.test
+      PDS_URL: http://localhost:3001
+      # The pds service's PDS_ADMIN_PASSWORD: createAccount needs an invite
+      # code, which the command mints with it.
+      PDS_ADMIN_PASSWORD: e2e-pds-admin-password
+      # coves-appview's LABEL_SIGNING_KEY and APPVIEW_PUBLIC_URL, for the
+      # document's #atproto_label key and #atproto_labeler endpoint.
+      LABEL_SIGNING_KEY: z3vLUNLEz8hbtfFPZ7bGBCV8exUbxbWNEx9MQH4g2MTi3hxh
+      APPVIEW_PUBLIC_URL: http://127.0.0.1:${COVES_APPVIEW_E2E_PORT:-8093}
+      SERVER_DID_DOCUMENT_PATH: /server-did/did.json
+      # Read back through handle-tls, as the PDS and the relay read it.
+      SERVER_DID_DOCUMENT_URL: https://coves-appview.test/.well-known/did.json
+      SSL_CERT_FILE: /handle-tls-ca/root.crt
+      SSL_CERT_DIR: /handle-tls-ca
+    restart: "no"
+    volumes:
+      - server-did-document:/server-did
+      - handle-tls-ca:/handle-tls-ca:ro
+    depends_on:
+      # After the relay subscribes to the PDS, so it sees the account's
+      # #identity and #account events and indexes its repo.
+      pds-bootstrap:
         condition: service_completed_successfully
+      handle-tls:
+        condition: service_healthy
 
   # ── Handle TLS (HTTPS well-known for native handles) ─────────────────────
   # The acceptance engine verifies a native author's handle before minting
@@ -806,6 +847,8 @@ services:
       - handle-tls-ca:/handle-tls-ca
       - handle-tls-pki:/data/caddy/pki
       - ./e2e/handle-tls/Caddyfile:/etc/caddy/Caddyfile:ro
+      # The Coves server account's did:web document (coves-server-account).
+      - server-did-document:/srv/server-did:ro
       # fixtures.test's link and image fixtures (see the Caddyfile).
       - ./e2e/fixtures:/srv/fixtures:ro
     ports:
@@ -815,6 +858,7 @@ services:
       - "127.0.0.1:${PIEFED_E2E_PORT:-8544}:8544"
       - "127.0.0.1:${PYLOVA_E2E_PORT:-8545}:8545"
       - "127.0.0.1:${MBIN_E2E_PORT:-8546}:8546"
+      - "127.0.0.1:${PIEFED2_E2E_PORT:-8547}:8547"
     networks:
       tidepool-e2e:
         # The fixed address (outside the dynamic ip_range) is what the
@@ -827,13 +871,14 @@ services:
         # reads https://coves-appview.test/.well-known/did.json through here.
         # piefed.test is PieFed's ActivityPub host (profile piefed), which the
         # bridge fetches and delivers to, and pylova.test and mbin.test the
-        # same for PyLova (profile pylova) and Mbin (profile mbin);
+        # same for PyLova (profile pylova) and Mbin (profile mbin), and
+        # piefed2.test for the piefed lane's second PieFed;
         # fixtures.test serves the lanes' link and image fixtures.
-        aliases: [native-alice.pds.test, coves-appview.test, piefed.test, pylova.test, mbin.test, fixtures.test]
+        aliases: [native-alice.pds.test, coves-appview.test, piefed.test, piefed2.test, pylova.test, mbin.test, fixtures.test]
       tidepool-e2e-peers:
         # The peers reach PieFed, PyLova, Mbin and the fixtures over HTTPS
         # here too.
-        aliases: [piefed.test, pylova.test, mbin.test, fixtures.test]
+        aliases: [piefed.test, piefed2.test, pylova.test, mbin.test, fixtures.test]
     healthcheck:
       test: ["CMD", "test", "-f", "/handle-tls-ca/root.crt"]
       interval: 2s
@@ -956,10 +1001,14 @@ services:
           exit 1
         }
         export MODERATION_ADMINS="$$admin_did"
+        # coves-server-account writes the document only when it created the
+        # server account; without one, the login would only fail.
+        [ -s /server-did/did.json ] || unset SERVER_HANDLE SERVER_REPO_PASSWORD
         exec /app/coves-server
     volumes:
       - coves-admin:/coves-admin:ro
       - handle-tls-ca:/handle-tls-ca:ro
+      - server-did-document:/server-did:ro
     environment:
       APPVIEW_PORT: "8081"
       DATABASE_URL: postgres://coves:coves@coves-appview-postgres:5432/coves?sslmode=disable
@@ -979,7 +1028,7 @@ services:
       # Bridged handles verify against the bridge's Host-keyed well-known,
       # native ones (.pds.test and the native handle space .coves-users.test)
       # against the reference PDS.
-      HANDLE_WELL_KNOWN_HOSTS: .ap.tidepool=tidepool:80,.lemmy.tidepool=tidepool:80,.pds.test=localhost:3001,.coves-users.test=localhost:3001
+      HANDLE_WELL_KNOWN_HOSTS: .ap.tidepool=tidepool:80,.lemmy.tidepool=tidepool:80,.pds.test=localhost:3001,.coves-users.test=localhost:3001,.coves-appview.test=localhost:3001
       # The only feed. The legacy JETSTREAM_* variables make startup fail.
       JETSTREAM_FEEDS: self=ws://jetstream:6018
       # A record that arrives before its author's DID resolves is retried;
@@ -997,6 +1046,25 @@ services:
       # APPVIEW_PUBLIC_URL as the #atproto_labeler endpoint, which is why
       # coves-appview-forwarder exists.
       INSTANCE_DID: did:web:coves-appview.test
+      # Any signed-in account may create a community, so the hosted community
+      # scenario's native user owns the community it creates (the default
+      # restricts creation to MODERATION_ADMINS).
+      COMMUNITY_CREATION: anyone
+      # Coves C2: poll Tidepool's getVoteAggregates for posts in communities
+      # this AppView hosts, so a repo-less peer vote on a hosted Group's post
+      # reaches the AppView's count. 5s keeps the e2e wait short without
+      # steady polling load on Tidepool; Tidepool serves XRPC on :80 in the
+      # stack.
+      HOSTED_COMMUNITY_VOTE_BRIDGE_HOST: http://tidepool
+      BRIDGED_VOTE_POLL_INTERVAL: 5s
+      # The bridge's PDS endpoint as its minted DID documents name it, as
+      # production names https://tdpl.io. A Coves with hosting records admits
+      # a community this trusts without a hosting record.
+      TRUSTED_BRIDGE_PDS_HOSTS: ${BRIDGE_E2E_SCHEME:-http}://tidepool
+      # The server account coves-server-account provisions under
+      # INSTANCE_DID. The command above unsets both when it made none.
+      SERVER_HANDLE: coves-server.pds.test
+      SERVER_REPO_PASSWORD: coves-server-e2e-pass
       LABEL_SIGNING_KEY: z3vLUNLEz8hbtfFPZ7bGBCV8exUbxbWNEx9MQH4g2MTi3hxh
       INSTANCE_ATPROTO_PUBLIC_KEY: zQ3shtJmoNJXsVG63UEyGbAdezpqYHq46eaJ6MG2D4tpdWMMy
       # The image proxy fetches getBlob from the DID-document endpoint, which
@@ -1017,6 +1085,9 @@ services:
         condition: service_healthy
       # Writes /coves-admin/admin.did, which the command above reads.
       pds-bootstrap:
+        condition: service_completed_successfully
+      # Creates the server account, or exits 0 for a Coves without one.
+      coves-server-account:
         condition: service_completed_successfully
       # Publishes the root SSL_CERT_FILE names.
       handle-tls:
@@ -1088,9 +1159,12 @@ services:
   # authorities. Config: e2e/tidepool-tls/Caddyfile. Restarting or recreating
   # `tidepool` drops this container's networking; restart or recreate it
   # alongside.
+  # The piefed lane runs it too, with the bridge still on plain http: PieFed
+  # 1.8.8 resolves `!name@host` through https://host/.well-known/webfinger
+  # only, so the hosted Groups on coves-users.test need a TLS front there.
   tidepool-tls:
     image: caddy:2.11-alpine
-    profiles: [https]
+    profiles: [https, piefed]
     network_mode: "service:tidepool"
     volumes:
       - handle-tls-pki:/data/caddy/pki
@@ -1405,8 +1479,9 @@ services:
   piefed:
     build: e2e/piefed
     profiles: [piefed]
+    # Named so piefed2 runs the same image.
     image: tidepool-e2e-piefed
-    environment:
+    environment: &piefed-environment
       FLASK_APP: pyfedi.py
       # Debug mode is what the lane needs from PieFed: it turns off the block
       # on fetching private addresses (piefed app/utils.py
@@ -1460,7 +1535,7 @@ services:
     # source in the container, and the reloader would double the processes.
     # --no-debugger: FLASK_DEBUG=1 would otherwise serve Werkzeug's
     # interactive debugger on an unhandled error.
-    command:
+    command: &piefed-command
       - sh
       - -ec
       - |
@@ -1498,6 +1573,71 @@ services:
     healthcheck:
       # Flask answers only for its SERVER_NAME, so the probe sends that Host.
       test: ["CMD", "curl", "-sf", "-o", "/dev/null", "-H", "Host: piefed.test", "http://localhost:5000/api/alpha/site"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+      start_period: 120s
+
+  # ── Second PieFed peer (profile piefed) ────────────────────────────────
+  # The piefed lane's second instance, the PieFed counterpart of lemmy2: the
+  # relay scenarios need a real second follower of a hosted Group (the hosted-Group
+  # relay scenarios run on PieFed as on Lemmy). Same image, start command and seeder
+  # (e2e_piefed.py) as piefed; its own server name, secret, Postgres and Redis.
+  # It federates as https://piefed2.test (handle-tls, alias piefed2.test on
+  # both networks); the host reaches its API at 127.0.0.1:8547
+  # (PIEFED2_E2E_PORT, tests/e2e piefed2Peer).
+  piefed2-postgres:
+    image: postgres:17
+    profiles: [piefed]
+    environment:
+      POSTGRES_DB: piefed
+      POSTGRES_USER: piefed
+      POSTGRES_PASSWORD: piefed
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U piefed -d piefed"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  piefed2-redis:
+    image: redis:6.2
+    profiles: [piefed]
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  piefed2:
+    build: e2e/piefed
+    profiles: [piefed]
+    image: tidepool-e2e-piefed
+    environment:
+      <<: *piefed-environment
+      SERVER_NAME: piefed2.test
+      SECRET_KEY: e2e-piefed2-secret-key
+      DATABASE_URL: postgresql+psycopg2://piefed:piefed@piefed2-postgres:5432/piefed
+      CACHE_REDIS_URL: redis://piefed2-redis:6379/1
+      CELERY_BROKER_URL: redis://piefed2-redis:6379/0
+      RESULT_BACKEND: redis://piefed2-redis:6379/0
+    volumes:
+      - handle-tls-ca:/handle-tls-ca:ro
+    command: *piefed-command
+    networks: [tidepool-e2e-peers]
+    dns: [192.0.0.53]
+    depends_on:
+      piefed2-postgres:
+        condition: service_healthy
+      piefed2-redis:
+        condition: service_healthy
+      handle-tls:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "-o", "/dev/null", "-H", "Host: piefed2.test", "http://localhost:5000/api/alpha/site"]
       interval: 2s
       timeout: 5s
       retries: 60
@@ -1904,6 +2044,10 @@ volumes:
   # read by coves-appview as MODERATION_ADMINS. Rewritten on every bootstrap
   # run, so a stale DID from an earlier stack never survives into this one.
   coves-admin:
+  # did.json: the did:web:coves-appview.test document coves-server-account
+  # writes and handle-tls serves. Removed with -v together with pds-data,
+  # whose account it names.
+  server-did-document:
   # The pylova lane's database (PyLova's own compose bind-mounts ./pgdata
   # instead). `make e2e` / `make e2e-down` remove it with -v.
   pylova-pgdata:

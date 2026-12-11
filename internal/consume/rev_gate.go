@@ -164,6 +164,11 @@ func logSkippedStaleRev(consumer, operation, uri, rev string) {
 // good. Without it, each of them recovers the event.
 var errSkipUnclaimed = stderrors.New("skipped without claiming the rev gate")
 
+// ErrSkipUnclaimed is errSkipUnclaimed for a handler outside this package (a
+// CommunityRecordHandler): returned, or wrapped, it skips the event without
+// claiming its gate row.
+var ErrSkipUnclaimed = errSkipUnclaimed
+
 // logSkipUnclaimed is the single, grep-able line for an unclaimed skip, and it
 // is INFO rather than debug on purpose: unlike a stale-rev skip, this one means
 // something did NOT happen that may still be owed. It is the only trace the

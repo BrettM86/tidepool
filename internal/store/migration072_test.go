@@ -68,12 +68,12 @@ func migration072Activity(t *testing.T, database *sql.DB, activityID, kind, payl
 	require.NoError(t, err)
 }
 
-// migration072Snapshot reads every row of table as JSON text, without the
-// column 072 adds, keyed by its primary key.
+// column 072 adds and the columns 089 adds (null on every replayed row),
+// keyed by its primary key.
 func migration072Snapshot(t *testing.T, database *sql.DB, table, key string) map[string]string {
 	t.Helper()
 	rows, err := database.QueryContext(context.Background(),
-		`SELECT `+key+`, (to_jsonb(t) - 'object_at_uri')::text FROM `+table+` t`)
+		`SELECT `+key+`, (to_jsonb(t) - 'object_at_uri' - 'inner_author_did' - 'inner_kind')::text FROM `+table+` t`)
 	require.NoError(t, err)
 	defer rows.Close()
 	snapshot := map[string]string{}

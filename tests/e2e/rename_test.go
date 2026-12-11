@@ -51,11 +51,15 @@ func TestRename_OldFormatUserAndCommunityAcrossLiveIdentityStreams(t *testing.T)
 		return userDID != ""
 	}, eventTimeout, 250*time.Millisecond)
 	handles := map[string]string{sub.DID: newCommunity, userDID: newUser}
-	bridgeMint := awaitIdentityFrames(t, bridge, handles, nil)
-	relayMint := awaitIdentityFrames(t, relay, handles, nil)
+	// The bridge's frames name the handles. The relay passes each frame
+	// through with the same time and, as production's relay does, without a
+	// handle (awaitRelayIdentityFrames), and Jetstream decodes the relay's.
+	bridgeMintFrames := awaitIdentityFrameEvents(t, bridge, handles, nil)
+	bridgeMint := identityFrameSeqs(bridgeMintFrames)
+	relayMint := awaitRelayIdentityFrames(t, relay, bridgeMintFrames)
 	jetstreamMint := make(map[string]int64)
-	for did, handle := range handles {
-		jetstreamMint[did] = jetstream.awaitIdentity("mint identity "+did, did, handle, 0).TimeUs
+	for did := range handles {
+		jetstreamMint[did] = jetstream.awaitIdentity("mint identity "+did, did, bridgeMintFrames[did].Time).TimeUs
 	}
 	oldUser := h.prepareOldFormatActor(t, userDID)
 	oldCommunity := h.prepareOldFormatActor(t, sub.DID)
@@ -75,12 +79,13 @@ func TestRename_OldFormatUserAndCommunityAcrossLiveIdentityStreams(t *testing.T)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusAccepted, response.StatusCode)
 	require.NoError(t, response.Body.Close())
-	bridgeRenamed := awaitIdentityFrames(t, bridge, handles, bridgeMint)
-	relayRenamed := awaitIdentityFrames(t, relay, handles, relayMint)
+	bridgeRenamedFrames := awaitIdentityFrameEvents(t, bridge, handles, bridgeMint)
+	bridgeRenamed := identityFrameSeqs(bridgeRenamedFrames)
+	relayRenamed := awaitRelayIdentityFrames(t, relay, bridgeRenamedFrames)
 	for did, handle := range handles {
 		require.Greater(t, bridgeRenamed[did], bridgeMint[did])
 		require.Greater(t, relayRenamed[did], relayMint[did])
-		renamed := jetstream.awaitIdentity("rename identity "+did, did, handle, jetstreamMint[did])
+		renamed := jetstream.awaitIdentity("rename identity "+did, did, bridgeRenamedFrames[did].Time)
 		require.Greater(t, renamed.TimeUs, jetstreamMint[did])
 		last := h.plcLastOperation(t, did)
 		require.Equal(t, []any{"at://" + handle}, last["alsoKnownAs"])

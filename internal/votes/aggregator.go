@@ -189,7 +189,30 @@ func NewAggregator(db *sql.DB, objects store.APObjects, communities store.Commun
 // its subject belongs to that community, and it is stored as the vote's
 // announced_by, which the origin check reads (OriginCommunityVouched). A
 // vote with an empty communityIRI has no vouching community and is dropped.
+//
+// A hosted Group's native subjects are never resolved here: a vote on one
+// comes only through ApplyDirectVote.
 func (a *Aggregator) ApplyVote(ctx context.Context, vote *ap.Object, communityIRI string) error {
+	return a.applyVote(ctx, vote, communityIRI, false, nil)
+}
+
+// ApplyDirectVote records one Like or Dislike the Coves inbox received
+// directly, signed by its voter, that the direct-delivery gate admitted for
+// the hosted Group groupActorID (docs/PROTOCOL.md "Direct deliveries to hosted Groups"). The subject must be a native
+// subject announced in that Group (group_announce_states), whose aggregate
+// is keyed by its object id with the post's at-uri; the vote is stored as
+// verified without a fetch, because the voter signed it. counted, when not
+// nil, runs last in the transaction that writes the vote's vote_events row,
+// and only when that row is written (never for a dropped or duplicate vote);
+// its error rolls the vote back. Otherwise it is ApplyVote.
+func (a *Aggregator) ApplyDirectVote(ctx context.Context, vote *ap.Object, groupActorID string,
+	counted func(ctx context.Context, tx *sql.Tx) error) error {
+	return a.applyVote(ctx, vote, groupActorID, true, counted)
+}
+
+// applyVote is ApplyVote, or ApplyDirectVote when direct is set.
+func (a *Aggregator) applyVote(ctx context.Context, vote *ap.Object, communityIRI string, direct bool,
+	counted func(ctx context.Context, tx *sql.Tx) error) error {
 	if vote == nil {
 		return nil
 	}
@@ -224,7 +247,12 @@ func (a *Aggregator) ApplyVote(ctx context.Context, vote *ap.Object, communityIR
 		return nil
 	}
 
-	mapping, err := a.subjectMapping(ctx, subject)
+	var mapping *store.APObjectMapping
+	if direct {
+		mapping, err = a.hostedSubject(ctx, subject, communityIRI, true)
+	} else {
+		mapping, err = a.subjectMapping(ctx, subject)
+	}
 	if err != nil {
 		return err
 	}
@@ -233,20 +261,31 @@ func (a *Aggregator) ApplyVote(ctx context.Context, vote *ap.Object, communityIR
 			"subject", subject, "activity", vote.ID, "community", communityIRI)
 		return nil
 	}
-	ok, err = a.subjectBelongsToCommunity(ctx, mapping, communityIRI)
-	if err != nil {
-		return err
+	if direct {
+		// A hosted subject's votes key on its one canonical id, whichever id
+		// the vote named, so the subject has one aggregate row.
+		subject = mapping.APID
 	}
-	if !ok {
-		a.logger.Debug("vote dropped: subject not in announcing community",
-			"subject", subject, "activity", vote.ID, "community", communityIRI)
-		return nil
+	if !direct {
+		ok, err = a.subjectBelongsToCommunity(ctx, mapping, communityIRI)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			a.logger.Debug("vote dropped: subject not in announcing community",
+				"subject", subject, "activity", vote.ID, "community", communityIRI)
+			return nil
+		}
 	}
 
 	// A vote that may become a record is checked at the voter's origin first,
 	// outside the transaction: the check may fetch, and no lock is held then.
+	// A direct vote is verified by its signature: the voter signed it, so it
+	// is never fetched.
 	var originVerdict OriginVerdict
-	if a.writer != nil {
+	if direct {
+		originVerdict = OriginVerified
+	} else if a.writer != nil {
 		if originVerdict, err = a.writer.verifyLive(ctx, vote.ID, voter, subject, direction, communityIRI); err != nil {
 			return err
 		}
@@ -319,10 +358,23 @@ func (a *Aggregator) ApplyVote(ctx context.Context, vote *ap.Object, communityIR
 				return err
 			}
 			verdictStored = originVerdict != ""
+		} else if direct {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE vote_events SET origin_check = $2, origin_checked_at = now() WHERE id = $1`,
+				eventID, string(originVerdict)); err != nil {
+				return fmt.Errorf("store origin check of vote %q: %w", vote.ID, err)
+			}
+			verdictStored = true
 		}
 		recordWork = owed || marked
 
-		return recomputeAggregate(ctx, tx, subject)
+		if err := recomputeAggregate(ctx, tx, subject); err != nil {
+			return err
+		}
+		if counted != nil {
+			return counted(ctx, tx)
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -412,6 +464,24 @@ func markUndone(ctx context.Context, tx *sql.Tx, query string, args ...any) (und
 // Announce's verified signer). A retraction with an empty communityIRI has
 // no community to bind its subject to and is dropped.
 func (a *Aggregator) RetractVote(ctx context.Context, vote *ap.Object, communityIRI string) error {
+	return a.retractVote(ctx, vote, communityIRI, false, nil)
+}
+
+// RetractDirectVote undoes a vote the direct-delivery gate admitted for the
+// hosted Group groupActorID (ApplyDirectVote). The subject binds in any
+// state of that Group's subject, so a vote on a since-deleted post is still
+// retracted. retracted, when not nil, runs last in the transaction that marks
+// a vote_events row undone, and only when one is (never for a retraction that
+// finds no live vote); its error rolls the retraction back. Otherwise it is
+// RetractVote.
+func (a *Aggregator) RetractDirectVote(ctx context.Context, vote *ap.Object, groupActorID string,
+	retracted func(ctx context.Context, tx *sql.Tx) error) error {
+	return a.retractVote(ctx, vote, groupActorID, true, retracted)
+}
+
+// retractVote is RetractVote, or RetractDirectVote when direct is set.
+func (a *Aggregator) retractVote(ctx context.Context, vote *ap.Object, communityIRI string, direct bool,
+	onRetracted func(ctx context.Context, tx *sql.Tx) error) error {
 	if vote == nil {
 		return nil
 	}
@@ -448,26 +518,38 @@ func (a *Aggregator) RetractVote(ctx context.Context, vote *ap.Object, community
 
 	// A soft-deleted mapping still binds: a recorded vote on deleted
 	// content must still be retracted, or its record stays forever.
-	mapping, err := a.objects.GetByAPID(ctx, subject)
-	if errors.IsNotFound(err) {
-		mapping, err = nil, nil
-	}
-	if err != nil {
-		return fmt.Errorf("votes: resolve subject %s: %w", subject, err)
+	var mapping *store.APObjectMapping
+	if direct {
+		if mapping, err = a.hostedSubject(ctx, subject, communityIRI, false); err != nil {
+			return err
+		}
+	} else {
+		mapping, err = a.objects.GetByAPID(ctx, subject)
+		if errors.IsNotFound(err) {
+			mapping, err = nil, nil
+		}
+		if err != nil {
+			return fmt.Errorf("votes: resolve subject %s: %w", subject, err)
+		}
 	}
 	if mapping == nil {
 		a.logger.Debug("vote retraction dropped: subject not bridged",
 			"subject", subject, "activity", vote.ID, "community", communityIRI)
 		return nil
 	}
-	ok, err = a.subjectBelongsToCommunity(ctx, mapping, communityIRI)
-	if err != nil {
-		return err
+	if direct {
+		subject = mapping.APID
 	}
-	if !ok {
-		a.logger.Debug("vote retraction dropped: subject not in announcing community",
-			"subject", subject, "activity", vote.ID, "community", communityIRI)
-		return nil
+	if !direct {
+		ok, err = a.subjectBelongsToCommunity(ctx, mapping, communityIRI)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			a.logger.Debug("vote retraction dropped: subject not in announcing community",
+				"subject", subject, "activity", vote.ID, "community", communityIRI)
+			return nil
+		}
 	}
 
 	var recordWork bool
@@ -545,7 +627,13 @@ func (a *Aggregator) RetractVote(ctx context.Context, vote *ap.Object, community
 				"subject", subject, "voter", voter, "direction", direction)
 			return nil
 		}
-		return recomputeAggregate(ctx, tx, subject)
+		if err := recomputeAggregate(ctx, tx, subject); err != nil {
+			return err
+		}
+		if onRetracted != nil {
+			return onRetracted(ctx, tx)
+		}
+		return nil
 	}); err != nil {
 		return err
 	}

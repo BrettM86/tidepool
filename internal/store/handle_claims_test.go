@@ -272,7 +272,7 @@ func TestHandleClaims_DeleteActorRowReleasesHandle(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{actor.ID}, claimsFor(t, db, "alice.lemmy-world.tidepool.test"))
 
-	require.NoError(t, repo.DeleteActorRow(ctx, testAPActorID, testDID, nil))
+	require.NoError(t, repo.DeleteActorRow(ctx, testAPActorID, testDID, nil, nil))
 	require.Empty(t, claimsFor(t, db, "alice.lemmy-world.tidepool.test"))
 	taken, err := repo.HandleTaken(ctx, "alice.lemmy-world.tidepool.test")
 	require.NoError(t, err)

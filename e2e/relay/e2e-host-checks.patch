@@ -1,0 +1,93 @@
+E2E-ONLY patch to indigo cmd/relay at a20146f0f81d0b05296bee4fbced107885f4d31a.
+Never apply it to a relay that faces the internet: it removes the relay's SSRF
+guard on host checks. Production (docker-compose.prod.yml, service relay)
+builds the same commit without it.
+
+Why: the e2e stack runs the production relay so the suite tests the relay
+production runs (rev ordering, commit validation, account status). Stock
+cmd/relay cannot crawl a compose stack, for two reasons:
+1. HostClient (requestCrawl's describeServer check, the admin endpoint
+   included, and getRepoStatus lookups) uses ssrf.PublicOnlyTransport, which
+   refuses private and loopback addresses and any port other than 80 and 443.
+   Every e2e host is on a private compose address; the reference PDS is
+   localhost:3001.
+2. ParseHostname refuses single-label names such as the bridge's compose name
+   `tidepool`, and treats a bare name as https.
+
+What it changes, and nothing else:
+- relay/host_checker.go: HostClient uses a clone of http.DefaultTransport.
+- relay/host.go: ParseHostname accepts one DNS label with no port; a bare
+  label defaults to http, as `localhost:<port>` already does.
+
+Ingest (processCommitEvent, the old-rev drop, commit validation), the slurper,
+the event persister and everything else are unchanged. Used by
+e2e/relay/Dockerfile; applied with `git apply`, which ignores this header.
+
+diff --git a/cmd/relay/relay/host.go b/cmd/relay/relay/host.go
+index d42c4bc..964fb2f 100644
+--- a/cmd/relay/relay/host.go
++++ b/cmd/relay/relay/host.go
+@@ -151,6 +151,10 @@ func ParseHostname(raw string) (hostname string, noSSL bool, err error) {
+ 	if !strings.Contains(raw, "://") {
+ 		if strings.HasPrefix(raw, "localhost:") {
+ 			raw = "http://" + raw
++		} else if isComposeServiceName(raw) {
++			// E2E-ONLY (tidepool): a bare compose service name is a
++			// plain-HTTP host, like localhost.
++			raw = "http://" + raw
+ 		} else {
+ 			raw = "https://" + raw
+ 		}
+@@ -184,6 +188,11 @@ func ParseHostname(raw string) (hostname string, noSSL bool, err error) {
+ 		return "", false, fmt.Errorf("port number not allowed for non-local names")
+ 	}
+ 
++	// E2E-ONLY (tidepool): accept a single-label compose service name.
++	if isComposeServiceName(u.Host) {
++		return strings.ToLower(u.Host), noSSL, nil
++	}
++
+ 	// check it is a real hostname (eg, not IP address or single-word alias)
+ 	// TODO: more SSRF protection here? eg disallow '.local'
+ 	h, err := syntax.ParseHandle(u.Host)
+@@ -194,6 +203,16 @@ func ParseHostname(raw string) (hostname string, noSSL bool, err error) {
+ 	return h.Normalize().String(), noSSL, nil
+ }
+ 
++// E2E-ONLY (tidepool): reports whether s is one DNS label with no port, such
++// as the compose service name "tidepool".
++func isComposeServiceName(s string) bool {
++	if s == "" || strings.ContainsAny(s, ".:") {
++		return false
++	}
++	_, err := syntax.ParseHandle(s + ".test")
++	return err == nil
++}
++
+ func IsTrustedHostname(hostname string, domains []string) bool {
+ 	for _, d := range domains {
+ 		if hostname == d {
+diff --git a/cmd/relay/relay/host_checker.go b/cmd/relay/relay/host_checker.go
+index 251ff2c..7803db8 100644
+--- a/cmd/relay/relay/host_checker.go
++++ b/cmd/relay/relay/host_checker.go
+@@ -10,7 +10,6 @@ import (
+ 	"github.com/bluesky-social/indigo/atproto/atclient"
+ 	"github.com/bluesky-social/indigo/atproto/identity"
+ 	"github.com/bluesky-social/indigo/cmd/relay/relay/models"
+-	"github.com/bluesky-social/indigo/util/ssrf"
+ )
+ 
+ // Simple interface for doing host and account status checks.
+@@ -35,7 +34,10 @@ func NewHostClient(userAgent string) *HostClient {
+ 	}
+ 	c := http.Client{
+ 		Timeout:   5 * time.Second,
+-		Transport: ssrf.PublicOnlyTransport(),
++		// E2E-ONLY (tidepool): the stock transport, so describeServer and
++		// getRepoStatus reach compose hosts on private and loopback
++		// addresses and any port. Production uses ssrf.PublicOnlyTransport().
++		Transport: http.DefaultTransport.(*http.Transport).Clone(),
+ 	}
+ 	return &HostClient{
+ 		Client:    &c,

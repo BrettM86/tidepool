@@ -46,6 +46,31 @@ func isSweepMint(ctx context.Context) bool {
 	return ctx.Value(sweepMintKey{}) != nil
 }
 
+// followerMintKey is the context key of the withFollowerMint marker.
+type followerMintKey struct{}
+
+// followerMintAdmission is what a follower mint must pass at token time
+// beyond the budget: admit refuses (wrapping ErrMintRateExceeded) while an
+// author event is parked on the mint budget or the sending host has no mint
+// left this hour, and otherwise charges the host and returns how to refund
+// that charge if the budget then turns the mint away.
+type followerMintAdmission interface {
+	admit(ctx context.Context) (refund func(), err error)
+}
+
+// withFollowerMint marks ctx so a mint under it is a follower mint: it never waits, and at token time it is admitted only while the
+// budget has a free token, no author event is parked on the budget and
+// admission's per-host counter allows it, in that order.
+func withFollowerMint(ctx context.Context, admission followerMintAdmission) context.Context {
+	return context.WithValue(ctx, followerMintKey{}, admission)
+}
+
+// followerMintOf returns ctx's follower admission, nil for any other mint.
+func followerMintOf(ctx context.Context) followerMintAdmission {
+	admission, _ := ctx.Value(followerMintKey{}).(followerMintAdmission)
+	return admission
+}
+
 // MintGate rate-limits inbound DID minting. Without it, a crafted deep
 // comment thread with a distinct fake author per level mints up to the
 // materializer's ancestor-depth cap (50) of PLC identities per delivered
@@ -83,15 +108,20 @@ func NewMintGate(inner materialize.ActorMinter, budget *identity.PLCWriteBudget,
 // and mints again, until it succeeds, fails otherwise or its context ends. A
 // mint under withSweepMint waits for its token too, but a pause fails it with
 // ErrMintRateExceeded and a PLC 429 is returned at once. It reads the pause again
-// after Recheck, whose reads can outlast the check in BeforeSubmit.
+// after Recheck, whose reads can outlast the check in BeforeSubmit. A mint
+// under withFollowerMint never waits either: it takes a token only when one
+// is free and its admission (no parked author, a per-host mint left) passes,
+// which it checks in that order; a budget that turns it away after admission
+// refunds the per-host charge.
 //
 // BeforeSubmit reports waited when a marked mint found no free token, or is the
 // attempt after a pause even if a token is free by then, so Recheck can read
 // again what that time may have changed. Every other mint reports false and
 // pays for no second read.
 func (g *MintGate) MintActor(ctx context.Context, req identity.MintRequest) (*identity.Identity, error) {
-	wait := waitsOnBudget(ctx)
-	sweep := isSweepMint(ctx)
+	follower := followerMintOf(ctx)
+	wait := follower == nil && waitsOnBudget(ctx)
+	sweep := follower == nil && isSweepMint(ctx)
 	paused := false
 	refuse := func() error {
 		g.logger.Warn("DID mint refused by rate gate",
@@ -100,6 +130,20 @@ func (g *MintGate) MintActor(ctx context.Context, req identity.MintRequest) (*id
 			req.PreferredUsername, req.Instance, ErrMintRateExceeded)
 	}
 	req.BeforeSubmit = func(ctx context.Context) (bool, error) {
+		if follower != nil {
+			if !g.budget.Available() {
+				return false, refuse()
+			}
+			refund, err := follower.admit(ctx)
+			if err != nil {
+				return false, fmt.Errorf("mint identity for %s@%s: %w", req.PreferredUsername, req.Instance, err)
+			}
+			if !g.budget.AllowIfNoneWaiting() {
+				refund()
+				return false, refuse()
+			}
+			return false, nil
+		}
 		if wait {
 			if g.budget.Allow() {
 				return paused, nil

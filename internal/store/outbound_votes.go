@@ -21,7 +21,8 @@ func NewOutboundVotes(db *sql.DB) OutboundVotes {
 const outboundVoteColumns = `
 	vote_at_uri, actor_did, subject_at_uri, subject_ap_id, community_did,
 	direction, current_activity_id, delivered_state, activity_seq,
-	created_at, updated_at, retraction_activity_id`
+	created_at, updated_at, retraction_activity_id, COALESCE(record_cid, ''),
+	COALESCE(unsent_transition, '')`
 
 func (r *postgresOutboundVotes) Upsert(ctx context.Context, vote OutboundVote) (*OutboundVote, error) {
 	return r.upsert(ctx, r.db, vote)
@@ -82,6 +83,10 @@ func (r *postgresOutboundVotes) upsert(ctx context.Context, q execer, vote Outbo
 	// deliberate: that method fields late settlements, stale facts about an old
 	// message, while this one fields new writes by a live human.
 	//
+	// A new row takes the caller's ActivitySeq (0 unless stated): a vote cast
+	// again after its settled Undo cleared the row starts past the seqs its
+	// earlier activities used. An existing row's seq bumps.
+	//
 	// It lives in SQL, not Go: the consumer's state read is non-transactional,
 	// so a read-then-decide guard races the delivery worker's settlement. The
 	// CASE evaluates under the row lock ON CONFLICT already holds.
@@ -108,8 +113,9 @@ func (r *postgresOutboundVotes) upsert(ctx context.Context, q execer, vote Outbo
 	query := `
 		INSERT INTO outbound_votes (
 			vote_at_uri, actor_did, subject_at_uri, subject_ap_id, community_did,
-			direction, current_activity_id, delivered_state, retraction_activity_id
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''))
+			direction, current_activity_id, delivered_state, retraction_activity_id, record_cid,
+			unsent_transition, activity_seq
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''), NULLIF($10, ''), NULLIF($11, ''), $12)
 		ON CONFLICT (vote_at_uri) DO UPDATE SET
 			actor_did = EXCLUDED.actor_did,
 			subject_at_uri = EXCLUDED.subject_at_uri,
@@ -124,6 +130,8 @@ func (r *postgresOutboundVotes) upsert(ctx context.Context, q execer, vote Outbo
 				ELSE EXCLUDED.delivered_state
 			END,
 			retraction_activity_id = EXCLUDED.retraction_activity_id,
+			record_cid = EXCLUDED.record_cid,
+			unsent_transition = EXCLUDED.unsent_transition,
 			activity_seq = outbound_votes.activity_seq + 1,
 			updated_at = now()
 		RETURNING` + outboundVoteColumns
@@ -131,7 +139,7 @@ func (r *postgresOutboundVotes) upsert(ctx context.Context, q execer, vote Outbo
 	row := q.QueryRowContext(ctx, query,
 		vote.VoteATURI, vote.ActorDID, vote.SubjectATURI, vote.SubjectAPID,
 		vote.CommunityDID, vote.Direction, vote.CurrentActivityID, string(vote.DeliveredState),
-		vote.RetractionActivityID,
+		vote.RetractionActivityID, vote.RecordCID, vote.UnsentTransition, vote.ActivitySeq,
 	)
 	stored, err := scanOutboundVote(row)
 	if err != nil {
@@ -148,6 +156,23 @@ func (r *postgresOutboundVotes) upsert(ctx context.Context, q execer, vote Outbo
 func (r *postgresOutboundVotes) GetByATURI(ctx context.Context, voteATURI string) (*OutboundVote, error) {
 	query := `SELECT` + outboundVoteColumns + ` FROM outbound_votes WHERE vote_at_uri = $1`
 	vote, err := scanOutboundVote(r.db.QueryRowContext(ctx, query, voteATURI))
+	if err != nil {
+		if stderrors.Is(err, sql.ErrNoRows) {
+			return nil, errors.NewNotFoundError("outbound_vote", voteATURI)
+		}
+		return nil, fmt.Errorf("get outbound_vote %q: %w", voteATURI, err)
+	}
+	return vote, nil
+}
+
+// OutboundVoteForUpdateTx returns voteATURI's row locked on the caller's
+// transaction, or a NotFound error when there is none.
+func OutboundVoteForUpdateTx(ctx context.Context, tx *sql.Tx, voteATURI string) (*OutboundVote, error) {
+	if tx == nil {
+		return nil, errors.NewValidationError("tx", "must not be nil")
+	}
+	vote, err := scanOutboundVote(tx.QueryRowContext(ctx,
+		`SELECT`+outboundVoteColumns+` FROM outbound_votes WHERE vote_at_uri = $1 FOR UPDATE`, voteATURI))
 	if err != nil {
 		if stderrors.Is(err, sql.ErrNoRows) {
 			return nil, errors.NewNotFoundError("outbound_vote", voteATURI)
@@ -214,7 +239,8 @@ func (r *postgresOutboundVotes) ListStandingForActor(ctx context.Context, actorD
 	// replay's job for it is done, however the delivery's bookkeeping stands.
 	//
 	// The first term is served by the partial index (migration 029); the second
-	// is an EXISTS against the delivery whose id the vote already carries.
+	// is an EXISTS against the delivery whose id the vote already carries, or,
+	// for a hosted Group's vote, against the Group's Announce wrapping it.
 	query := `SELECT` + outboundVoteColumns + `
 		FROM outbound_votes v
 		WHERE v.actor_did = $1
@@ -222,7 +248,11 @@ func (r *postgresOutboundVotes) ListStandingForActor(ctx context.Context, actorD
 		       OR (v.delivered_state <> '` + string(DeliveredStateUndone) + `'
 		           AND EXISTS (
 		                SELECT 1 FROM outbound_deliveries d
-		                 WHERE d.activity_id = v.current_activity_id
+		                  JOIN outbound_activities a ON a.activity_id = d.activity_id
+		                 WHERE (d.activity_id = v.current_activity_id
+		                        OR (a.inner_author_did = v.actor_did
+		                            AND a.inner_kind IN ('Like', 'Dislike')
+		                            AND a.payload->'object'->>'id' = v.current_activity_id))
 		                   AND d.state = 'pending'
 		                   AND d.last_error_class = '` + DeliveryHeldForSettlement + `')))
 		ORDER BY v.vote_at_uri`
@@ -334,7 +364,7 @@ func scanOutboundVote(row rowScanner) (*OutboundVote, error) {
 		&vote.VoteATURI, &vote.ActorDID, &vote.SubjectATURI, &vote.SubjectAPID,
 		&vote.CommunityDID, &vote.Direction, &vote.CurrentActivityID,
 		&deliveredState, &vote.ActivitySeq, &vote.CreatedAt, &vote.UpdatedAt,
-		&retraction,
+		&retraction, &vote.RecordCID, &vote.UnsentTransition,
 	)
 	if err != nil {
 		return nil, err
@@ -342,4 +372,106 @@ func scanOutboundVote(row rowScanner) (*OutboundVote, error) {
 	vote.DeliveredState = DeliveredState(deliveredState)
 	vote.RetractionActivityID = retraction.String
 	return &vote, nil
+}
+
+// OwedVoteUndoVotersTx returns, sorted and unlocked, the voters of
+// groupDID's votes whose Undo is owed (UnsentUndoOwed): the ap_actors rows a
+// replay locks before the vote rows.
+func OwedVoteUndoVotersTx(ctx context.Context, tx *sql.Tx, groupDID string) ([]string, error) {
+	if tx == nil {
+		return nil, errors.NewValidationError("tx", "must not be nil")
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT DISTINCT actor_did FROM outbound_votes
+		WHERE community_did = $1 AND unsent_transition = $2
+		ORDER BY actor_did`, groupDID, UnsentUndoOwed)
+	if err != nil {
+		return nil, fmt.Errorf("voters owed an Undo in %q: %w", groupDID, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var voters []string
+	for rows.Next() {
+		var voter string
+		if err := rows.Scan(&voter); err != nil {
+			return nil, fmt.Errorf("voters owed an Undo in %q: scan: %w", groupDID, err)
+		}
+		voters = append(voters, voter)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("voters owed an Undo in %q: %w", groupDID, err)
+	}
+	return voters, nil
+}
+
+// OwedVoteUndo is a hosted Group's vote whose Undo is owed. Reached reports
+// whether the Group's Announce of the vote reached a peer or still may: the
+// row is delivered, or a delivery of that Announce is pending, held or
+// delivered. An Undo of a vote no peer will hold is not sent.
+type OwedVoteUndo struct {
+	Vote    OutboundVote
+	Reached bool
+}
+
+// OwedVoteUndosForUpdateTx locks, on tx and in vote order, groupDID's vote
+// rows whose Undo is owed and returns them.
+func OwedVoteUndosForUpdateTx(ctx context.Context, tx *sql.Tx, groupDID string) ([]OwedVoteUndo, error) {
+	if tx == nil {
+		return nil, errors.NewValidationError("tx", "must not be nil")
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT`+outboundVoteColumns+` FROM outbound_votes
+		WHERE community_did = $1 AND unsent_transition = $2
+		ORDER BY vote_at_uri
+		FOR UPDATE`, groupDID, UnsentUndoOwed)
+	if err != nil {
+		return nil, fmt.Errorf("lock votes owed an Undo in %q: %w", groupDID, err)
+	}
+	var owed []OwedVoteUndo
+	for rows.Next() {
+		vote, err := scanOutboundVote(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("lock votes owed an Undo in %q: scan: %w", groupDID, err)
+		}
+		owed = append(owed, OwedVoteUndo{Vote: *vote})
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("lock votes owed an Undo in %q: %w", groupDID, err)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("lock votes owed an Undo in %q: %w", groupDID, err)
+	}
+	for i := range owed {
+		vote := owed[i].Vote
+		if vote.DeliveredState == DeliveredStateDelivered {
+			owed[i].Reached = true
+			continue
+		}
+		if err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM outbound_activities a
+				JOIN outbound_deliveries d ON d.activity_id = a.activity_id
+				WHERE a.actor_did = $1 AND a.kind = 'Announce' AND a.inner_kind IN ('Like', 'Dislike')
+				  AND a.payload -> 'object' ->> 'id' = $2
+				  AND d.state IN ($3, $4, $5))`,
+			groupDID, vote.CurrentActivityID,
+			string(DeliveryStatePending), string(DeliveryStateHeld), string(DeliveryStateDelivered)).
+			Scan(&owed[i].Reached); err != nil {
+			return nil, fmt.Errorf("read deliveries of vote %q: %w", vote.VoteATURI, err)
+		}
+	}
+	return owed, nil
+}
+
+// ClearUnsentVoteTransitionTx clears voteATURI's unsent transition on tx,
+// leaving its activity seq as it is.
+func ClearUnsentVoteTransitionTx(ctx context.Context, tx *sql.Tx, voteATURI string) error {
+	if tx == nil {
+		return errors.NewValidationError("tx", "must not be nil")
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE outbound_votes SET unsent_transition = NULL, updated_at = now()
+		WHERE vote_at_uri = $1`, voteATURI); err != nil {
+		return fmt.Errorf("clear unsent transition of outbound_vote %q: %w", voteATURI, err)
+	}
+	return nil
 }

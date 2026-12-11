@@ -11,9 +11,14 @@ like native communities. Outbound, it consumes Jetstream so native Coves users
 can post, comment, share images, and vote in bridged communities as
 `@example@piefed.lemmy`. Tidepool is under active development.
 
-> Communities created natively on Coves do not federate yet. Making native
-> communities followable ActivityPub Groups is planned work (Scope B in
-> [docs/PLAN.md](docs/PLAN.md)).
+Public communities created natively on Coves and hosted by the configured
+Coves instance federate as followable ActivityPub Groups
+(`!name@coves.social`) when `NATIVE_COMMUNITY_FEDERATION_ENABLED` is on. It
+is off by default; with it off, native users reach the fediverse only
+through bridged communities. See
+[docs/PROTOCOL.md](docs/PROTOCOL.md#hosted-community-groups) for the
+protocol and [docs/DEPLOY.md](docs/DEPLOY.md#native-community-federation)
+to turn it on.
 
 ## Features
 
@@ -86,6 +91,7 @@ handle change updates their profile without changing their address. See
 | **PyLova 0.3.0** | Mostly full (on-demand e2e lane) | Comments, votes, users, moderation, and outbound tested; posts unit-tested |
 | **Mbin 1.11.0** | Partial (on-demand https e2e lane) | Magazine listing, relayed `Announce`s, and outbound tested; local Person-signed bare activities dropped pending Q1 |
 | **Mastodon** | Untested | Not a threadiverse group peer; not tested |
+| **Hosted Groups** (Coves communities served as Groups) | Lemmy 0.19.20 and PieFed 1.8.8 tested end-to-end; Lemmy 1.0.0-beta.3 and Mbin 1.11.0 unit-tested | Behind `NATIVE_COMMUNITY_FEDERATION_ENABLED` (off by default) |
 
 See [docs/PEER_SUPPORT.md](docs/PEER_SUPPORT.md) for the full cell-by-cell
 conformance matrix, gap IDs, platform quirks, and documented non-fixes.

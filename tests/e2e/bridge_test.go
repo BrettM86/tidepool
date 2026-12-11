@@ -119,12 +119,12 @@ var postProvenanceByLane = map[string]struct {
 //
 // Ordering caveat (task 09 discovery): the bridge emits the author's
 // profile strictly before the post on its OWN firehose, but the two records
-// live in different repos (author vs community) and bigsky indexes its
-// inbound stream with a parallel scheduler keyed by repo DID (indigo
-// events/schedulers/parallel, 100 workers) — per-repo order survives the
-// relay, CROSS-repo order does not. In practice the post usually overtakes
-// the profile: the community DID is already known to the relay while the
-// author's first-ever event costs a PLC resolution + handle verification.
+// live in different repos (author vs community) and the relay indexes its
+// inbound stream with a parallel scheduler keyed by repo DID (cmd/relay
+// relay/slurper.go, ConcurrencyPerHost workers) — per-repo order survives
+// the relay, CROSS-repo order does not. In practice the post usually
+// overtakes the profile: the community DID is already known to the relay
+// while the author's first-ever event costs a PLC resolution.
 // So this scenario asserts presence + the author linkage, not arrival
 // order — and the Coves AppView, which consumes through relay
 // infrastructure too, cannot rely on profile-before-post either
@@ -476,7 +476,7 @@ func TestVotes_SideChannelOnly(t *testing.T) {
 	// collection; this explicit unfiltered sweep is the belt to that
 	// suspenders.
 	for _, ev := range l.drain(3 * time.Second) {
-		if ev.Kind == kindCommit && ev.Commit != nil && !expectedCollections[ev.Commit.Collection] {
+		if ev.Kind == kindCommit && ev.Commit != nil && !collectionAllowed(ev) {
 			t.Errorf("unexpected collection on firehose during voting: %s", ev)
 		}
 		if isVoteRecordOn(ev, postURI) || isVoteRecordOn(ev, commentEv.atURI()) {

@@ -125,9 +125,11 @@ func recreateTidepoolContainers(ctx context.Context, env []string, args []string
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("recreate coves-appview-forwarder: %w\n%s", err, out)
 	}
-	// tidepool-tls (profile https) joins the same namespace: recreate it too
-	// and wait until https://tidepool answers through it again.
-	if composeProfileActive("https") {
+	// tidepool-tls (profiles https and piefed) joins the same namespace:
+	// recreate it too and wait until https://tidepool answers through it
+	// again. Left alone it keeps the removed container's namespace and a later
+	// restart of it fails with "No such container".
+	if tidepoolTLSActive() {
 		args = append(args[:len(args)-1], "tidepool-tls")
 		cmd = exec.CommandContext(ctx, "docker", args...)
 		cmd.Env = append(composeEnv(), env...)

@@ -32,12 +32,12 @@ func (r *postgresInboxEvents) Enqueue(ctx context.Context, event InboxEvent) (bo
 	}
 
 	query := `
-		INSERT INTO inbox_events (activity_id, type, payload, actor_id, ordering_key)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO inbox_events (activity_id, type, payload, actor_id, ordering_key, coves_inbox)
+		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (activity_id) DO NOTHING`
 
 	result, err := r.db.ExecContext(ctx, query,
-		event.ActivityID, event.Type, event.Payload, event.ActorID, event.OrderingKey)
+		event.ActivityID, event.Type, event.Payload, event.ActorID, event.OrderingKey, event.CovesInbox)
 	if err != nil {
 		return false, fmt.Errorf("enqueue inbox event %q: %w", event.ActivityID, err)
 	}
@@ -52,7 +52,7 @@ func (r *postgresInboxEvents) Enqueue(ctx context.Context, event InboxEvent) (bo
 // InboxEvent row.
 const eventColumns = `id, activity_id, type, COALESCE(payload, ''::bytea), actor_id,
 	ordering_key, attempts, next_attempt_at, claimed_until, failed_at,
-	received_at, processed_at, COALESCE(error, '')`
+	received_at, processed_at, COALESCE(error, ''), coves_inbox`
 
 func (r *postgresInboxEvents) ClaimNext(ctx context.Context, lease time.Duration) (*InboxEvent, error) {
 	if lease <= 0 {
@@ -354,7 +354,7 @@ func scanInboxEvent(row rowScanner) (*InboxEvent, error) {
 	err := row.Scan(
 		&event.ID, &event.ActivityID, &event.Type, &event.Payload, &event.ActorID,
 		&event.OrderingKey, &event.Attempts, &event.NextAttemptAt, &event.ClaimedUntil,
-		&event.FailedAt, &event.ReceivedAt, &event.ProcessedAt, &event.Error,
+		&event.FailedAt, &event.ReceivedAt, &event.ProcessedAt, &event.Error, &event.CovesInbox,
 	)
 	if err != nil {
 		return nil, err

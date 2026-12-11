@@ -158,6 +158,17 @@ last good sets.
 | `outbound_disabled_hosts` in `communities.yaml` | inbox host, lowercased on load and compared case-insensitively, so case mistakes still block |
 | `outbound_disabled_communities` in `communities.yaml` | community ActivityPub id, such as `https://lemmy.world/c/comicstrips`. Exact and case-sensitive, compared against the delivery's ordering key |
 | `OUTBOUND_DISABLED_ACTORS` | actor DID, exact and case-sensitive |
+| `outbound_disabled_communities`, hosted Group rows | the Group's actor id, `https://coves.social/ap/actor/<community DID>`, compared against the row's `kill_switch_community`, not its ordering key (`<Group actor id> <inbox>`) |
+
+**Moderation exception.** An actor switch never stops that actor's
+moderation work in a hosted Group. A moderation Announce (a removal,
+restore, ban, unban or roster change) whose moderator is blocked only by
+`OUTBOUND_DISABLED_ACTORS` goes out as the service Person
+`@moderation@coves.social` instead. An admin actor cancel
+(`POST /admin/outbound/cancel {"actor"}`) of a moderator while no service
+Person exists parks that moderator's moderation Announces as
+`awaiting_service_person` until `@moderation` exists. Host, community and
+global switches still park moderation Announces.
 
 None of these has an allowlist form. See [Staged rollout](#5-staged-rollout)
 for how that shapes a canary.
@@ -725,6 +736,167 @@ host, at most 20 new ones a sweep. There are two ways to stop it:
   PLC incident, lower both `PLC_WRITES_PER_MINUTE` and
   `PLC_UPDATES_PER_MINUTE` (or stop the rename run). A restart ends any
   active PLC 429 pause; during a 429, use the first way instead.
+
+### Native community federation
+
+`NATIVE_COMMUNITY_FEDERATION_ENABLED` serves public communities hosted by
+`COVES_INSTANCE_DID` as ActivityPub Groups. It is off by default. The protocol
+is in [PROTOCOL.md](PROTOCOL.md#hosted-community-groups); every variable is
+in [CONFIGURATION.md](CONFIGURATION.md).
+
+#### Prerequisites
+
+Before turning it on:
+
+1. coves.social runs Coves 2a32a2b4 or later: removal, ban and role
+   records carry their moderator, the AppView polls votes for
+   `HOSTED_COMMUNITY_VOTE_BRIDGE_HOST`, the labeler's `createReport` accepts
+   ordinary reports, and the AppView indexes hosting records and trusts
+   handles under the bridge host. `COVES_LABELER_DID` is set (it is in
+   compose).
+2. The consumer and delivery run: `CONSUMER_ENABLED=true` (with
+   `JETSTREAM_URL` and `COVES_MEDIA_BASE_URL`) and `OUTBOUND_WORKERS` of
+   at least 1. Without either, boot logs a WARN and nothing is sent.
+   Compose defaults workers to 0.
+3. `COVES_APPVIEW_URL` (https) and `COVES_INSTANCE_DID` are set in
+   `/opt/tidepool/.env`. With the switch on, boot fails without them.
+4. The name `moderation` is free on coves.social. This must return no
+   row; if it returns one, start logs an ERROR and runs without the
+   service Person, and label-driven removals, restores and unbans have no
+   actor:
+
+   ```sh
+   docker exec tidepool-prod-postgres psql -U tidepool -d tidepool -c \
+     "SELECT did FROM ap_actors WHERE normalized_origin = 'coves.social' AND kind = 'person' AND local_part = 'moderation' AND did <> 'did:tidepool:moderation';"
+   ```
+
+#### Migrations 085–114
+
+The deploy that brings this code runs migrations 085–114 (there is no 107
+or 112). The [deploy command](#deploy-command) is unchanged: the migrate
+one-shot runs them while the previous server still serves, and no
+maintenance window is needed. The new server starts only after 114
+completes.
+
+1. 085–106, 109, 111, 113 and 114 are transactional. Those that alter an
+   existing table set `SET LOCAL lock_timeout = '5s'` and take only brief
+   catalog locks: no table rewrite, CHECKs on the outbound tables added
+   `NOT VALID`, no backfill. 085 rebuilds the `ap_actors` unique constraint
+   (on origin, kind and local part) under `ACCESS EXCLUSIVE`; `ap_actors` is
+   small. New tables are empty at deploy.
+2. 108 and 110 are `-- +goose NO TRANSACTION`. 108 builds five indexes on
+   `outbound_activities`, `outbound_votes` and `outbound_deliveries` with
+   `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, then validates four
+   constraints, each in its own transaction (`SHARE UPDATE EXCLUSIVE`:
+   reads and writes continue). 110 adds a nullable column under a 5-second
+   `lock_timeout`, then builds four partial indexes concurrently. Each can
+   take minutes on a large queue, and waits for transactions open when it
+   starts.
+
+If a lock timeout fails a transactional file, the migrate container exits
+non-zero, the file rolls back, the old server keeps running, and rerunning
+the deploy command resumes at that file.
+
+If 108 or 110 fails part way, a concurrent build may leave an `INVALID`
+index that `IF NOT EXISTS` would skip. Before rerunning, list the invalid
+indexes on the tables those two files index and drop each one:
+
+```sh
+docker exec tidepool-prod-postgres psql -U tidepool -d tidepool -c \
+  "SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid
+   AND indrelid::regclass::text IN ('outbound_activities', 'outbound_votes', 'outbound_deliveries');"
+docker exec tidepool-prod-postgres psql -U tidepool -d tidepool -c \
+  "DROP INDEX CONCURRENTLY <name>;"
+```
+
+The rest of either file is safe to rerun. Both end with a check that raises
+while any of their indexes is `INVALID`, so a rerun over one fails instead
+of recording the file applied.
+
+Between 085 and the new server's start, the old binary does not recognise
+the renamed constraint, so a persona mint whose local part collides fails
+instead of taking `name-2`. The event retries and the new server mints it.
+
+#### Turn it on
+
+1. Set `NATIVE_COMMUNITY_FEDERATION_ENABLED=true` in `/opt/tidepool/.env`.
+2. Recreate the service: `docker compose -f docker-compose.prod.yml up -d tidepool`.
+3. Check the boot: `docker logs --tail 100 tidepool-prod | grep -E 'config:|NATIVE_COMMUNITY_FEDERATION_ENABLED|moderation'`
+   shows no `config:` error, no WARN about the consumer or workers, and
+   no service Person name clash.
+4. Check one hosted community: `curl -s 'https://coves.social/.well-known/webfinger?resource=acct:<name>@coves.social'`
+   lists the Group, and its actor document answers with `"type":"Group"`.
+   The start reconcile mints Groups in the background after boot, so
+   run the `curl` only after this query returns a row for the
+   community, which means its Group is minted (a `hosted community
+   reconcile failed` log line names a community the reconcile missed;
+   the running process retries it):
+
+   ```sh
+   docker exec tidepool-prod-postgres psql -U tidepool -d tidepool -c \
+     "SELECT did FROM ap_actors WHERE normalized_origin = 'coves.social' AND kind = 'group' AND local_part = '<name>';"
+   ```
+
+#### Emergency stops
+
+Prefer these to turning the switch off: while the switch is off, inbound
+Follows, posts and the host probe stop, and hosted Groups are not served.
+
+| Stop | What it does |
+|---|---|
+| Group actor id in `outbound_disabled_communities` (see the [switch table](#2-the-v2-flag-topology)) | Parks that Group's deliveries, attempt-neutral. Nothing is lost. Applies at the next sweep or `POST /admin/communities/reconcile`, with no restart |
+| `outbound_disabled_hosts` | Parks every delivery to that inbox host, Group rows included |
+| `OUTBOUND_DISABLED_ACTORS` | Parks that actor's deliveries; its moderation Announces still go out as the service Person (the moderation exception above), or, with no service Person, are recorded owed and not sent |
+| `OUTBOUND_DISABLED=true` | Parks all delivery without stopping workers. Follows of hosted Groups are still admitted; their Accepts queue and go out in order when the switch clears. The host probe does not run |
+| `OUTBOUND_WORKERS=0` | Stops the workers. Group deliveries, Accepts included, queue and drain when workers return. Follows are still admitted. The switch can stay on; boot logs a WARN |
+| `CONSUMER_ENABLED=false` | No worker, host probe or record fan-out runs. Follows of hosted Groups wait in the inbox queue, attempt-neutral, and are admitted once the consumer is back. Boot logs a WARN |
+| `POST /admin/blocked-hosts` | Refuses Follows from a host, cancels pending Group-signed deliveries to it (`host_blocked`) and removes its followers. Not undone by unblocking; see [ADMIN_API.md](ADMIN_API.md) |
+| `NATIVE_COMMUNITY_FEDERATION_ENABLED=false` | Stops serving hosted Groups and the service Person, inbound Follows and posts, and the host probe. Removals, author deletes, vote withdrawals and takedowns are recorded unsent and sent once it is back on; native creates, edits, acceptances and ban or roster records consumed meanwhile are skipped and not replayed (docs/CONFIGURATION.md) |
+
+Each `.env` stop is one edit plus `up -d tidepool`.
+
+#### Dead follower hosts
+
+Hosts that stop answering are handled with no operator action:
+
+- A follower host whose Group deliveries have failed for 72 hours of
+  accumulated failing time (at most 2 hours counted per gap between
+  failures) is dropped `dead`, and its deliveries are held.
+- A dead host with held deliveries is probed by nodeinfo 72 hours, 1 week,
+  2 weeks and 1 month after its drop, then monthly. The probe sends no POST
+  and never probes a blocked or `gone` host.
+- Held posts, comments, votes, edits and Accepts are cancelled
+  `host_dropped_stale` once held 30 days, counted from the host's last
+  accepted delivery when that is later, and only after a delivery failure
+  or failed probe at or after those 30 days confirms the host still dead.
+  Time the bridge was stopped never cancels one.
+- Removals and restores, author deletes, bans and unbans, roster changes
+  and a deleted Group's `Delete{Group}` never expire.
+- An accepted delivery, a verified inbound activity or an answered probe
+  restores the host and releases its held deliveries in order. There is no
+  manual re-enable. A 410 from a shared inbox drops the host `gone`, which
+  nothing restores.
+
+The gauges `tidepool_outbound_hosts_in_outage`, `tidepool_outbound_hosts_dead`,
+`tidepool_outbound_hosts_gone` and `tidepool_outbound_held_deliveries` are in
+`/admin/metrics` and refresh on each probe pass. See
+[PROTOCOL.md](PROTOCOL.md#dead-follower-shedding).
+
+#### Rollback
+
+Use the [emergency stops](#emergency-stops) first; they lose nothing.
+
+1. To stop federating entirely, set
+   `NATIVE_COMMUNITY_FEDERATION_ENABLED=false` and run `up -d tidepool`.
+   The service Person's row and key are kept, and turning the switch on
+   again serves the same actors and keys.
+2. Do not roll back the schema. The down migrations drop the federation
+   tables and their data.
+3. Redeploy an image from before this branch only for a code defect the
+   switches cannot contain, and treat it as untested: it does not know
+   hosted Group deliveries, and it does not recognise the renamed
+   `ap_actors` constraint, so a persona mint whose local part collides
+   keeps failing instead of taking `name-2` until the new image is back.
 
 ---
 

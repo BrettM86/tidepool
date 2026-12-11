@@ -77,6 +77,9 @@ type PLCWriteBudget struct {
 	// pauseMoved is closed and replaced each time the pause end moves, which
 	// wakes every WaitUnlessPaused at once.
 	pauseMoved chan struct{}
+	// waiters counts the Wait and WaitUnlessPaused calls in progress, so a
+	// caller that never waits (AllowIfNoneWaiting) leaves them the tokens.
+	waiters int
 }
 
 // NewPLCWriteBudget validates the options and builds a budget with its first
@@ -113,6 +116,41 @@ func (b *PLCWriteBudget) Allow() bool {
 	return b.takeToken() == 0
 }
 
+// Available reports, without taking it, whether AllowIfNoneWaiting would
+// find a token now: false during a pause, before the next slot, or while a
+// Wait or WaitUnlessPaused call is in progress.
+func (b *PLCWriteBudget) Available() bool {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	now := b.now()
+	return b.waiters == 0 && !b.nextWrite.After(now) && !b.pausedUntil.After(now)
+}
+
+// AllowIfNoneWaiting is Allow for a caller that must go behind every waiting
+// one: it takes no token while a Wait or WaitUnlessPaused call is in
+// progress, even one whose token has come free but which has not woken yet.
+func (b *PLCWriteBudget) AllowIfNoneWaiting() bool {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	if b.waiters > 0 {
+		return false
+	}
+	return b.takeTokenLocked(b.now()) == 0
+}
+
+// addWaiter counts a Wait or WaitUnlessPaused call in progress until the
+// returned func is called.
+func (b *PLCWriteBudget) addWaiter() func() {
+	b.mutex.Lock()
+	b.waiters++
+	b.mutex.Unlock()
+	return func() {
+		b.mutex.Lock()
+		b.waiters--
+		b.mutex.Unlock()
+	}
+}
+
 // Free reports whether Allow would take a token now: no pause is in force
 // and the next slot has come. It takes nothing and never blocks.
 func (b *PLCWriteBudget) Free() bool {
@@ -126,6 +164,7 @@ func (b *PLCWriteBudget) Free() bool {
 // cancellation it returns the context's error and charges nothing. Each
 // release re-checks the budget, so waiters freed by a pause end stay spaced.
 func (b *PLCWriteBudget) Wait(ctx context.Context) error {
+	defer b.addWaiter()()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -166,6 +205,7 @@ func (b *PLCWriteBudget) Paused() bool {
 // no token, when a pause is active or starts while it waits. On cancellation it
 // returns the context's error and charges nothing.
 func (b *PLCWriteBudget) WaitUnlessPaused(ctx context.Context) error {
+	defer b.addWaiter()()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err

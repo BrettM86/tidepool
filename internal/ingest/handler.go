@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"database/sql"
 	"expvar"
 	"fmt"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"tidepool/internal/ap"
 	"tidepool/internal/echo"
 	"tidepool/internal/errors"
+	"tidepool/internal/groupcache"
 	"tidepool/internal/materialize"
 	"tidepool/internal/ratelimit"
 	"tidepool/internal/store"
@@ -133,6 +135,42 @@ type HandlerOptions struct {
 	// Follow issued by it.
 	ServiceActorID string
 	Logger         *slog.Logger
+	// Follow and Undo{Follow} of hosted Groups (native community federation,
+	// docs/PROTOCOL.md "Follows of hosted Groups"). All five dependencies are needed; with any missing, such
+	// activities are skipped and never accepted. DB runs the follower row and
+	// the Accept's enqueue in one transaction; UserOrigin is AP_USER_ORIGIN,
+	// the origin Group actor ids live under.
+	DB                *sql.DB
+	UserOrigin        string
+	HostedCommunities store.HostedCommunities
+	GroupFollowers    store.GroupFollowers
+	GroupDeliveries   GroupDeliveryEnqueuer
+	// NativeCommunityFederation is the native community federation switch;
+	// off, no Group takes a Follow or an Undo{Follow}.
+	NativeCommunityFederation bool
+	// HoldGroupFollows parks every Follow of a hosted Group in the inbox
+	// queue (ErrGroupFollowsHeld) instead of admitting it. It is set only
+	// when CONSUMER_ENABLED=false: no delivery worker runs in this process.
+	// OUTBOUND_WORKERS=0 and OUTBOUND_DISABLED=true still admit Follows:
+	// the Accept is not unsendable there, it queues and goes out in order
+	// once workers run again.
+	HoldGroupFollows bool
+	// BlockedHosts refuses a Follow of a hosted Group from a blocked host
+	// that passed the inbox door before the block landed (optional; nil
+	// means no check).
+	BlockedHosts store.BlockedHosts
+	// FollowerSubscriptions writes accepted followers' subscription records
+	// (nil means the feature is not wired).
+	FollowerSubscriptions *FollowerSubscriptions
+	// GroupCache drops a Group's cached serving state after a direct
+	// remote-post delete changes it (nil means no-op).
+	GroupCache groupcache.Invalidator
+	// Reports files admitted Flags in the Coves report queue (nil: Flags
+	// are refused and nothing is filed). Set with ReporterMints.
+	Reports ReportFiler
+	// ReporterMints mints a reporter with no identity under the follower
+	// mint limits. Set with Reports.
+	ReporterMints *FollowerSubscriptions
 }
 
 // Handler dispatches verified, deduplicated inbox activities to the
@@ -161,10 +199,29 @@ type Handler struct {
 	// banRecords publishes community ban records into community repos; read
 	// off the Materializer like authorMod.
 	banRecords BanRecordPublisher
-	classifier EchoClassifier
-	echoLog    *ratelimit.Sampler
-	serviceID  string
-	logger     *slog.Logger
+	// directComments writes remote authors' comments delivered directly to
+	// a hosted Group; read off the Materializer like authorMod.
+	directComments DirectCommentWriter
+	// directPosts writes remote authors' posts delivered directly to a
+	// hosted Group; read off the Materializer like authorMod.
+	directPosts DirectPostWriter
+	classifier  EchoClassifier
+	echoLog     *ratelimit.Sampler
+	serviceID   string
+	logger      *slog.Logger
+	// Hosted-Group follows (see HandlerOptions).
+	db                        *sql.DB
+	userOrigin                string
+	hostedCommunities         store.HostedCommunities
+	groupFollowers            store.GroupFollowers
+	groupDeliveries           GroupDeliveryEnqueuer
+	nativeCommunityFederation bool
+	holdGroupFollows          bool
+	blockedHosts              store.BlockedHosts
+	followerSubscriptions     *FollowerSubscriptions
+	groupCache                groupcache.Invalidator
+	reports                   ReportFiler
+	reporterMints             *FollowerSubscriptions
 }
 
 // NewHandler validates options and builds a Handler.
@@ -195,6 +252,9 @@ func NewHandler(opts HandlerOptions) (*Handler, error) {
 	}
 	if opts.Instances == nil {
 		return nil, errors.NewValidationError("instances", "must not be nil")
+	}
+	if (opts.Reports == nil) != (opts.ReporterMints == nil) {
+		return nil, errors.NewValidationError("reports", "Reports and ReporterMints are set together")
 	}
 	// REQUIRED, exactly as votes.NewAggregator requires its voter probe. The
 	// same guard cannot be mandatory on one path and optional on another: a
@@ -246,7 +306,9 @@ func NewHandler(opts HandlerOptions) (*Handler, error) {
 	bannedContent, _ := opts.Materializer.(BannedContentRemover)
 	commentRemovals, _ := opts.Materializer.(CommentRemovalPublisher)
 	banRecords, _ := opts.Materializer.(BanRecordPublisher)
-	return &Handler{
+	directComments, _ := opts.Materializer.(DirectCommentWriter)
+	directPosts, _ := opts.Materializer.(DirectPostWriter)
+	h := &Handler{
 		mat:             opts.Materializer,
 		fetcher:         opts.Fetcher,
 		objects:         opts.Objects,
@@ -263,11 +325,41 @@ func NewHandler(opts HandlerOptions) (*Handler, error) {
 		bannedContent:   bannedContent,
 		commentRemovals: commentRemovals,
 		banRecords:      banRecords,
+		directComments:  directComments,
+		directPosts:     directPosts,
 		classifier:      opts.Echo,
 		echoLog:         ratelimit.NewSampler(echoDropLogInterval),
 		serviceID:       opts.ServiceActorID,
 		logger:          logger,
-	}, nil
+
+		db:                        opts.DB,
+		userOrigin:                opts.UserOrigin,
+		hostedCommunities:         opts.HostedCommunities,
+		groupFollowers:            opts.GroupFollowers,
+		groupDeliveries:           opts.GroupDeliveries,
+		nativeCommunityFederation: opts.NativeCommunityFederation,
+		holdGroupFollows:          opts.HoldGroupFollows,
+		blockedHosts:              opts.BlockedHosts,
+		groupCache:                opts.GroupCache,
+		followerSubscriptions:     opts.FollowerSubscriptions,
+		reports:                   opts.Reports,
+		reporterMints:             opts.ReporterMints,
+	}
+	// A remote author's opt-out (#nobridge) scrubs their records in the
+	// materializer, which cannot retract their posts and comments from hosted
+	// Groups' followers: it calls back here once the scrub is done, on every
+	// path that runs it (an activity of theirs, a sweep, a follower mint).
+	if hooks, ok := opts.Materializer.(optedOutHookSetter); ok {
+		hooks.SetOptedOutHook(h.retractOptedOutAuthorSubjects)
+	}
+	return h, nil
+}
+
+// optedOutHookSetter is the materializer's opted-out hook
+// (materialize.Materializer.SetOptedOutHook), read off the Materializer like
+// AuthorModerator.
+type optedOutHookSetter interface {
+	SetOptedOutHook(hook func(ctx context.Context, apActorID string) error)
 }
 
 // Process handles one claimed queue event. The error contract mirrors the
@@ -287,6 +379,19 @@ func (h *Handler) Process(ctx context.Context, event *store.InboxEvent) error {
 	signer := event.ActorID
 	if signer == "" {
 		return errors.NewValidationError("actor_id", "event carries no verified actor")
+	}
+
+	// An activity the Coves inbox received that names a hosted Group passes
+	// the direct-delivery gate instead (docs/PROTOCOL.md "Direct deliveries to hosted Groups").
+	if event.CovesInbox {
+		if handled, err := h.processDirect(ctx, activity, signer, event); handled {
+			return err
+		}
+	}
+	// A remote author's Delete of their post or comment in a hosted Group
+	// that names no Group, or reached the bridge inbox, is the Group's too.
+	if handled, err := h.processRemoteSubjectDelete(ctx, activity, signer, event); handled {
+		return err
 	}
 
 	switch activity.Type {
@@ -322,6 +427,9 @@ func (h *Handler) Process(ctx context.Context, event *store.InboxEvent) error {
 		return h.handleAccept(ctx, activity, signer)
 	case ap.TypeReject:
 		return h.handleReject(ctx, activity, signer)
+	case ap.TypeFollow:
+		// A Follow of a hosted Group; any other Follow is unsupported.
+		return h.handleFollow(ctx, activity, signer)
 	case ap.TypeBlock:
 		// A Block delivered DIRECTLY. One shape is acted on: a home instance's
 		// site ban of its own bridged user with removeData, which Lemmy never

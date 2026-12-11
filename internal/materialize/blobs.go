@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/ipfs/go-cid"
@@ -45,11 +46,16 @@ var (
 // the record, the at-uri of the record the media is for (passed to
 // repo.Manager.PutRecordBlob; "" is a store for no record), and, when
 // onlyCIDs is not nil, the only blob CIDs to store: media whose final bytes
-// have another CID is not stored and yields no blob.
+// have another CID is not stored and yields no blob. A direct post's media
+// is also bounded: fetchDeadline, when set, ends every origin download (not
+// the store), and imageAttempts, when positive, caps the image attachments
+// fetched, failures included.
 type mediaTarget struct {
-	did        string
-	subjectURI string
-	onlyCIDs   map[string]struct{}
+	did           string
+	subjectURI    string
+	onlyCIDs      map[string]struct{}
+	fetchDeadline time.Time
+	imageAttempts int
 }
 
 // fetchBlob downloads remote media through the SSRF-guarded AP client and
@@ -123,6 +129,11 @@ func (m *Materializer) fetchAndStoreMedia(fetchCtx, storeCtx context.Context, ta
 		return nil, nil, nil
 	}
 	storeCap := min(slot.maxSize, m.maxBlob)
+	if !target.fetchDeadline.IsZero() {
+		var cancel context.CancelFunc
+		fetchCtx, cancel = context.WithDeadline(fetchCtx, target.fetchDeadline)
+		defer cancel()
+	}
 	data, contentType, err := m.fetcher.FetchMedia(fetchCtx, url, m.maxDownload)
 	if err != nil {
 		m.logger.Warn("media fetch failed; omitting image",

@@ -734,6 +734,11 @@ const (
 	// PoisonClassCrossAuthority: the stored target inbox is not same-authority
 	// with its community, and the worker refuses to sign a POST to it.
 	PoisonClassCrossAuthority = "cross_authority"
+	// PoisonClassPayloadUnreadable: Postgres refused to render the delivery's
+	// stored activity (out of memory, a program limit, or a data exception),
+	// so it can never be sent; poisoning it lets the rows behind it on its
+	// ordering key proceed.
+	PoisonClassPayloadUnreadable = "payload_unreadable"
 	// PoisonClassSigner: SignerFor could not resolve a signing key, so
 	// SendActivityAs is never called. This one poisons only after the attempt
 	// budget is exhausted (releaseOrPoison), which makes it LOOK like a retried

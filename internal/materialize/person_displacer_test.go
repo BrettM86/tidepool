@@ -44,7 +44,7 @@ func (d *storeDisplacer) DisplacePerson(ctx context.Context, did, expectedHandle
 	if err := d.actors.SetPendingHandle(ctx, did, target); err != nil {
 		return err
 	}
-	_, err := d.actors.FinalizeHandleRename(ctx, did, target, nil)
+	_, err := d.actors.FinalizeHandleRename(ctx, did, target, nil, nil)
 	return err
 }
 

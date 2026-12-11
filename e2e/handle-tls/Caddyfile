@@ -54,8 +54,26 @@ native-alice.pds.test {
 
 # HTTPS for the Coves AppView's instance did:web host: Tidepool's label
 # consumer reads https://coves-appview.test/.well-known/did.json here.
+#
+# Its did.json is the Coves server account's document when
+# coves-server-account wrote one (docker-compose.e2e.yml): the account's
+# repo is this did:web, so the PDS and the relay resolve it here too. Without
+# that file the AppView serves its own.
 coves-appview.test {
 	tls internal
+	@serverDIDDocument {
+		path /.well-known/did.json
+		file {
+			root /srv/server-did
+			try_files /did.json
+		}
+	}
+	handle @serverDIDDocument {
+		root * /srv/server-did
+		rewrite * /did.json
+		header Cache-Control no-store
+		file_server
+	}
 	reverse_proxy relay:8081 {
 		import upstream_no_keepalive
 	}
@@ -67,6 +85,15 @@ coves-appview.test {
 piefed.test {
 	tls internal
 	reverse_proxy piefed:5000 {
+		import upstream_no_keepalive
+	}
+}
+
+# The piefed lane's second PieFed (service piefed2) federates as
+# https://piefed2.test, as PieFed does above.
+piefed2.test {
+	tls internal
+	reverse_proxy piefed2:5000 {
 		import upstream_no_keepalive
 	}
 }
@@ -144,6 +171,16 @@ https://piefed.test:8544 {
 	reverse_proxy piefed:5000 {
 		import upstream_no_keepalive
 		header_up Host piefed.test
+	}
+}
+
+# The second PieFed's API for the host (PIEFED2_E2E_PORT), as PieFed's on
+# 8544.
+https://piefed2.test:8547 {
+	tls internal
+	reverse_proxy piefed2:5000 {
+		import upstream_no_keepalive
+		header_up Host piefed2.test
 	}
 }
 

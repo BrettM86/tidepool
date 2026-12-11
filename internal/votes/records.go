@@ -624,6 +624,16 @@ func (w *RecordWriter) commitChunk(ctx context.Context, voter string, eligible b
 				continue
 			}
 			mapping, err := w.objects.GetByAPID(ctx, r.subject)
+			if errors.IsNotFound(err) {
+				// A hosted Group's native subject has no mapping: its at-uri
+				// and CID are on its announce state.
+				atURI, cid, found, hostedErr := hostedRecordSubject(ctx, w.db, r.subject)
+				if found {
+					mapping, err = &store.APObjectMapping{APID: r.subject, ATURI: atURI, CID: cid}, nil
+				} else if hostedErr != nil {
+					err = hostedErr
+				}
+			}
 			if errors.IsNotFound(err) || (err == nil && mapping.IsDeleted()) {
 				// No subject to point at; a soft delete can be restored, so
 				// the vote is counted in the aggregate until then.
@@ -993,14 +1003,17 @@ const voterWindowSQL = `
 
 // hostedSubjectSQL holds for a vote_events row (alias e) whose subject
 // mapping exists, is not soft-deleted, and whose record is in a repo hosted
-// here. Only such a subject's bridgedStats can be repinned,
+// here and is no hosted Group's subject (a remote author's post in a hosted
+// Group is in a repo here, but Coves polls its counts and Tidepool never
+// repins it). Only such a subject's bridgedStats can be repinned,
 // so only there may the sweep convert an already-counted vote: on a native
 // Coves subject Coves keeps serving the bridged count from its last poll and
 // the record would double-count. Native subjects get records only from
 // inline-verified votes, which were never counted.
 const hostedSubjectSQL = `EXISTS (
 	SELECT 1 FROM ap_objects o JOIN repo_state rs ON rs.did = o.did
-	WHERE o.ap_id = e.subject_ap_id AND o.deleted_at IS NULL)`
+	WHERE o.ap_id = e.subject_ap_id AND o.deleted_at IS NULL
+	  AND NOT EXISTS (SELECT 1 FROM group_announce_states g WHERE g.subject_uri = o.at_uri))`
 
 // sweepVoters returns up to Batch voters of one sweep query, starting after
 // *cursor and wrapping to the start, and moves *cursor to the last one.

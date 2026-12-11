@@ -26,6 +26,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/bluesky-social/indigo/atproto/atdata"
@@ -131,6 +132,15 @@ func (e *SkipError) Unwrap() []error {
 func IsSkip(err error) bool { return stderrors.Is(err, ErrSkipped) }
 
 func skip(apID, reason string) error { return &SkipError{APID: apID, Reason: reason} }
+
+// ErrActorOptedOut is the Cause of a skip because the actor withholds
+// bridging consent (#nobridge/#nobot), so a caller can tell an opt-out from
+// the other skips.
+var ErrActorOptedOut = stderrors.New("materialize: actor opted out (#nobridge/#nobot)")
+
+func skipOptedOut(apID string) error {
+	return &SkipError{APID: apID, Reason: "actor opted out (#nobridge/#nobot)", Cause: ErrActorOptedOut}
+}
 
 // errCommunityBindingRaced marks a content commit whose mapping upsert came
 // back bound to a different community than the one the delivery was bound to:
@@ -282,6 +292,10 @@ type Options struct {
 	// MaxMediaDownloadBytes is the download budget for one media file
 	// (config.MaxMediaDownloadBytes; defaults to 25 MiB).
 	MaxMediaDownloadBytes int64
+	// DirectPostMediaBudget bounds the time a remote author's direct post
+	// spends fetching its media, all of it together (defaults to
+	// defaultDirectPostMediaBudget, well under the inbox queue's lease).
+	DirectPostMediaBudget time.Duration
 	// StrictValidation makes a record that fails lexicon validation an
 	// error (development and tests). When false the record is still
 	// validated, but failures are logged loudly and the record is written
@@ -328,9 +342,11 @@ type Materializer struct {
 	profileTTL  time.Duration
 	maxBlob     int64
 	maxDownload int64
-	strict      bool
-	catalog     *lexicon.BaseCatalog
-	logger      *slog.Logger
+	// directMediaBudget is Options.DirectPostMediaBudget.
+	directMediaBudget time.Duration
+	strict            bool
+	catalog           *lexicon.BaseCatalog
+	logger            *slog.Logger
 	// software serves each origin host's nodeinfo platform label for
 	// profiles' originSoftware and posts' federatedFrom.platform.
 	software *nodeinfo.Cache
@@ -349,6 +365,52 @@ type Materializer struct {
 	// this read answers stale, and a timing test could only prove that by
 	// accident.
 	removalCheck func(ctx context.Context, communityDID, rkey string) (bool, error)
+	// onFollowsEnded is SetFollowsEndedHook's hook; nil means none.
+	onFollowsEnded func(ctx context.Context, apActorID string)
+	// onOptedOut holds SetOptedOutHook's hook; nil inside means none.
+	// Atomic: the ingest Handler installs it once built, after other users
+	// of the materializer may have started.
+	onOptedOut *atomic.Pointer[func(ctx context.Context, apActorID string) error]
+}
+
+// SetOptedOutHook installs hook, run after an actor's opt-out (#nobridge or
+// #nobot) has scrubbed their records and marked them nobridge, and again on
+// each stale re-check while they stay opted out (the ingest Handler retracts
+// their posts and comments from hosted Groups' followers). An error fails
+// the opt-out, which is then not stamped, so the actor's next activity
+// scrubs and runs the hook again.
+func (m *Materializer) SetOptedOutHook(hook func(ctx context.Context, apActorID string) error) {
+	m.onOptedOut.Store(&hook)
+}
+
+// optedOut runs the SetOptedOutHook hook, if any.
+func (m *Materializer) optedOut(ctx context.Context, apActorID string) error {
+	if m.onOptedOut == nil {
+		return nil
+	}
+	hook := m.onOptedOut.Load()
+	if hook == nil || *hook == nil {
+		return nil
+	}
+	if err := (*hook)(ctx, apActorID); err != nil {
+		return fmt.Errorf("materialize: after the opt-out of %s: %w", apActorID, err)
+	}
+	return nil
+}
+
+// SetFollowsEndedHook installs hook, run after an actor's consent withdrawal
+// (ok to nobridge) or deletion has ended its follows of hosted Groups, so a follower's
+// subscription records are deleted at once instead of by a later sweep. Set
+// it once, before the materializer is used.
+func (m *Materializer) SetFollowsEndedHook(hook func(ctx context.Context, apActorID string)) {
+	m.onFollowsEnded = hook
+}
+
+// followsEnded runs the SetFollowsEndedHook hook, if any.
+func (m *Materializer) followsEnded(ctx context.Context, apActorID string) {
+	if m.onFollowsEnded != nil {
+		m.onFollowsEnded(ctx, apActorID)
+	}
 }
 
 // New validates options and builds a Materializer. The vendored lexicon
@@ -403,26 +465,28 @@ func New(opts Options) (*Materializer, error) {
 		return nil, err
 	}
 	m := &Materializer{
-		fetcher:         opts.Fetcher,
-		objects:         opts.Objects,
-		outbound:        opts.OutboundObjects,
-		ledger:          opts.Ledger,
-		actors:          opts.Actors,
-		communities:     opts.Communities,
-		repos:           opts.Repos,
-		minter:          opts.Minter,
-		votes:           opts.Votes,
-		serviceDID:      opts.ServiceDID,
-		profileTTL:      opts.ProfileRefreshTTL,
-		maxBlob:         opts.MaxBlobBytes,
-		maxDownload:     opts.MaxMediaDownloadBytes,
-		strict:          opts.StrictValidation,
-		catalog:         catalog,
-		logger:          logger,
-		software:        software,
-		linkPreviews:    opts.LinkPreviews,
-		personDisplacer: opts.PersonDisplacer,
-		now:             time.Now,
+		onOptedOut:        &atomic.Pointer[func(ctx context.Context, apActorID string) error]{},
+		fetcher:           opts.Fetcher,
+		objects:           opts.Objects,
+		outbound:          opts.OutboundObjects,
+		ledger:            opts.Ledger,
+		actors:            opts.Actors,
+		communities:       opts.Communities,
+		repos:             opts.Repos,
+		minter:            opts.Minter,
+		votes:             opts.Votes,
+		serviceDID:        opts.ServiceDID,
+		profileTTL:        opts.ProfileRefreshTTL,
+		maxBlob:           opts.MaxBlobBytes,
+		maxDownload:       opts.MaxMediaDownloadBytes,
+		directMediaBudget: opts.DirectPostMediaBudget,
+		strict:            opts.StrictValidation,
+		catalog:           catalog,
+		logger:            logger,
+		software:          software,
+		linkPreviews:      opts.LinkPreviews,
+		personDisplacer:   opts.PersonDisplacer,
+		now:               time.Now,
 	}
 	m.deleteBlob = m.repos.DeleteBlob
 	m.removalCheck = m.removalStands
@@ -434,6 +498,9 @@ func New(opts Options) (*Materializer, error) {
 	}
 	if m.maxDownload <= 0 {
 		m.maxDownload = defaultMaxMediaDownloadBytes
+	}
+	if m.directMediaBudget <= 0 {
+		m.directMediaBudget = defaultDirectPostMediaBudget
 	}
 	return m, nil
 }
@@ -476,6 +543,14 @@ type Result struct {
 // a live mapping into a different collection: that is a skip, decided before
 // anything is written.
 func (m *Materializer) commitRecord(ctx context.Context, did, collection, rkey string, record map[string]any, obj *ap.Object, authorDID, communityDID string) (*Result, error) {
+	return m.commitRecordWith(ctx, did, collection, rkey, record, obj, authorDID, communityDID, nil)
+}
+
+// commitRecordWith is commitRecord with then run last in the commit's
+// transaction, after the mapping and withholds; its error rolls the commit
+// back, record included.
+func (m *Materializer) commitRecordWith(ctx context.Context, did, collection, rkey string, record map[string]any, obj *ap.Object,
+	authorDID, communityDID string, then repo.TxSideEffect) (*Result, error) {
 	// Don't resurrect deleted content. AP delivery is unordered, so a Create
 	// or Update can arrive (or be re-delivered) after a Delete already
 	// tombstoned this object's mapping. Re-materializing would un-tombstone it
@@ -643,7 +718,13 @@ func (m *Materializer) commitRecord(ctx context.Context, did, collection, rkey s
 		// A standing `!takedown` on the community the record is bound to
 		// withholds its blobs for its owner, add-only, in this commit, so a
 		// record materialized or edited into a removed community is withheld.
-		return communityLabelWithholdOnCommit(ctx, tx, did, stored.CommunityDID, record)
+		if err := communityLabelWithholdOnCommit(ctx, tx, did, stored.CommunityDID, record); err != nil {
+			return err
+		}
+		if then != nil {
+			return then(ctx, tx, res)
+		}
+		return nil
 	}
 
 	if !carryForward {

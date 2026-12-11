@@ -112,3 +112,72 @@ func (r *postgresTombstones) Prune(ctx context.Context, cutoff time.Time) (int64
 		}
 	}
 }
+
+// objectDeleteLockKey keys the advisory lock that serializes a direct
+// Create's commit of an object with its origin's Delete laying the
+// tombstone marker for it unstored (RecordUnstoredDeleteMarker).
+const objectDeleteLockKey = `hashtext('tidepool:object_delete:' || $1)`
+
+// LockObjectDeleteTx takes apID's object delete advisory lock in tx, held
+// until tx ends.
+func LockObjectDeleteTx(ctx context.Context, tx *sql.Tx, apID string) error {
+	if tx == nil {
+		return errors.NewValidationError("tx", "must not be nil")
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(`+objectDeleteLockKey+`)`, apID); err != nil {
+		return fmt.Errorf("lock object delete of %q: %w", apID, err)
+	}
+	return nil
+}
+
+// OriginTombstoneExistsTx reports, on tx, whether apID carries the
+// origin-wide tombstone marker (empty announcer). The caller holds apID's
+// object delete lock (LockObjectDeleteTx).
+func OriginTombstoneExistsTx(ctx context.Context, tx *sql.Tx, apID string) (bool, error) {
+	if tx == nil {
+		return false, errors.NewValidationError("tx", "must not be nil")
+	}
+	var exists bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM ap_tombstones WHERE ap_id = $1 AND announcer = '')`, apID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check tombstone %q: %w", apID, err)
+	}
+	return exists, nil
+}
+
+// RecordUnstoredDeleteMarker lays apID's origin-wide tombstone marker for
+// a Delete that found the object unstored, under apID's object delete lock,
+// unless the object is mapped by then: a Create that committed it since
+// the Delete looked. It reports whether the object is mapped, in which case
+// no marker is laid and the caller retries the Delete against the stored
+// object.
+func RecordUnstoredDeleteMarker(ctx context.Context, db *sql.DB, apID string) (mapped bool, err error) {
+	if apID == "" {
+		return false, errors.NewValidationError("ap_id", "must not be empty")
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("record tombstone %q: begin: %w", apID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := LockObjectDeleteTx(ctx, tx, apID); err != nil {
+		return false, err
+	}
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM ap_objects WHERE ap_id = $1)`, apID).Scan(&mapped); err != nil {
+		return false, fmt.Errorf("record tombstone %q: read mapping: %w", apID, err)
+	}
+	if mapped {
+		return true, nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO ap_tombstones (ap_id, announcer)
+		VALUES ($1, '')
+		ON CONFLICT (ap_id, announcer) DO NOTHING`, apID); err != nil {
+		return false, fmt.Errorf("record tombstone %q: %w", apID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("record tombstone %q: commit: %w", apID, err)
+	}
+	return false, nil
+}

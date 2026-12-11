@@ -21,7 +21,9 @@ import (
 	"tidepool/internal/ap"
 	"tidepool/internal/delegation"
 	"tidepool/internal/errors"
+	"tidepool/internal/groupcache"
 	"tidepool/internal/materialize"
+	"tidepool/internal/outbound"
 	"tidepool/internal/store"
 )
 
@@ -38,6 +40,15 @@ type FollowClient interface {
 type AdminOptions struct {
 	// Token is the bearer token protecting /admin (config.AdminToken).
 	Token string
+	// BlockedHosts serves the /admin/blocked-hosts endpoints (optional; they
+	// answer 501 when nil).
+	BlockedHosts store.BlockedHosts
+	// GroupFollowers serves the /admin/groups/{did}/followers endpoints
+	// (optional; they answer 501 when nil).
+	GroupFollowers store.GroupFollowers
+	// FollowerSubscriptions deletes a removed follower's subscription record
+	// at once (optional; nil leaves it to the subscription sweep).
+	FollowerSubscriptions *FollowerSubscriptions
 	// Client resolves handles, fetches Group actors, and delivers the
 	// signed Follow/Undo activities.
 	Client FollowClient
@@ -91,7 +102,18 @@ type AdminOptions struct {
 	// be processed in either order, and an Undo processed after the Follow
 	// deletes the new membership. Zero means defaultFollowAfterUndoDelay.
 	FollowAfterUndoDelay time.Duration
-	Logger               *slog.Logger
+	// GroupCache is invalidated for every Group showing an actor once POST
+	// /admin/actors/purge disables it, with the Groups GroupsShowing finds
+	// (both optional; nil is a no-op).
+	GroupCache    groupcache.Invalidator
+	GroupsShowing GroupsShowingLister
+	Logger        *slog.Logger
+}
+
+// GroupsShowingLister lists the Groups whose served documents show an actor
+// (*store.AnnounceStates satisfies it).
+type GroupsShowingLister interface {
+	GroupsShowingActor(ctx context.Context, actorDID string) ([]string, error)
 }
 
 // defaultFollowAfterUndoDelay is the AdminOptions.FollowAfterUndoDelay
@@ -155,26 +177,34 @@ func lockSubscription(ctx context.Context, communities store.Communities, groupI
 //	POST   /admin/media/backfill-shared-removal-blobs {"dry_run":true} (or false)
 //	POST   /admin/actors/purge          {"did":"did:plc:...","dryRun":true} (or false)
 //	GET    /admin/divergence            (reconciliation report; READ-ONLY)
+//	GET    /admin/blocked-hosts
+//	POST   /admin/blocked-hosts         {"host":"bad.example","reason":"spam","created_by":"ops"}
+//	DELETE /admin/blocked-hosts/{host}
+//	GET    /admin/groups/{did}/followers
+//	DELETE /admin/groups/{did}/followers?actor=https://...
 //	GET    /admin/metrics               (tidepool's own expvar counters)
 //
 // All endpoints require "Authorization: Bearer $ADMIN_TOKEN".
 type Admin struct {
-	token       string
-	client      FollowClient
-	mat         Materializer
-	communities store.Communities
-	actors      PersonActorLister
-	service     *ap.ServiceActor
-	backfill    Backfiller
-	repos       RepoReemitter
-	bans        StandingBanReader
-	objects     APObjectMappingReader
-	sweeper     DeleteSweeper
-	deliveries  store.OutboundDeliveries
-	banReplayer *BanReplayer
-	apActors    store.APActors
-	votes       store.OutboundVotes
-	logger      *slog.Logger
+	token         string
+	client        FollowClient
+	mat           Materializer
+	communities   store.Communities
+	actors        PersonActorLister
+	service       *ap.ServiceActor
+	backfill      Backfiller
+	repos         RepoReemitter
+	bans          StandingBanReader
+	objects       APObjectMappingReader
+	sweeper       DeleteSweeper
+	deliveries    store.OutboundDeliveries
+	banReplayer   *BanReplayer
+	apActors      store.APActors
+	votes         store.OutboundVotes
+	blocked       store.BlockedHosts
+	followers     store.GroupFollowers
+	subscriptions *FollowerSubscriptions
+	logger        *slog.Logger
 	// followAfterUndoDelay separates a re-subscribe's Undo from its Follow
 	// (AdminOptions.FollowAfterUndoDelay).
 	followAfterUndoDelay time.Duration
@@ -193,6 +223,10 @@ type Admin struct {
 	// 501) unless the consumer is enabled. Set once during startup via
 	// SetActorPurger, before the server listens.
 	purger ActorPurger
+	// groupCache and groupsShowing are AdminOptions.GroupCache and
+	// AdminOptions.GroupsShowing.
+	groupCache    groupcache.Invalidator
+	groupsShowing GroupsShowingLister
 	// baseCtx roots background admin work; walkMu serializes the
 	// community refresh-profile walk and userWalkMu the user one (TryLock
 	// refuses a second walk of a kind while one runs instead of doubling the
@@ -260,23 +294,28 @@ func NewAdmin(opts AdminOptions) (*Admin, error) {
 		followAfterUndoDelay = defaultFollowAfterUndoDelay
 	}
 	return &Admin{
-		token:       opts.Token,
-		client:      opts.Client,
-		mat:         opts.Materializer,
-		communities: opts.Communities,
-		actors:      opts.Actors,
-		service:     opts.Service,
-		backfill:    opts.Backfill,
-		repos:       opts.Repos,
-		bans:        opts.Bans,
-		objects:     opts.Objects,
-		sweeper:     opts.Sweeper,
-		deliveries:  opts.Deliveries,
-		banReplayer: opts.BanReplayer,
-		apActors:    opts.APActors,
-		votes:       opts.OutboundVotes,
-		logger:      logger,
-		baseCtx:     baseCtx,
+		token:         opts.Token,
+		client:        opts.Client,
+		mat:           opts.Materializer,
+		communities:   opts.Communities,
+		actors:        opts.Actors,
+		service:       opts.Service,
+		backfill:      opts.Backfill,
+		repos:         opts.Repos,
+		bans:          opts.Bans,
+		objects:       opts.Objects,
+		sweeper:       opts.Sweeper,
+		deliveries:    opts.Deliveries,
+		banReplayer:   opts.BanReplayer,
+		apActors:      opts.APActors,
+		votes:         opts.OutboundVotes,
+		blocked:       opts.BlockedHosts,
+		followers:     opts.GroupFollowers,
+		subscriptions: opts.FollowerSubscriptions,
+		groupCache:    opts.GroupCache,
+		groupsShowing: opts.GroupsShowing,
+		logger:        logger,
+		baseCtx:       baseCtx,
 
 		followAfterUndoDelay: followAfterUndoDelay,
 	}, nil
@@ -311,6 +350,11 @@ func (a *Admin) Routes(r chi.Router) {
 		r.Get("/outbound", a.handleOutboundInspect)
 		r.Post("/outbound/redrive", a.handleOutboundRedrive)
 		r.Post("/outbound/cancel", a.handleOutboundCancel)
+		r.Get("/blocked-hosts", a.handleBlockedHostsList)
+		r.Post("/blocked-hosts", a.handleBlockedHostsAdd)
+		r.Delete("/blocked-hosts/{host}", a.handleBlockedHostsRemove)
+		r.Get("/groups/{did}/followers", a.handleGroupFollowersList)
+		r.Delete("/groups/{did}/followers", a.handleGroupFollowersRemove)
 		r.Method(http.MethodGet, "/metrics", http.HandlerFunc(scopedMetrics))
 	})
 }
@@ -377,6 +421,22 @@ func (a *Admin) handleOutboundRedrive(w http.ResponseWriter, r *http.Request) {
 // handleOutboundCancel parks an actor's or a community's PENDING deliveries as
 // cancelled (consent withdrawal / community removal). Exactly one of actor or
 // community must be given.
+//
+// An actor cancel means "never as this persona", not "stop the community's
+// moderation": the actor's pending moderation Announces are first rebuilt
+// for the service Person (rebuildModerationForServicePerson) and stay
+// pending; the actor's other pending work is cancelled. The rebuild commits
+// before the cancel runs: if the rebuild fails nothing is cancelled and the
+// moderation Announces still name the actor; if the cancel then fails, the
+// rebuilt rows stay rebuilt and a retry is idempotent. Only Announces
+// pending at the time of the call are rebuilt (not those held for refusal
+// settlement). With no service moderation Person minted, nothing is
+// rebuilt: the moderation Announces' pending deliveries are marked
+// awaiting the service Person (store.DeliveryAwaitingServicePerson), so the
+// worker never sends them as the actor and parks them until that Person
+// exists, then sends them as its; the actor's own work is still cancelled,
+// and the response says service_person_absent and counts the marked
+// deliveries (awaiting_service_person).
 func (a *Admin) handleOutboundCancel(w http.ResponseWriter, r *http.Request) {
 	if a.deliveries == nil {
 		http.Error(w, "outbound delivery is not configured", http.StatusNotImplemented)
@@ -390,10 +450,27 @@ func (a *Admin) handleOutboundCancel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `body must set exactly one of {"actor":"did:..."} or {"community":"https://..."}`, http.StatusBadRequest)
 		return
 	}
+	response := map[string]any{}
 	var cancelled int64
 	var err error
 	if req.Actor != "" {
-		cancelled, err = a.deliveries.CancelForActor(r.Context(), req.Actor)
+		var rebuilt int64
+		var servicePersonAbsent bool
+		rebuilt, servicePersonAbsent, err = a.rebuildModerationForServicePerson(r.Context(), req.Actor)
+		if err == nil {
+			response["rebuilt"] = rebuilt
+			if servicePersonAbsent {
+				var awaiting int64
+				awaiting, err = a.deliveries.MarkPendingModerationAwaitingServicePerson(r.Context(), req.Actor)
+				response["service_person_absent"] = true
+				response["awaiting_service_person"] = awaiting
+				a.logger.Warn("outbound cancel: no service moderation Person; the actor's moderation Announces wait for it",
+					"actor", req.Actor, "deliveries", awaiting)
+			}
+			if err == nil {
+				cancelled, err = a.deliveries.CancelForActor(r.Context(), req.Actor)
+			}
+		}
 	} else {
 		cancelled, err = a.deliveries.CancelForCommunity(r.Context(), req.Community)
 	}
@@ -402,8 +479,33 @@ func (a *Admin) handleOutboundCancel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	response["cancelled"] = cancelled
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(map[string]any{"cancelled": cancelled})
+	_ = json.NewEncoder(w).Encode(response)
+}
+
+// rebuildModerationForServicePerson rewrites the actor's pending moderation
+// Announces as the service moderation Person's, and returns how many it
+// rewrote. The service Person is read before the rewrite's transaction
+// opens; with none minted nothing is rewritten and servicePersonAbsent is
+// true.
+func (a *Admin) rebuildModerationForServicePerson(ctx context.Context, actorDID string) (rebuilt int64, servicePersonAbsent bool, err error) {
+	if a.apActors == nil {
+		return 0, true, nil
+	}
+	service, err := a.apActors.GetByDID(ctx, store.ModerationPersonDID)
+	switch {
+	case errors.IsNotFound(err):
+		return 0, true, nil
+	case err != nil:
+		return 0, false, fmt.Errorf("read the service moderation Person: %w", err)
+	case service.ActorID == "":
+		return 0, true, nil
+	}
+	rebuilt, err = a.deliveries.RebuildPendingModerationForActor(ctx, actorDID, func(payload []byte) ([]byte, error) {
+		return outbound.GroupModerationAnnounceAs(payload, service.ActorID)
+	})
+	return rebuilt, false, err
 }
 
 // scopedMetrics writes the JSON expvar map filtered to tidepool's own

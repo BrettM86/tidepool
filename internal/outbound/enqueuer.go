@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"strings"
+	"time"
 
 	"tidepool/internal/apobject"
 	"tidepool/internal/consume"
@@ -36,6 +37,15 @@ type EnqueuerOptions struct {
 	UserOrigin string
 	// Logger receives drop reasons. Nil uses slog.Default().
 	Logger *slog.Logger
+	// Now stamps host_held_at on Group deliveries written held at enqueue.
+	// Nil uses time.Now.
+	Now func() time.Time
+	// HostContacts, when set, turns on dead-follower shedding for Group
+	// fan-out: deliveries to a dropped follower host are written held
+	// (store.ShedFanoutHostsTx); a host whose contact lock the enqueue
+	// could not take is written pending and held at claim. Only whether it
+	// is set matters; nil writes every delivery pending.
+	HostContacts store.HostContacts
 }
 
 // Enqueuer is the real OutboundEnqueuer (task 15): it translates one intent and
@@ -55,6 +65,9 @@ type Enqueuer struct {
 	userOrigin string
 	originHost string
 	logger     *slog.Logger
+	// Dead-follower shedding (see EnqueuerOptions).
+	now          func() time.Time
+	hostContacts store.HostContacts
 }
 
 // NewEnqueuer wires an Enqueuer.
@@ -73,22 +86,28 @@ func NewEnqueuer(opts EnqueuerOptions) (*Enqueuer, error) {
 	}
 	// originHost labels bridge-emitted ap_objects rows (origin_instance): the
 	// host a re-fetch of this object dials, which is our own origin.
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
 	originHost := opts.UserOrigin
 	if parsed, err := url.Parse(opts.UserOrigin); err == nil && parsed.Host != "" {
 		originHost = strings.ToLower(parsed.Host)
 	}
 	return &Enqueuer{
-		db:         opts.DB,
-		translator: opts.Translator,
-		inboxes:    opts.Inboxes,
-		actors:     opts.Actors,
-		activities: activities,
-		deliveries: deliveries,
-		apObjects:  store.NewAPObjects(opts.DB),
-		takedowns:  store.NewOutboundTakedowns(opts.DB),
-		userOrigin: opts.UserOrigin,
-		originHost: originHost,
-		logger:     logger,
+		db:           opts.DB,
+		translator:   opts.Translator,
+		inboxes:      opts.Inboxes,
+		actors:       opts.Actors,
+		activities:   activities,
+		deliveries:   deliveries,
+		apObjects:    store.NewAPObjects(opts.DB),
+		takedowns:    store.NewOutboundTakedowns(opts.DB),
+		userOrigin:   opts.UserOrigin,
+		originHost:   originHost,
+		logger:       logger,
+		now:          now,
+		hostContacts: opts.HostContacts,
 	}, nil
 }
 
@@ -117,7 +136,9 @@ func (e *Enqueuer) EnqueueActivity(ctx context.Context, tx *sql.Tx, actorDID, or
 
 	// The activity is the atomicity anchor: ON CONFLICT DO NOTHING, so a
 	// redelivered intent re-derives the same id and simply finds it there. The
-	// canonical payload is never rewritten — a peer may already hold it.
+	// canonical payload is never rewritten here — a peer may already hold it
+	// (the worker's one-time service-Person rebuild of a moderation Announce,
+	// store.ReassignModerationActivityTx, is the only rewrite).
 	//
 	// IT DOES NOT DECIDE WHETHER THE DELIVERY EXISTS, and it used to: an early
 	// return here on an already-present activity assumed one activity meant one

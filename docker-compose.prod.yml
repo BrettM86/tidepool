@@ -243,6 +243,21 @@ services:
       OUTBOUND_DISABLED_COMMUNITIES: ${OUTBOUND_DISABLED_COMMUNITIES:-}
       OUTBOUND_DISABLED_ACTORS: ${OUTBOUND_DISABLED_ACTORS:-}
 
+      # Native community federation (docs/CONFIGURATION.md).
+      # Off by default. On requires COVES_APPVIEW_URL and
+      # COVES_INSTANCE_DID set (boot fails without them), and sends only
+      # with CONSUMER_ENABLED=true and OUTBOUND_WORKERS > 0 (boot warns
+      # without them). See docs/DEPLOY.md "Native community federation".
+      NATIVE_COMMUNITY_FEDERATION_ENABLED: ${NATIVE_COMMUNITY_FEDERATION_ENABLED:-false}
+      COVES_APPVIEW_URL: ${COVES_APPVIEW_URL:-}
+      COVES_INSTANCE_DID: ${COVES_INSTANCE_DID:-}
+      OUTBOUND_HOST_CONCURRENCY: ${OUTBOUND_HOST_CONCURRENCY:-2}
+      OUTBOUND_HOST_RATE: ${OUTBOUND_HOST_RATE:-10}
+      PER_HOST_IDENTITY_MINTS_PER_HOUR: ${PER_HOST_IDENTITY_MINTS_PER_HOUR:-20}
+      FLAGS_PER_HOST_PER_MINUTE: ${FLAGS_PER_HOST_PER_MINUTE:-30}
+      HOSTED_COMMUNITY_SUBSCRIBER_REFRESH_INTERVAL: ${HOSTED_COMMUNITY_SUBSCRIBER_REFRESH_INTERVAL:-5m}
+      FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL: ${FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL:-1m}
+
       # Per-user feed.vote records for bridged voters (docs/PLAN.md decision 21),
       # off|up|both. Read once at boot; change /opt/tidepool/.env and recreate
       # the service. Off is the kill switch: it stops new records and still

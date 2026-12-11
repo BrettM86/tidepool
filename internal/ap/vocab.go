@@ -61,6 +61,8 @@ const (
 	TypeUndo     = "Undo"
 	TypeLike     = "Like"
 	TypeDislike  = "Dislike"
+	// TypeFlag is a report of an object to its community's moderators.
+	TypeFlag = "Flag"
 
 	// TypeLock is Lemmy's thread lock (activities/community/lock_page.rs),
 	// announced by the community as Announce{Lock} and lifted with
@@ -85,6 +87,13 @@ const (
 	// would classify every inbound ban as our own echo and disable community
 	// bans entirely while the drop counter reported success.
 	TypeBlock = "Block"
+
+	// TypeAdd and TypeRemove are Lemmy's moderator roster changes
+	// (activities/community/collection_add.rs, collection_remove.rs): the
+	// object is the moderator's actor id and the target the community's
+	// moderators collection.
+	TypeAdd    = "Add"
+	TypeRemove = "Remove"
 
 	TypeTombstone = "Tombstone"
 	TypeImage     = "Image"

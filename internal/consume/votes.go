@@ -3,6 +3,7 @@ package consume
 import (
 	"context"
 	"database/sql"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -32,6 +33,18 @@ const (
 // outbound_votes write rides it, so the state write, the gate advance and the
 // enqueue commit together — a failed enqueue rolls all three back.
 func (d *Dispatcher) handleVote(ctx context.Context, tx *sql.Tx, did string, commit *CommitEvent) error {
+	if d.hostedPosts != nil {
+		// A vote on a hosted Group's subject is the fan-out's, which runs its
+		// own transactions; it skips every other vote unclaimed, to today's
+		// bridged path below.
+		err := d.hostedPosts.HandleVote(ctx, did, commit.RKey, commit.Operation, commit.CID, commit.Record)
+		if !stderrors.Is(err, errSkipUnclaimed) {
+			if err != nil {
+				return fmt.Errorf("hosted vote %s: %w", commitRecordURI(did, commit), err)
+			}
+			return nil
+		}
+	}
 	switch commit.Operation {
 	case operationCreate, operationUpdate:
 		return d.applyVoteWrite(ctx, tx, did, commit)

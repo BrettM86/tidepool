@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 
@@ -33,6 +34,18 @@ const maxCommentDepth = 50
 // which is what stops a committed row under an unadvanced gate from letting a
 // replay bump the seq into a SECOND activity id for one comment.
 func (d *Dispatcher) handleComment(ctx context.Context, tx *sql.Tx, did string, commit *CommitEvent) error {
+	if d.hostedPosts != nil {
+		// A comment in a hosted Group's thread is the fan-out's, which runs
+		// its own transactions; it skips every other comment unclaimed, to
+		// today's bridged path below.
+		err := d.hostedPosts.HandleComment(ctx, did, commit.RKey, commit.Operation, commit.CID, commit.Record)
+		if !stderrors.Is(err, errSkipUnclaimed) {
+			if err != nil {
+				return fmt.Errorf("hosted comment %s: %w", commitRecordURI(did, commit), err)
+			}
+			return nil
+		}
+	}
 	switch commit.Operation {
 	case operationCreate, operationUpdate:
 		return d.applyCommentWrite(ctx, tx, did, commit)

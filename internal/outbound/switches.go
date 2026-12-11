@@ -71,3 +71,14 @@ func (s *ConfigSwitches) SetDisabledSets(hosts, communities map[string]struct{})
 
 // DryRun reports whether to translate + log without POSTing.
 func (s *ConfigSwitches) DryRun() bool { return s.Dry }
+
+// Stopped reports whether the global kill switch (OUTBOUND_DISABLED) is
+// engaged: the worker then claims nothing (emergencyStop).
+func (s *ConfigSwitches) Stopped() bool { return s.Disabled }
+
+// emergencyStop is a Switches that can stop the worker outright: while
+// Stopped, DeliverNext claims nothing, so no delivery is cancelled, held,
+// restored or sent, and rows only queue.
+type emergencyStop interface {
+	Stopped() bool
+}

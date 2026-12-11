@@ -30,7 +30,7 @@ const deliveryColumns = `
 	seq, activity_id, target_inbox, ordering_key, state, attempts,
 	next_attempt_at, claimed_until, delivered_at, last_status_code,
 	last_error_class, response_excerpt, unanswered_posts, rejected_status_code,
-	created_at, updated_at`
+	created_at, updated_at, kill_switch_community, reroute_reason, rate_limited_streak`
 
 // Wire outcome classes: the last_error_class values the worker records after a
 // POST was answered (or was not). The POST history below is keyed on them, so
@@ -48,6 +48,33 @@ const (
 	// DeliveryClassVoteNotAllowed labels a vote Lemmy 1.0 refused under the
 	// community's vote settings (vote_not_allowed).
 	DeliveryClassVoteNotAllowed = "vote_not_allowed"
+	// CancelClassGroupNotFederating labels a Group-signed delivery cancelled
+	// at claim because its Group no longer federates (frozen, removed,
+	// deleted, not public, or the native federation switch is off).
+	CancelClassGroupNotFederating = "group_not_federating"
+	// CancelClassHostBlocked labels a Group-signed delivery cancelled because
+	// an operator blocked its inbox's host (BlockedHosts.Add).
+	CancelClassHostBlocked = "host_blocked"
+	// CancelClassModerationActorAbsent is a moderation Announce's delivery
+	// cancelled at claim because nobody can act it: its moderator cannot and
+	// the service moderation Person is absent. The removal is recorded owed
+	// for the Group's retry pass.
+	CancelClassModerationActorAbsent = "moderation_actor_absent"
+	// CancelClassBlockEnded is a Group's Announce of a ban's Block cancelled
+	// at claim because the Block's endTime has passed: PieFed stores a ban
+	// with a past endTime as permanent, and every peer has expired a ban
+	// that ended.
+	CancelClassBlockEnded = "block_ended"
+	// CancelClassHostRefused is a Group Announce of an owed kind (a
+	// removal, an author's Delete, a ban, a roster change, a Delete{Group})
+	// whose counted failures (failures while its host accepted other
+	// deliveries) reached the worker's MaxAttempts. Nothing is recorded owed
+	// and no replay revives it: sending it again will not change the host's
+	// answer.
+	CancelClassHostRefused = "host_refused"
+	// DeliveryClassHostPaced labels a Group delivery sent back to the queue
+	// by its host's fan-out pace or cap; nothing was sent.
+	DeliveryClassHostPaced = "host_paced"
 )
 
 // postHistory is what a settled POST outcome adds to the delivery's history:
@@ -81,12 +108,12 @@ func (r *postgresOutboundDeliveries) Enqueue(ctx context.Context, delivery Outbo
 	// (activity, inbox) pair violates the PK — mapped to AlreadyExists rather
 	// than pre-checked, since a SELECT-then-INSERT races a concurrent enqueue.
 	query := `
-		INSERT INTO outbound_deliveries (activity_id, target_inbox, ordering_key)
-		VALUES ($1, $2, $3)
+		INSERT INTO outbound_deliveries (activity_id, target_inbox, ordering_key, kill_switch_community)
+		VALUES ($1, $2, $3, NULLIF($4, ''))
 		RETURNING` + deliveryColumns
 
 	stored, err := scanOutboundDelivery(r.db.QueryRowContext(ctx, query,
-		delivery.ActivityID, delivery.TargetInbox, delivery.OrderingKey))
+		delivery.ActivityID, delivery.TargetInbox, delivery.OrderingKey, delivery.KillSwitchCommunity))
 	if err != nil {
 		if _, ok := uniqueViolation(err); ok {
 			return nil, errors.NewConflictError("outbound_delivery", "activity_inbox",
@@ -120,13 +147,13 @@ func (r *postgresOutboundDeliveries) EnqueueTx(ctx context.Context, tx *sql.Tx, 
 	// delivery, keeping the ordering key of the first, because one POST to that
 	// inbox is one POST however many communities it serves.
 	query := `
-		INSERT INTO outbound_deliveries (activity_id, target_inbox, ordering_key)
-		VALUES ($1, $2, $3)
+		INSERT INTO outbound_deliveries (activity_id, target_inbox, ordering_key, kill_switch_community)
+		VALUES ($1, $2, $3, NULLIF($4, ''))
 		ON CONFLICT (activity_id, target_inbox) DO NOTHING
 		RETURNING` + deliveryColumns
 
 	stored, err := scanOutboundDelivery(tx.QueryRowContext(ctx, query,
-		delivery.ActivityID, delivery.TargetInbox, delivery.OrderingKey))
+		delivery.ActivityID, delivery.TargetInbox, delivery.OrderingKey, delivery.KillSwitchCommunity))
 	if stderrors.Is(err, sql.ErrNoRows) {
 		// DO NOTHING returns no row, so the delivery was already there. Read it
 		// back on the same transaction: callers get the same contract either way
@@ -149,6 +176,13 @@ func (r *postgresOutboundDeliveries) EnqueueTx(ctx context.Context, tx *sql.Tx, 
 }
 
 func (r *postgresOutboundDeliveries) ClaimNext(ctx context.Context, lease time.Duration) (*OutboundDelivery, error) {
+	return r.ClaimNextAt(ctx, time.Now(), lease)
+}
+
+func (r *postgresOutboundDeliveries) ClaimNextAt(ctx context.Context, now time.Time, lease time.Duration) (*OutboundDelivery, error) {
+	if now.IsZero() {
+		return nil, errors.NewValidationError("now", "must be set")
+	}
 	if lease <= 0 {
 		return nil, errors.NewValidationError("lease", "must be positive")
 	}
@@ -180,6 +214,17 @@ func (r *postgresOutboundDeliveries) ClaimNext(ctx context.Context, lease time.D
 	// O(keys × log N) a seq index would give. A dedicated UNIQUE index on seq
 	// (its own migration, so goose actually applies it) would restore the
 	// point-fetch and is worth adding if this path ever profiles hot.
+	// A head is also refused while a lower-seq row on its key is held on its
+	// dropped host (HeldReasonHost): a Restore releases that row at its own
+	// seq, so the line's order holds without any re-check after the claim.
+	// The claim statement reads one snapshot, and a host's drop holds and a
+	// Restore releases a line's rows in one transaction, so it never sees
+	// the line half moved. Other hold reasons keep their per-subject
+	// semantics and are re-sequenced on release.
+	//
+	// now is the caller's clock (the worker's): the due and lease
+	// comparisons and the new lease use it, never the database's.
+	//
 	// FOR UPDATE ... SKIP LOCKED lets concurrent workers race without
 	// serializing on row locks; the UPDATE stamps the lease and counts the
 	// attempt atomically. A row whose claimed_until is still set had its
@@ -187,7 +232,7 @@ func (r *postgresOutboundDeliveries) ClaimNext(ctx context.Context, lease time.D
 	// settlement clears the lease), so that POST counts as unanswered.
 	query := `
 		UPDATE outbound_deliveries
-		SET claimed_until = CURRENT_TIMESTAMP + make_interval(secs => $1),
+		SET claimed_until = $2::timestamptz + make_interval(secs => $1),
 		    attempts = attempts + 1,
 		    unanswered_posts = unanswered_posts + CASE WHEN claimed_until IS NULL THEN 0 ELSE 1 END,
 		    updated_at = now()
@@ -215,14 +260,17 @@ func (r *postgresOutboundDeliveries) ClaimNext(ctx context.Context, lease time.D
 				)
 				SELECT seq FROM key_heads))
 			  AND c.state = 'pending'
-			  AND c.next_attempt_at <= CURRENT_TIMESTAMP
-			  AND (c.claimed_until IS NULL OR c.claimed_until <= CURRENT_TIMESTAMP)
+			  AND c.next_attempt_at <= $2
+			  AND (c.claimed_until IS NULL OR c.claimed_until <= $2)
+			  AND NOT EXISTS (SELECT 1 FROM outbound_deliveries ahead
+			                  WHERE ahead.ordering_key = c.ordering_key AND ahead.seq < c.seq
+			                    AND ahead.state = 'held' AND ahead.held_reason = '` + HeldReasonHost + `')
 			ORDER BY c.seq
 			LIMIT 1
 			FOR UPDATE OF c SKIP LOCKED)
 		RETURNING` + deliveryColumns
 
-	delivery, err := scanOutboundDelivery(r.db.QueryRowContext(ctx, query, lease.Seconds()))
+	delivery, err := scanOutboundDelivery(r.db.QueryRowContext(ctx, query, lease.Seconds(), now.UTC()))
 	if err != nil {
 		if stderrors.Is(err, sql.ErrNoRows) {
 			return nil, errors.NewNotFoundError("outbound_delivery", "next claimable")
@@ -241,7 +289,7 @@ func (r *postgresOutboundDeliveries) MarkDelivered(ctx context.Context, activity
 	query := `
 		WITH updated AS (
 			UPDATE outbound_deliveries
-			SET state = 'delivered', delivered_at = CURRENT_TIMESTAMP,
+			SET state = 'delivered', delivered_at = CURRENT_TIMESTAMP, host_held_at = NULL,
 			    claimed_until = NULL, last_status_code = $3, updated_at = now()
 			WHERE activity_id = $1 AND target_inbox = $2
 			  AND state = 'pending'
@@ -262,7 +310,7 @@ func (r *postgresOutboundDeliveries) MarkDeliveredByDedupe(ctx context.Context, 
 	query := `
 		WITH updated AS (
 			UPDATE outbound_deliveries
-			SET state = 'delivered', delivered_at = CURRENT_TIMESTAMP,
+			SET state = 'delivered', delivered_at = CURRENT_TIMESTAMP, host_held_at = NULL,
 			    claimed_until = NULL, last_status_code = $3,
 			    last_error_class = $4, response_excerpt = $5, updated_at = now()
 			WHERE activity_id = $1 AND target_inbox = $2
@@ -278,11 +326,12 @@ func (r *postgresOutboundDeliveries) MarkDeliveredByDedupe(ctx context.Context, 
 		activityID, targetInbox, lastStatusCode, DeliveryClassDuplicate, excerpt, claimToken.UTC())
 }
 
-// releaseStatement is the fenced reschedule BOTH releases run, with exactly one
-// slot: what the attempt ledger does. Release leaves it alone; ReleaseParked
-// hands the claim's increment back.
+// releaseStatement is the fenced reschedule all three releases run, with
+// exactly one slot: what the attempt ledger and the 429 streak do. Release
+// keeps the attempt and ends the streak; ReleaseParked hands the claim's
+// increment back; ReleaseRateLimited hands it back and extends the streak.
 //
-// It is one template rather than two statements because the FENCE is what makes
+// It is one template rather than three statements because the FENCE is what makes
 // the give-back safe. `state = 'pending' AND claimed_until = $7` admits only the
 // worker still holding the claim, so the only increment a park can subtract is
 // the one its own claim just added. A second copy of this statement is a copy of
@@ -291,11 +340,12 @@ func (r *postgresOutboundDeliveries) MarkDeliveredByDedupe(ctx context.Context, 
 // gaining retries it already used, visible nowhere until a poison budget that
 // should have stopped never does.
 //
-// The slot is filled from a CONSTANT below and never from input, and both
-// expansions happen ONCE at package init (releaseQuery / releaseParkedQuery
-// under it) rather than per call — so this template has exactly two finished
-// statements, neither of which can be handed a runtime string, and no future
-// `%` written into this SQL can be mangled by a formatting pass.
+// The slot is filled from CONSTANTS below and never from input, and every
+// expansion happens ONCE at package init (releaseQuery, releaseParkedQuery
+// and releaseRateLimitedQuery) rather than per call — so this template has
+// exactly three finished statements, none of which can be handed a
+// runtime string, and no future `%` written into this SQL can be mangled by a
+// formatting pass.
 const releaseStatement = `
 		WITH updated AS (
 			UPDATE outbound_deliveries
@@ -313,18 +363,30 @@ const releaseStatement = `
 			EXISTS (SELECT 1 FROM outbound_deliveries WHERE activity_id = $1 AND target_inbox = $2),
 			EXISTS (SELECT 1 FROM updated)`
 
-// handBackClaimAttempt is ReleaseParked's ONE difference from Release. GREATEST
+// handBackClaimAttempt is how ReleaseParked and ReleaseRateLimited differ from
+// Release on the attempt ledger. GREATEST
 // floors the ledger at zero so an unmatched arithmetic edge can never write a
 // negative attempt count (attempts is INT NOT NULL DEFAULT 0, so there is no
 // NULL to guard).
 const handBackClaimAttempt = `,
 			    attempts = GREATEST(attempts - 1, 0)`
 
-// The two finished statements, expanded once at init: a failure keeps its
-// attempt, a park hands its own back.
+// resetRateLimitedStreak ends a run of consecutive 429s: a tried failure is
+// not a rate limit. countRateLimited extends the run by one.
+const (
+	resetRateLimitedStreak = `,
+			    rate_limited_streak = 0`
+	countRateLimited = `,
+			    rate_limited_streak = rate_limited_streak + 1`
+)
+
+// The finished statements, expanded once at init: a failure keeps its
+// attempt, a park hands its own back, and a 429 is a park that also counts
+// toward its consecutive-429 backoff.
 var (
-	releaseQuery       = fmt.Sprintf(releaseStatement, "")
-	releaseParkedQuery = fmt.Sprintf(releaseStatement, handBackClaimAttempt)
+	releaseQuery            = fmt.Sprintf(releaseStatement, resetRateLimitedStreak)
+	releaseParkedQuery      = fmt.Sprintf(releaseStatement, handBackClaimAttempt)
+	releaseRateLimitedQuery = fmt.Sprintf(releaseStatement, handBackClaimAttempt+countRateLimited)
 )
 
 func (r *postgresOutboundDeliveries) Release(ctx context.Context, activityID, targetInbox, errorClass, excerpt string, lastStatusCode int, nextAttempt, claimToken time.Time) (bool, bool, error) {
@@ -364,6 +426,14 @@ func (r *postgresOutboundDeliveries) ReleaseParked(ctx context.Context, activity
 		0, nil)
 }
 
+// ReleaseRateLimited is ReleaseParked for a delivery the peer answered 429:
+// attempt-neutral, and it adds one to the delivery's consecutive-429 count.
+func (r *postgresOutboundDeliveries) ReleaseRateLimited(ctx context.Context, activityID, targetInbox, errorClass, excerpt string, lastStatusCode int, nextAttempt, claimToken time.Time) (bool, bool, error) {
+	return r.markResult(ctx, "release rate limited", releaseRateLimitedQuery,
+		activityID, targetInbox, nextAttempt.UTC(), errorClass, excerpt, lastStatusCode, claimToken.UTC(),
+		0, nil)
+}
+
 func (r *postgresOutboundDeliveries) MarkPoisoned(ctx context.Context, activityID, targetInbox, errorClass, excerpt string, lastStatusCode int, claimToken time.Time) (bool, bool, error) {
 	// Fencing + non-terminal guard: only the current claim holder may poison
 	// (claimed_until == claimToken, state = 'pending'). A poisoned delivery
@@ -371,7 +441,7 @@ func (r *postgresOutboundDeliveries) MarkPoisoned(ctx context.Context, activityI
 	query := `
 		WITH updated AS (
 			UPDATE outbound_deliveries
-			SET state = 'poisoned', claimed_until = NULL,
+			SET state = 'poisoned', claimed_until = NULL, host_held_at = NULL,
 			    last_error_class = $3, response_excerpt = $4,
 			    last_status_code = $5, updated_at = now(),
 			    unanswered_posts = unanswered_posts + $7,
@@ -465,6 +535,17 @@ const DeliveryHeldForSettlement = "ledger_unsettled"
 // POST history (postHistory), so a dedupe answer never reads it as delivered.
 const DeliveryHeldForRefusalSettlement = "refusal_unsettled"
 
+// DeliveryAwaitingServicePerson is the reroute_reason of a pending
+// delivery of a moderation Announce whose moderator an operator cancelled
+// (POST /admin/outbound/cancel) while no service moderation Person existed
+// to act it instead (MarkPendingModerationAwaitingServicePerson). The
+// worker never sends it as the moderator: at claim, and again just before
+// the POST (RerouteReasonClaimed), it reassigns the Announce to the service
+// Person, or parks it (last_error_class the same value) while that Person
+// is absent. Only the reassignment (ReassignModerationActivityTx) clears
+// it; releases and parks write last_error_class and never touch it.
+const DeliveryAwaitingServicePerson = "awaiting_service_person"
+
 // notHeldForSettlement is the term EVERY cancellation carries, and it is one
 // constant rather than three because forgetting it is silent.
 //
@@ -526,12 +607,37 @@ const notHeldForSettlement = `
 // and ReleaseConsentHeldTx puts them back when consent returns.
 var RetractionKinds = []string{"Delete", "Undo"}
 
+// authoredBySQL matches an activity a whose author (OutboundActivity.AuthorDID)
+// is the parameter: its own actor_did, or on a Group-signed Announce
+// (inner_kind set) its inner author. An Announce whose inner actor has no DID
+// matches no author, so the Group's DID never stands in for one. Two
+// disjuncts, so the actor_did index still serves the first.
+func authoredBySQL(param string) string {
+	return `((a.inner_kind IS NULL AND a.actor_did = ` + param + `) OR a.inner_author_did = ` + param + `)`
+}
+
+// authorKindSQL is the kind of an activity a that the retraction rules
+// classify (OutboundActivity.AuthorKind): the inner kind on a Group-signed
+// Announce, so an Announce{Delete} or Announce{Undo} is a retraction as a bare
+// Delete or Undo is.
+const authorKindSQL = `COALESCE(a.inner_kind, a.kind)`
+
 // notARetraction excludes those kinds from a cancellation. It reads from the
 // joined outbound_activities row, so any statement using it must join a.
 // cancelForActor is the SWEEPING cancel: every pending delivery of this actor's,
 // retractions included, across every community. It is the kill switch and the
 // operator's manual cancel — decisions that mean "stop the queue", not "stop
-// publishing for this user".
+// publishing for this user". It takes the rows the actor signs and the Group
+// Announces of the actor's own activities (inner_author_did).
+//
+// It leaves the moderation Announces the actor acts as a moderator (inner
+// author, ModerationInnerKinds) pending: a removal, ban or roster change is
+// the community's decision, not the moderator's work, so an operator's stop
+// never cancels it. The admin cancel rebuilds them for the service Person
+// first (RebuildPendingModerationForActor), or with no service Person marks
+// them awaiting it (MarkPendingModerationAwaitingServicePerson), so they
+// never go out as this actor. A cancel of a Group's DID still cancels the moderation Announces
+// the Group signs.
 //
 // CancelOutwardForActor is the consent variant, and the difference between them
 // is a user's ability to take their own content down. Two decisions, two
@@ -543,10 +649,11 @@ func cancelForActor(ctx context.Context, ex execer, actorDID string) (int64, err
 		SET state = 'cancelled', claimed_until = NULL, updated_at = now()
 		FROM outbound_activities a
 		WHERE d.activity_id = a.activity_id
-		  AND a.actor_did = $1
+		  AND (a.actor_did = $1 OR a.inner_author_did = $1)
+		  AND NOT (a.inner_author_did IS NOT DISTINCT FROM $1 AND COALESCE(a.inner_kind = ANY($2), false))
 		  AND d.state = 'pending'` + notHeldForSettlement
 
-	result, err := ex.ExecContext(ctx, query, actorDID)
+	result, err := ex.ExecContext(ctx, query, actorDID, pq.Array(ModerationInnerKinds))
 	if err != nil {
 		return 0, fmt.Errorf("cancel outbound_deliveries for actor %q: %w", actorDID, err)
 	}
@@ -555,6 +662,98 @@ func cancelForActor(ctx context.Context, ex execer, actorDID string) (int64, err
 		return 0, fmt.Errorf("cancel outbound_deliveries for actor %q: rows affected: %w", actorDID, err)
 	}
 	return affected, nil
+}
+
+func (r *postgresOutboundDeliveries) RebuildPendingModerationForActor(ctx context.Context, actorDID string,
+	rebuild func(payload []byte) ([]byte, error)) (int64, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("rebuild pending moderation of %q: begin: %w", actorDID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `
+		SELECT a.activity_id, a.payload
+		FROM outbound_activities a
+		WHERE a.inner_author_did = $1 AND a.inner_kind = ANY($2)
+		  AND EXISTS (SELECT 1 FROM outbound_deliveries d
+		              WHERE d.activity_id = a.activity_id AND d.state = 'pending'`+notHeldForSettlement+`)
+		ORDER BY a.activity_id
+		FOR UPDATE OF a`, actorDID, pq.Array(ModerationInnerKinds))
+	if err != nil {
+		return 0, fmt.Errorf("rebuild pending moderation of %q: select: %w", actorDID, err)
+	}
+	type pendingActivity struct {
+		activityID string
+		payload    []byte
+	}
+	var pending []pendingActivity
+	for rows.Next() {
+		var activity pendingActivity
+		if err := rows.Scan(&activity.activityID, &activity.payload); err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("rebuild pending moderation of %q: scan: %w", actorDID, err)
+		}
+		pending = append(pending, activity)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("rebuild pending moderation of %q: close: %w", actorDID, err)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("rebuild pending moderation of %q: rows: %w", actorDID, err)
+	}
+	var rebuilt int64
+	for _, activity := range pending {
+		payload, err := rebuild(activity.payload)
+		if err != nil {
+			return 0, fmt.Errorf("rebuild pending moderation activity %q: %w", activity.activityID, err)
+		}
+		reassigned, err := ReassignModerationActivityTx(ctx, tx, activity.activityID, actorDID, payload)
+		if err != nil {
+			return 0, err
+		}
+		if reassigned {
+			rebuilt++
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("rebuild pending moderation of %q: commit: %w", actorDID, err)
+	}
+	return rebuilt, nil
+}
+
+func (r *postgresOutboundDeliveries) MarkPendingModerationAwaitingServicePerson(ctx context.Context, actorDID string) (int64, error) {
+	result, err := r.db.ExecContext(ctx, `
+		UPDATE outbound_deliveries d
+		SET reroute_reason = $3, updated_at = now()
+		FROM outbound_activities a
+		WHERE d.activity_id = a.activity_id
+		  AND a.inner_author_did = $1 AND a.inner_kind = ANY($2)
+		  AND d.state = 'pending'`+notHeldForSettlement,
+		actorDID, pq.Array(ModerationInnerKinds), DeliveryAwaitingServicePerson)
+	if err != nil {
+		return 0, fmt.Errorf("mark pending moderation of %q awaiting the service Person: %w", actorDID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("mark pending moderation of %q awaiting the service Person: rows affected: %w", actorDID, err)
+	}
+	return affected, nil
+}
+
+func (r *postgresOutboundDeliveries) RerouteReasonClaimed(ctx context.Context, activityID, targetInbox string,
+	claimToken time.Time) (reason string, held bool, err error) {
+	err = r.db.QueryRowContext(ctx, `
+		SELECT reroute_reason FROM outbound_deliveries
+		WHERE activity_id = $1 AND target_inbox = $2 AND state = 'pending' AND claimed_until = $3`,
+		activityID, targetInbox, claimToken).Scan(&reason)
+	switch {
+	case err == nil:
+		return reason, true, nil
+	case stderrors.Is(err, sql.ErrNoRows):
+		return "", false, nil
+	default:
+		return "", false, fmt.Errorf("read reroute reason of delivery %q to %q: %w", activityID, targetInbox, err)
+	}
 }
 
 // cancelOutwardForActor is the CONSENT withdrawal: park the actor's pending
@@ -576,23 +775,33 @@ func cancelForActor(ctx context.Context, ex execer, actorDID string) (int64, err
 //     the votes are already flipped, so the re-run enumerates nothing. Actor
 //     tombstoned, peers never told, "destructive opt-out applied" in the log.
 //
+// The actor's work is matched by its author (authoredBySQL) and classified
+// by its author's kind (authorKindSQL): a Group Announce of the actor's Create
+// is cancelled, one of their Delete goes out.
+//
 // Work held on a takedown pause (HeldReasonPause) is outward work waiting on
 // the author's consent, so it is cancelled with the pending rows: otherwise an
 // opt-in and the takedown's lift would publish what the opt-out withdrew.
 // Rows held on consent (a takedown restore and its object's queued work) and
 // on an object or parent takedown are left to their own releases.
+//
+// A moderator's removal or restore (ModerationInnerKinds) is not their
+// outward work either: it is the community's decision, never cancelled for
+// the moderator's consent; the worker sends it as the service Person's when
+// the moderator cannot act.
 func cancelOutwardForActor(ctx context.Context, ex execer, actorDID string) (int64, error) {
 	query := `
 		UPDATE outbound_deliveries d
 		SET state = 'cancelled', claimed_until = NULL, held_reason = '', held_subject = '', updated_at = now()
 		FROM outbound_activities a
 		WHERE d.activity_id = a.activity_id
-		  AND a.actor_did = $1
+		  AND ` + authoredBySQL("$1") + `
 		  AND (d.state = 'pending' OR (d.state = 'held' AND d.held_reason = '` + HeldReasonPause + `'))` +
 		notHeldForSettlement + `
-		  AND a.kind <> ALL($2)`
+		  AND ` + authorKindSQL + ` <> ALL($2)`
 
-	result, err := ex.ExecContext(ctx, query, actorDID, pq.Array(RetractionKinds))
+	exempt := append(append([]string{}, RetractionKinds...), ModerationInnerKinds...)
+	result, err := ex.ExecContext(ctx, query, actorDID, pq.Array(exempt))
 	if err != nil {
 		return 0, fmt.Errorf("cancel outward outbound_deliveries for actor %q: %w", actorDID, err)
 	}
@@ -604,15 +813,38 @@ func cancelOutwardForActor(ctx context.Context, ex execer, actorDID string) (int
 	return affected, nil
 }
 
+// deliveryCommunity is the community a delivery row serves: a Group-signed
+// row's kill_switch_community (the Group's actor id), else its ordering key.
+const deliveryCommunity = `COALESCE(kill_switch_community, ordering_key)`
+
 func (r *postgresOutboundDeliveries) CancelForCommunity(ctx context.Context, orderingKey string) (int64, error) {
 	// A community deleted or unfollowed out from under pending work: park every
 	// PENDING delivery on the ordering key as cancelled, leaving terminal rows.
+	// A Group-signed row's community is its kill_switch_community (its
+	// ordering key is the (Group, inbox) pair).
 	query := `
 		UPDATE outbound_deliveries
 		SET state = 'cancelled', claimed_until = NULL, updated_at = now()
-		WHERE ordering_key = $1 AND state = 'pending'` + notHeldForSettlement
+		WHERE ` + deliveryCommunity + ` = $1 AND state = 'pending'` + notHeldForSettlement
 
 	return r.cancel(ctx, "cancel outbound_deliveries for community", query, orderingKey)
+}
+
+func (r *postgresOutboundDeliveries) CancelPendingOnOrderingKey(ctx context.Context, orderingKey, class string) (int64, error) {
+	result, err := r.db.ExecContext(ctx, `
+		UPDATE outbound_deliveries
+		SET state = 'cancelled', last_error_class = $2, claimed_until = NULL, updated_at = now()
+		WHERE ordering_key = $1 AND state = 'pending'
+		  AND (claimed_until IS NULL OR claimed_until < now())`+notHeldForSettlement,
+		orderingKey, class)
+	if err != nil {
+		return 0, fmt.Errorf("cancel pending deliveries on %q: %w", orderingKey, err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("cancel pending deliveries on %q: rows affected: %w", orderingKey, err)
+	}
+	return n, nil
 }
 
 // cancelPendingForActorInCommunity parks one actor's PENDING deliveries on ONE
@@ -711,14 +943,37 @@ func (r *postgresOutboundDeliveries) DistinctInboxesForActor(ctx context.Context
 	// instance that discovered the actor through search or WebFinger and never
 	// received a delivery from us has no row here, so the erasure never reaches
 	// it. Nothing in the bridge's state knows about that instance.
+	//
+	// A hosted Group's Announce of the actor's activity (authoredBySQL) is
+	// content of theirs too. Its (Group, inbox) ordering key is the Group's
+	// line, not an authority the inbox shares, so such a target takes the
+	// inbox itself as its key: the actor's Delete is same-authority with it.
+	//
+	// A Group's outbox is a second channel: a follower that arrived after an
+	// Announce was sent backfills the actor's post from it with no delivery
+	// row. So every current accepted follower inbox of a Group where the
+	// actor has a subject that was ever announced (announce_seq > 0; a row
+	// never sent counts for nothing) is a target too, keyed the same way. A
+	// history row wins over it for the same inbox (source 0 sorts first).
 	query := `
-		SELECT DISTINCT ON (d.target_inbox) d.target_inbox, d.ordering_key
-		FROM outbound_deliveries d
-		JOIN outbound_activities a ON a.activity_id = d.activity_id
-		WHERE a.actor_did = $1
-		ORDER BY d.target_inbox, d.seq`
+		SELECT DISTINCT ON (t.inbox) t.inbox, t.ordering_key
+		FROM (
+			SELECT d.target_inbox AS inbox,
+			       CASE WHEN a.inner_kind IS NULL THEN d.ordering_key ELSE d.target_inbox END AS ordering_key,
+			       0 AS source, d.seq
+			FROM outbound_deliveries d
+			JOIN outbound_activities a ON a.activity_id = d.activity_id
+			WHERE ` + authoredBySQL("$1") + `
+			UNION ALL
+			SELECT f.follower_inbox, f.follower_inbox, 1, 0
+			FROM group_followers f
+			WHERE f.state = $2 AND f.subscription_state <> $3 AND f.group_did IN (
+			    SELECT g.group_did FROM group_announce_states g
+			    WHERE g.author_did = $1 AND g.announce_seq > 0)
+		) t
+		ORDER BY t.inbox, t.source, t.seq`
 
-	rows, err := r.db.QueryContext(ctx, query, actorDID)
+	rows, err := r.db.QueryContext(ctx, query, actorDID, GroupFollowerAccepted, SubscriptionRemoving)
 	if err != nil {
 		return nil, fmt.Errorf("list delivery inboxes for %q: %w", actorDID, err)
 	}
@@ -827,11 +1082,32 @@ func (r *postgresOutboundDeliveries) CancelClaimed(ctx context.Context, activity
 	// Fenced single-row cancel: only the current claim holder cancels, and only
 	// while pending, so a stale worker cannot clobber a re-claim and — unlike
 	// CancelForActor — an actor's OTHER pending deliveries (its retractions) are
-	// left standing.
-	query := `
+	// left standing. The row's last_error_class is kept.
+	return r.markResult(ctx, "cancel claimed", cancelClaimedQuery, activityID, targetInbox, claimToken.UTC(), "")
+}
+
+func (r *postgresOutboundDeliveries) CancelClaimedWithClassTx(ctx context.Context, tx *sql.Tx, activityID, targetInbox, errorClass string, claimToken time.Time) (bool, bool, error) {
+	if tx == nil {
+		return false, false, errors.NewValidationError("tx", "must not be nil")
+	}
+	if errorClass == "" {
+		return false, false, errors.NewValidationError("errorClass", "must not be empty")
+	}
+	var exists, applied bool
+	if err := tx.QueryRowContext(ctx, cancelClaimedQuery,
+		activityID, targetInbox, claimToken.UTC(), errorClass).Scan(&exists, &applied); err != nil {
+		return false, false, fmt.Errorf("cancel claimed outbound_delivery: %w", err)
+	}
+	return exists, applied, nil
+}
+
+// cancelClaimedQuery is the fenced single-row cancel; an empty $4 keeps the
+// row's last_error_class, any other value records it as the cancel's reason.
+const cancelClaimedQuery = `
 		WITH updated AS (
 			UPDATE outbound_deliveries
-			SET state = 'cancelled', claimed_until = NULL, updated_at = now()
+			SET state = 'cancelled', claimed_until = NULL, updated_at = now(),
+			    last_error_class = COALESCE(NULLIF($4, ''), last_error_class)
 			WHERE activity_id = $1 AND target_inbox = $2
 			  AND state = 'pending'
 			  AND claimed_until = $3` + notHeldForSettlement + `
@@ -840,9 +1116,6 @@ func (r *postgresOutboundDeliveries) CancelClaimed(ctx context.Context, activity
 		SELECT
 			EXISTS (SELECT 1 FROM outbound_deliveries WHERE activity_id = $1 AND target_inbox = $2),
 			EXISTS (SELECT 1 FROM updated)`
-
-	return r.markResult(ctx, "cancel claimed", query, activityID, targetInbox, claimToken.UTC())
-}
 
 func (r *postgresOutboundDeliveries) CountsByState(ctx context.Context) (map[DeliveryState]int, error) {
 	rows, err := r.db.QueryContext(ctx,
@@ -902,43 +1175,35 @@ func (r *postgresOutboundDeliveries) RedrivePoisoned(ctx context.Context, activi
 	// transaction. If every later vote was cancelled or poisoned, none reaches
 	// the peer, so the old vote stands there and the Undo is owed again. A
 	// live row under the Undo's own inner id is the vote being withdrawn (the
-	// purge's shape), not a replacement.
+	// purge's shape), not a replacement. A hosted Group's Announce of a vote
+	// or a vote Undo is weighed the same way by its inner activity and inner
+	// author; the legacy no-delivery rule never applies to it. A Group's
+	// re-announce of a remote voter's Undo it stored has no outbound_votes
+	// row: it is superseded when the aggregator holds a live vote_events row
+	// by the stored actor on the undone vote's subject under another activity
+	// (the voter voted again since) and the Group's re-announce of that vote
+	// reached this ordering key after the Undo or still can (a later seq,
+	// delivered or pending), because the peer would drop that vote. If that
+	// re-announce was cancelled or poisoned there, the Undo is owed again.
 	query := `
 		WITH candidates AS (
 			SELECT d.activity_id, d.target_inbox,
 			       ((` + withdrawnVoteSQL + `)
-			        OR (a.kind = 'Undo'
-			        AND a.payload->'object'->>'type' IN ('Like', 'Dislike')
-			        AND EXISTS (
-			            SELECT 1 FROM outbound_votes v
-			            WHERE v.actor_did = a.actor_did
-			              AND v.subject_ap_id = a.payload->'object'->>'object'
-			              AND v.retraction_activity_id IS NULL
-			              AND v.current_activity_id <> a.payload->'object'->>'id'
-			              AND (EXISTS (
-			                       SELECT 1 FROM outbound_activities ra
-			                       JOIN outbound_deliveries r ON r.activity_id = ra.activity_id
-			                       WHERE ra.actor_did = a.actor_did
-			                         AND ra.kind IN ('Like', 'Dislike')
-			                         AND ra.payload->>'object' = a.payload->'object'->>'object'
-			                         AND ra.activity_id <> a.payload->'object'->>'id'
-			                         AND r.ordering_key = d.ordering_key
-			                         -- seq order is enqueue order only while vote changes enqueue after the withdrawal they follow and vote Undos are never held.
-			                         AND r.seq > d.seq
-			                         AND r.state IN ('delivered', 'pending'))
-			                   OR (v.delivered_state = 'delivered'
-			                       AND NOT EXISTS (
-			                           SELECT 1 FROM outbound_deliveries r
-			                           WHERE r.activity_id = v.current_activity_id)))))) AS superseded
+			        OR ` + supersededVoteUndoSQL + `) AS superseded
 			FROM outbound_deliveries d
 			JOIN outbound_activities a ON a.activity_id = d.activity_id
+			-- The vote activity and its voter: the row's own, or a hosted
+			-- Group's Announce's inner activity and inner author.
+			CROSS JOIN LATERAL (SELECT ` + voterSQL + ` AS voter,
+			                           CASE WHEN a.inner_kind IS NULL THEN a.payload
+			                                ELSE a.payload->'object' END AS act) x
 			WHERE d.state = 'poisoned'
 			  AND ($1 = '' OR d.activity_id = $1)
-			  AND ($2 = '' OR d.ordering_key = $2)
+			  AND ($2 = '' OR COALESCE(d.kill_switch_community, d.ordering_key) = $2)
 		), redriven AS (
 			UPDATE outbound_deliveries d
 			SET state = 'pending', attempts = 0, claimed_until = NULL, next_attempt_at = now(),
-			    updated_at = now()
+			    counted_failures = 0, last_failure_at = NULL, host_held_at = NULL, updated_at = now()
 			FROM candidates c
 			WHERE d.activity_id = c.activity_id
 			  AND d.target_inbox = c.target_inbox
@@ -954,22 +1219,82 @@ func (r *postgresOutboundDeliveries) RedrivePoisoned(ctx context.Context, activi
 	return redriven, superseded, nil
 }
 
+// supersededVoteUndoSQL is true for a vote Undo delivery d (activity a, its
+// vote activity and voter x, as RedrivePoisoned's candidates join them) that
+// a later vote of the same voter on the same post superseded at d's
+// ordering key: RedrivePoisoned's rule for a vote Undo, shared with the
+// resume replay's revival of a Group's cancelled vote Undos
+// (ReviveGroupVoteUndosTx).
+const supersededVoteUndoSQL = `(` + authorKindSQL + ` = 'Undo'
+			        AND x.act->'object'->>'type' IN ('Like', 'Dislike')
+			        AND EXISTS (
+			            SELECT 1 FROM outbound_votes v
+			            WHERE v.actor_did = x.voter
+			              AND v.subject_ap_id = x.act->'object'->>'object'
+			              AND v.retraction_activity_id IS NULL
+			              AND v.current_activity_id <> x.act->'object'->>'id'
+			              AND (EXISTS (
+			                       SELECT 1 FROM outbound_activities ra
+			                       JOIN outbound_deliveries r ON r.activity_id = ra.activity_id
+			                       CROSS JOIN LATERAL (SELECT CASE WHEN ra.inner_kind IS NULL THEN ra.payload
+			                                                  ELSE ra.payload->'object' END AS act) rx
+			                       WHERE ((ra.inner_kind IS NULL AND ra.actor_did = x.voter) OR ra.inner_author_did = x.voter)
+			                         AND COALESCE(ra.inner_kind, ra.kind) IN ('Like', 'Dislike')
+			                         AND rx.act->>'object' = x.act->'object'->>'object'
+			                         AND rx.act->>'id' <> x.act->'object'->>'id'
+			                         AND r.ordering_key = d.ordering_key
+			                         -- seq order is enqueue order only while vote changes enqueue after the withdrawal they follow and vote Undos are never held.
+			                         AND r.seq > d.seq
+			                         AND r.state IN ('delivered', 'pending'))
+			                   OR (a.inner_kind IS NULL
+			                       AND v.delivered_state = 'delivered'
+			                       AND NOT EXISTS (
+			                           SELECT 1 FROM outbound_deliveries r
+			                           WHERE r.activity_id = v.current_activity_id)))))
+			        OR (a.inner_kind = 'Undo'
+			        AND EXISTS (
+			            SELECT 1 FROM stored_inbound_activities si
+			            -- The undone vote: embedded ({id, ...}) or named by its bare id.
+			            CROSS JOIN LATERAL (SELECT COALESCE(x.act->'object'->>'id', x.act->>'object') AS id) uv
+			            JOIN vote_events e ON e.voter_ap_id = si.actor_id AND NOT e.undone
+			                              AND e.activity_id <> uv.id
+			            -- The Group's re-announce of that later vote, and its
+			            -- delivery to this inbox's ordering key.
+			            JOIN outbound_activities ra ON ra.actor_did = si.group_did
+			                                      AND ra.inner_kind IN ('Like', 'Dislike')
+			                                      AND ra.payload->'object'->>'id' = e.activity_id
+			            JOIN outbound_deliveries r ON r.activity_id = ra.activity_id
+			            WHERE si.activity_id = x.act->>'id'
+			              -- The undone vote's subject: embedded, else its vote_events
+			              -- row, else (that row pruned) its own stored body.
+			              AND e.subject_ap_id = COALESCE(
+			                  x.act->'object'->>'object',
+			                  (SELECT u.subject_ap_id FROM vote_events u WHERE u.activity_id = uv.id),
+			                  (SELECT convert_from(us.body, 'UTF8')::jsonb ->> 'object'
+			                   FROM stored_inbound_activities us WHERE us.activity_id = uv.id))
+			              AND r.ordering_key = d.ordering_key
+			              AND r.seq > d.seq
+			              AND r.state IN ('delivered', 'pending')))`
+
 func scanOutboundDelivery(row rowScanner) (*OutboundDelivery, error) {
 	var delivery OutboundDelivery
 	var state string
 	var claimedUntil, deliveredAt sql.NullTime
 	var lastStatus, rejectedStatus sql.NullInt64
+	var killSwitchCommunity sql.NullString
 	err := row.Scan(
 		&delivery.Seq, &delivery.ActivityID, &delivery.TargetInbox, &delivery.OrderingKey,
 		&state, &delivery.Attempts, &delivery.NextAttemptAt, &claimedUntil, &deliveredAt,
 		&lastStatus, &delivery.LastErrorClass, &delivery.ResponseExcerpt,
 		&delivery.UnansweredPosts, &rejectedStatus,
-		&delivery.CreatedAt, &delivery.UpdatedAt,
+		&delivery.CreatedAt, &delivery.UpdatedAt, &killSwitchCommunity, &delivery.RerouteReason,
+		&delivery.RateLimitedStreak,
 	)
 	if err != nil {
 		return nil, err
 	}
 	delivery.State = DeliveryState(state)
+	delivery.KillSwitchCommunity = killSwitchCommunity.String
 	if claimedUntil.Valid {
 		delivery.ClaimedUntil = &claimedUntil.Time
 	}
@@ -1043,7 +1368,7 @@ func holdObjectRows(ctx context.Context, tx *sql.Tx, atURI, reason string) (int6
 	result, err := tx.ExecContext(ctx, `
 		UPDATE outbound_deliveries d
 		SET state = 'held', held_reason = $2, held_subject = $1,
-		    claimed_until = NULL, updated_at = now()
+		    claimed_until = NULL, host_held_at = NULL, updated_at = now()
 		FROM outbound_activities a
 		WHERE d.activity_id = a.activity_id
 		  AND d.state = 'pending'
@@ -1079,7 +1404,7 @@ func (r *postgresOutboundDeliveries) HoldCommunityWorkTx(ctx context.Context, tx
 	result, err := tx.ExecContext(ctx, `
 		UPDATE outbound_deliveries d
 		SET state = 'held', held_reason = $3, held_subject = $2,
-		    claimed_until = NULL, updated_at = now()
+		    claimed_until = NULL, host_held_at = NULL, updated_at = now()
 		FROM outbound_activities a
 		WHERE d.activity_id = a.activity_id
 		  AND d.ordering_key = $1
@@ -1102,11 +1427,15 @@ type heldRow struct {
 	activityID, targetInbox  string
 	objectATURI, parentATURI string
 	// restore: the row is a takedown restore's Undo{Delete} (held on consent).
-	restore       bool
+	restore bool
+	// objectRemoved: the row's object is taken down, or it is a hosted Group's
+	// Announce{Create/Update} of a subject the community holds (its
+	// acceptance was deleted) or removed (a removal source stands).
 	objectRemoved bool
 	parentRemoved bool
 	// objectDeleted: the row publishes an object its author has since deleted
-	// (its outbound state is tombstoned).
+	// (its outbound state is tombstoned, or, for a hosted Group's
+	// Announce{Create/Update}, its announce state is deleted).
 	objectDeleted bool
 	// voteWithdrawn: the row is a Like/Dislike its vote no longer names as
 	// live (WithdrawnVoteSQL).
@@ -1250,21 +1579,53 @@ func (r *postgresOutboundDeliveries) ReleaseConsentHeldTx(ctx context.Context, t
 	if err != nil {
 		return 0, err
 	}
-	if len(subjects) == 0 {
-		return 0, nil
-	}
 	// Every blocker read below (each row's object and parent) is read under
 	// its subject lock, all taken here in one sorted call. A takedown of the
 	// object (Takedowns.AddSourceTx) and a restore of the object or the parent
 	// (ReleaseHeldTx) take the same lock, so each either commits before the
-	// read or waits for this tx.
-	if err := LockTakedownSubjectsTx(ctx, tx, subjects...); err != nil {
-		return 0, err
+	// read or waits for this tx. A row with no at-uri subject (a vote on a
+	// remote author's object names the remote id) is still read and settled.
+	if len(subjects) > 0 {
+		if err := LockTakedownSubjectsTx(ctx, tx, subjects...); err != nil {
+			return 0, err
+		}
 	}
 	held, err := readHeldRows(ctx, tx, `d.held_reason IN ('`+HeldReasonConsent+`', '`+HeldReasonPause+
-		`') AND a.actor_did = $1`, actorDID)
+		`') AND `+authoredBySQL("$1"), actorDID)
 	if err != nil {
 		return 0, fmt.Errorf("read consent-held outbound_deliveries of %q: %w", actorDID, err)
+	}
+	return settleHeldRows(ctx, tx, held)
+}
+
+// ReleaseBridgedPauseHeldTx puts back at the tail, in tx, the work of the
+// bridged actor actorDID (a Group Announce's inner author with no persona)
+// held on a pause (HeldReasonPause) while an account `!takedown` label stood.
+// The caller holds the account lock (LockAccountTx), which the worker's hold
+// of a bridged author takes too, so no new hold commits during this tx. Each
+// row is settled as ReleaseConsentHeldTx settles: a withdrawn vote cancels
+// it, a blocker that still stands keeps it held.
+// Called only once the label no longer stands; the worker rechecks the
+// actor's consent when it claims a released row.
+func ReleaseBridgedPauseHeldTx(ctx context.Context, tx *sql.Tx, actorDID string) (int64, error) {
+	if tx == nil {
+		return 0, errors.NewValidationError("tx", "must not be nil")
+	}
+	if actorDID == "" {
+		return 0, errors.NewValidationError("actor_did", "must not be empty")
+	}
+	subjects, err := ConsentHeldSubjectsTx(ctx, tx, actorDID)
+	if err != nil {
+		return 0, err
+	}
+	if len(subjects) > 0 {
+		if err := LockTakedownSubjectsTx(ctx, tx, subjects...); err != nil {
+			return 0, err
+		}
+	}
+	held, err := readHeldRows(ctx, tx, `d.held_reason = '`+HeldReasonPause+`' AND `+authoredBySQL("$1"), actorDID)
+	if err != nil {
+		return 0, fmt.Errorf("read pause-held outbound_deliveries of bridged actor %q: %w", actorDID, err)
 	}
 	return settleHeldRows(ctx, tx, held)
 }
@@ -1287,7 +1648,7 @@ func cancelPauseHeldUnlessTakedownPausedTx(ctx context.Context, tx *sql.Tx, acto
 		SET state = 'cancelled', held_reason = '', held_subject = '', updated_at = now()
 		FROM outbound_activities a
 		WHERE d.activity_id = a.activity_id
-		  AND a.actor_did = $1
+		  AND `+authoredBySQL("$1")+`
 		  AND d.state = 'held' AND d.held_reason = $2`, actorDID, HeldReasonPause); err != nil {
 		return fmt.Errorf("cancel pause-held outbound_deliveries of %q: %w", actorDID, err)
 	}
@@ -1311,7 +1672,7 @@ func ConsentHeldSubjectsTx(ctx context.Context, tx *sql.Tx, actorDID string) ([]
 		JOIN outbound_activities a ON a.activity_id = d.activity_id
 		CROSS JOIN LATERAL (VALUES (`+heldObjectATURI+`), (a.parent_at_uri),
 		                           (`+accountSubjectSQL("a.parent_at_uri")+`)) AS s(subject)
-		WHERE d.state = 'held' AND d.held_reason IN ($2, $3) AND a.actor_did = $1 AND s.subject <> ''`,
+		WHERE d.state = 'held' AND d.held_reason IN ($2, $3) AND `+authoredBySQL("$1")+` AND s.subject <> ''`,
 		actorDID, HeldReasonConsent, HeldReasonPause)
 	if err != nil {
 		return nil, fmt.Errorf("read consent-held subjects of %q: %w", actorDID, err)
@@ -1486,31 +1847,56 @@ func LockActorConsentTx(ctx context.Context, tx *sql.Tx, actorDID string) (block
 // heldObjectATURI is the SQL expression for the at-uri of the object a held
 // delivery d (with its activity a) publishes or restores. A consent-held row's
 // object is its subject (a restore Undo's payload names the Delete, not the
-// object); any other row's is read from its payload's object id.
+// object); a Group Announce of a Create/Update's is the object it recorded
+// (object_at_uri: a remote author's comment keeps its own Note id, which
+// names no at-uri); any other row's is read from its payload's object id, a
+// Group Announce's from the object id of the activity it wraps, and a Group
+// Announce of a Like/Dislike's from the voted object, which the vote names
+// by its URL.
 const heldObjectATURI = `CASE WHEN d.held_reason = '` + HeldReasonConsent + `' THEN d.held_subject
-	ELSE COALESCE('at://' || substring(a.payload -> 'object' ->> 'id' FROM '/ap/object/(.+)$'), '') END`
+	WHEN a.inner_kind IN ('Create', 'Update') AND a.object_at_uri <> '' THEN a.object_at_uri
+	ELSE COALESCE('at://' || substring(CASE WHEN a.inner_kind IS NULL THEN a.payload -> 'object' ->> 'id'
+		WHEN a.inner_kind IN ('Like', 'Dislike') THEN a.payload -> 'object' ->> 'object'
+		ELSE a.payload -> 'object' -> 'object' ->> 'id' END FROM '/ap/object/(.+)$'), '') END`
 
 // HeldObjectATURISQL is heldObjectATURI for another package's query over a
 // held delivery d and its activity a: lockAccountObjectsTx locks each held
 // row's object before the releases it runs read the object's removal state.
 const HeldObjectATURISQL = heldObjectATURI
 
+// groupSubjectInStateSQL is true for a held delivery's activity a that is a
+// hosted Group's Announce{Create/Update} of a subject (o.at_uri, read by
+// heldObjectATURI) whose announce state in that Group is state. A hosted
+// Group's subject has no outbound_objects row: its deletion and its
+// community's hold live in group_announce_states.
+func groupSubjectInStateSQL(state string) string {
+	return `(a.inner_kind IN ('Create', 'Update') AND EXISTS (
+		           SELECT 1 FROM group_announce_states g
+		           WHERE g.group_did = a.actor_did AND g.subject_uri = o.at_uri AND g.state = '` + state + `'))`
+}
+
 // readHeldRows reads, in seq order and locked, the held rows matching where
 // (a condition on d, the delivery, and a, its activity, with its arguments)
 // with every blocker's state. Every blocker is rechecked, not only the one the
 // row was held on: a reply held on its parent may since have been taken down
 // itself. A consent-held row's object is its subject (a restore Undo's payload
-// names the Delete, not the object).
+// names the Delete, not the object). A hosted Group's Announce reads its
+// subject's announce state: a deleted subject cancels the row and a held or
+// removed one keeps it held on the subject (settleHeldRows), for the
+// restore's release.
 func readHeldRows(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]heldRow, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT d.activity_id, d.target_inbox, o.at_uri, a.parent_at_uri, a.kind = 'Undo',
-		       EXISTS (SELECT 1 FROM outbound_takedown_sources s WHERE s.at_uri = o.at_uri),
+		       EXISTS (SELECT 1 FROM outbound_takedown_sources s WHERE s.at_uri = o.at_uri)
+		           OR `+groupSubjectInStateSQL("held")+`
+		           OR `+groupSubjectInStateSQL("removed")+`,
 		       a.parent_at_uri <> '' AND `+parentRemovedPredicate("a.parent_at_uri")+`,
 		       a.kind IN ('Create', 'Update', 'Undo') AND EXISTS (
 		           SELECT 1 FROM outbound_objects ob
-		           WHERE ob.at_uri = o.at_uri AND ob.tombstoned_at IS NOT NULL),
+		           WHERE ob.at_uri = o.at_uri AND ob.tombstoned_at IS NOT NULL)
+		           OR `+groupSubjectInStateSQL("deleted")+`,
 		       `+withdrawnVoteSQL+`,
-		       a.kind IN ('Like', 'Dislike')
+		       `+authorKindSQL+` IN ('Like', 'Dislike')
 		FROM outbound_deliveries d
 		JOIN outbound_activities a ON a.activity_id = d.activity_id
 		CROSS JOIN LATERAL (SELECT `+heldObjectATURI+` AS at_uri) o
@@ -1590,14 +1976,34 @@ func settleHeldRows(ctx context.Context, tx *sql.Tx, held []heldRow) (int64, err
 }
 
 // withdrawnVoteSQL is true for a delivery's activity a that is a Like/Dislike
-// its vote no longer names as live: the outbound_votes row is gone (its Undo
-// landed), retracting (a delete queued its Undo), undone (a purge retracted
-// it), or names a newer activity (a re-cast replaced it).
-const withdrawnVoteSQL = `a.kind IN ('Like', 'Dislike') AND NOT EXISTS (
+// (or a hosted Group's Announce of one) its vote no longer names as live: the
+// outbound_votes row is gone (its Undo landed), retracting (a delete queued
+// its Undo), undone (a purge retracted it), or names a newer activity (a
+// re-cast replaced it). A Group Announce's vote is its inner author's, under
+// the inner activity's id. A Group's re-announce of a remote vote it stored
+// (stored_inbound_activities) has no outbound_votes row: it is withdrawn
+// unless its vote_events row is live, so the aggregator marking it undone
+// (its Undo, or a newer vote by the same voter) and the row being gone
+// (pruned, or the voter scrubbed) both withdraw it.
+const withdrawnVoteSQL = `` + authorKindSQL + ` IN ('Like', 'Dislike') AND CASE
+		       WHEN a.inner_kind IS NOT NULL AND EXISTS (
+		           SELECT 1 FROM stored_inbound_activities si WHERE si.activity_id = ` + voteActivityIDSQL + `)
+		       THEN NOT EXISTS (
+		           SELECT 1 FROM vote_events e WHERE e.activity_id = ` + voteActivityIDSQL + ` AND NOT e.undone)
+		       ELSE NOT EXISTS (
 		           SELECT 1 FROM outbound_votes v
-		           WHERE v.actor_did = a.actor_did AND v.current_activity_id = a.activity_id
+		           WHERE v.actor_did = ` + voterSQL + `
+		             AND v.current_activity_id = ` + voteActivityIDSQL + `
 		             AND v.retraction_activity_id IS NULL
-		             AND v.delivered_state <> '` + string(DeliveredStateUndone) + `')`
+		             AND v.delivered_state <> '` + string(DeliveredStateUndone) + `') END`
+
+// voterSQL is the voter of a vote activity a: its signer, or a hosted
+// Group's Announce's inner author.
+const voterSQL = `CASE WHEN a.inner_kind IS NULL THEN a.actor_did ELSE a.inner_author_did END`
+
+// voteActivityIDSQL is the vote activity id of a: its own, or a hosted
+// Group's Announce's inner activity id.
+const voteActivityIDSQL = `CASE WHEN a.inner_kind IS NULL THEN a.activity_id ELSE a.payload -> 'object' ->> 'id' END`
 
 // CancelHeldVoteTx cancels, in tx, the held deliveries of the Like/Dislike
 // activityID, which the caller's vote write withdraws (its Undo) or replaces
@@ -1613,6 +2019,10 @@ func CancelHeldVoteTx(ctx context.Context, tx *sql.Tx, activityID string) error 
 	}
 	if activityID == "" {
 		return errors.NewValidationError("activity_id", "must not be empty")
+	}
+	// Rows locked in seq order first, as a host's Restore locks its held rows.
+	if err := lockDeliveriesInSeqOrderTx(ctx, tx, `WHERE activity_id = $1 AND state = 'held'`, activityID); err != nil {
+		return fmt.Errorf("lock held outbound_deliveries of vote activity %q: %w", activityID, err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE outbound_deliveries
@@ -1640,7 +2050,7 @@ func rekeyHeld(ctx context.Context, tx *sql.Tx, row heldRow, reason, subject str
 
 func checkHeldReason(reason, subject string) error {
 	switch reason {
-	case HeldReasonObject, HeldReasonParent, HeldReasonConsent, HeldReasonPause, HeldReasonCommunity:
+	case HeldReasonObject, HeldReasonParent, HeldReasonConsent, HeldReasonPause, HeldReasonCommunity, HeldReasonHost:
 	default:
 		return errors.NewValidationError("held_reason", "unknown held reason "+reason)
 	}
@@ -1660,7 +2070,8 @@ func (r *postgresOutboundDeliveries) HoldActivityTx(ctx context.Context, tx *sql
 	result, err := tx.ExecContext(ctx, `
 		UPDATE outbound_deliveries
 		SET state = 'held', held_reason = $2, held_subject = $3,
-		    claimed_until = NULL, updated_at = now()
+		    claimed_until = NULL, updated_at = now(),
+		    host_held_at = CASE WHEN $2 = '`+HeldReasonHost+`' THEN host_held_at END
 		WHERE activity_id = $1
 		  AND state = 'pending'
 		  AND (claimed_until IS NULL OR claimed_until <= CURRENT_TIMESTAMP)`+notHeldForSettlement,
@@ -1689,6 +2100,7 @@ func (r *postgresOutboundDeliveries) HoldClaimedTx(ctx context.Context, tx *sql.
 			UPDATE outbound_deliveries
 			SET state = 'held', held_reason = $3, held_subject = $4,
 			    claimed_until = NULL, attempts = GREATEST(attempts - 1, 0),
+			    host_held_at = CASE WHEN $3 = '` + HeldReasonHost + `' THEN host_held_at END,
 			    updated_at = now()
 			WHERE activity_id = $1 AND target_inbox = $2
 			  AND state = 'pending'

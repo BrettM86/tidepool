@@ -397,7 +397,14 @@ func TestBackfillRetry_BacklogCountsUnfinishedOutsideABackoff(t *testing.T) {
 // by a MintGate over a real Minter on the fixture's budget and scripted PLC.
 func newBudgetedMaterializer(t *testing.T, h *harness) (*materialize.Materializer, *mintFixture) {
 	t.Helper()
-	fixture := newMintFixtureOver(t, h.actors, h.custodian)
+	return newBudgetedMaterializerOver(t, h, h.actors)
+}
+
+// newBudgetedMaterializerOver is newBudgetedMaterializer with the minter's
+// handle lookup replaced by actors.
+func newBudgetedMaterializerOver(t *testing.T, h *harness, actors handleChecker) (*materialize.Materializer, *mintFixture) {
+	t.Helper()
+	fixture := newMintFixtureOver(t, actors, h.custodian)
 	options := h.materializerOptions
 	options.Minter = fixture.gate(t)
 	materializer, err := materialize.New(options)

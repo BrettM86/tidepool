@@ -121,10 +121,14 @@ func (x *XRPC) handleGetVoteAggregates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// One entry per at-uri: rows of AP ids that map to the same subject
+	// (none expected: a hosted subject's votes key on its one canonical id)
+	// are summed, never left to scan order.
 	rows, err := x.db.QueryContext(r.Context(), `
-		SELECT subject_at_uri, upvotes, downvotes, updated_at
+		SELECT subject_at_uri, SUM(upvotes), SUM(downvotes), MAX(updated_at)
 		FROM vote_aggregates
-		WHERE subject_at_uri = ANY($1)`,
+		WHERE subject_at_uri = ANY($1)
+		GROUP BY subject_at_uri`,
 		pq.Array(uris))
 	if err != nil {
 		x.logger.Error("votes: query aggregates", "error", err)

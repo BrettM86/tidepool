@@ -225,6 +225,14 @@ func linkFeature(uri string) (map[string]any, bool) {
 // must treat "" as no content. platform is the origin host's nodeinfo
 // platform label ("" when unknown); it selects the markdown dialect.
 func bridgedRichText(md, platform string, maxGraphemes, maxBytes int) (string, []any, int) {
+	text, _, facets, dropped := bridgedRichTextUncut(md, platform, maxGraphemes, maxBytes)
+	return text, facets, dropped
+}
+
+// bridgedRichTextUncut is bridgedRichText that also returns the text as it
+// stood before the spoiler-overflow cut (equal to text when nothing was cut):
+// a caller that must refuse rather than cut compares the two.
+func bridgedRichTextUncut(md, platform string, maxGraphemes, maxBytes int) (text, uncut string, facets []any, dropped int) {
 	// Bound attacker-controlled parse work at the storage cap: the plaintext
 	// is truncated to maxBytes anyway, so parsing beyond the cap (plus slack)
 	// is pure waste. Cut on a rune boundary; truncateText re-caps precisely.
@@ -242,7 +250,8 @@ func bridgedRichText(md, platform string, maxGraphemes, maxBytes int) (string, [
 	}
 	plain, spans := richTextFromMarkdown(markdown, md)
 	if strings.TrimSpace(plain) == "" {
-		return truncateText(strings.TrimSpace(stripTags(md)), maxGraphemes, maxBytes), nil, 0
+		stripped := truncateText(strings.TrimSpace(stripTags(md)), maxGraphemes, maxBytes)
+		return stripped, stripped, nil, 0
 	}
 	truncated := truncateText(plain, maxGraphemes, maxBytes)
 	if truncated != plain {
@@ -271,7 +280,7 @@ func bridgedRichText(md, platform string, maxGraphemes, maxBytes int) (string, [
 	// them all, and a spoiler's text stored without its facet is shown to
 	// every reader. Cut the text where the first spoiler that cannot fit
 	// begins, so everything left is covered by a kept spoiler facet.
-	dropped := 0
+	uncut = truncated
 	if cut, over := spoilerOverflowCut(spans); over {
 		before := countFacetRanges(spans)
 		truncated = strings.TrimRight(truncated[:cut], " \n\t")
@@ -279,7 +288,7 @@ func bridgedRichText(md, platform string, maxGraphemes, maxBytes int) (string, [
 		dropped = before - countFacetRanges(spans)
 	}
 	facets, capped := finalizeFacets(spans)
-	return truncated, facets, dropped + capped
+	return truncated, uncut, facets, dropped + capped
 }
 
 // clampSpans drops the spans starting at or past kept and shortens the rest

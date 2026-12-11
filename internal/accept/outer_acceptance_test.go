@@ -289,16 +289,20 @@ func wireEngine(t *testing.T, conn *sql.DB, repos acceptrec.RepoManager, enqueue
 	return engine
 }
 
-func wireDispatcher(t *testing.T, conn *sql.DB, engine consume.AcceptanceEngine, enqueuer consume.OutboundEnqueuer) *consume.Dispatcher {
+func wireDispatcher(t *testing.T, conn *sql.DB, engine consume.AcceptanceEngine, enqueuer consume.OutboundEnqueuer, mutate ...func(*consume.Options)) *consume.Dispatcher {
 	t.Helper()
-	dispatcher, err := consume.NewDispatcher(consume.Options{
+	opts := consume.Options{
 		DB:         conn,
 		Actors:     newMinter(t, conn),
 		Enqueuer:   enqueuer,
 		Resolver:   stubResolver{},
 		Engine:     engine,
 		UserOrigin: acUserOrigin,
-	})
+	}
+	for _, m := range mutate {
+		m(&opts)
+	}
+	dispatcher, err := consume.NewDispatcher(opts)
 	require.NoError(t, err)
 	return dispatcher
 }

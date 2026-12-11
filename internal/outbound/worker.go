@@ -13,9 +13,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lib/pq"
+
 	"tidepool/internal/ap"
 	"tidepool/internal/errors"
+	"tidepool/internal/federationmetrics"
+	"tidepool/internal/groupcache"
 	"tidepool/internal/identity"
+	"tidepool/internal/moderationactor"
 	"tidepool/internal/store"
 )
 
@@ -53,12 +58,38 @@ type WorkerOptions struct {
 	// Switches are the outbound kill switches + dry-run (decision 19). Nil means
 	// AllowAll (everything enabled, no dry-run).
 	Switches Switches
-	// MaxAttempts caps delivery attempts before a retryable failure poisons.
-	// Zero uses DefaultMaxDeliveryAttempts.
+	// MaxAttempts caps delivery attempts before a retryable failure poisons
+	// a legacy delivery. A Group delivery settles when its counted failures
+	// (store.NextGroupState) reach it, never on attempts. Zero uses
+	// DefaultMaxDeliveryAttempts.
 	MaxAttempts int
 	// BackoffBase is the first retry-backoff step (doubles per attempt). Zero
 	// uses DefaultBackoffBase; tests compress it.
 	BackoffBase time.Duration
+	// HostConcurrency caps the Group-signed POSTs open to one host at once.
+	// Zero uses DefaultHostConcurrency.
+	HostConcurrency int
+	// HostRate paces Group-signed POSTs to one host, in deliveries a second
+	// with no burst. Zero uses DefaultHostRate.
+	HostRate float64
+	// HostLimits is the follow list's per-host request-rate overrides, the
+	// registry the Sender's AP client waits on. A Group-signed POST to an
+	// overridden host is paced at the slower of HostRate and the override,
+	// so it parks attempt-neutral instead of holding a Run loop asleep in
+	// the client's limiter. Nil means no overrides.
+	HostLimits *ap.HostLimits
+	// Now is the worker's clock: the claim's due and lease comparisons,
+	// every next attempt it schedules, and every host and row stamp of the
+	// Group delivery state machine. Nil uses time.Now. Only the in-process
+	// host pacer stays on the wall clock.
+	Now func() time.Time
+	// HostContacts is the Group delivery state machine's host side: a
+	// Group delivery's failure moves its host's outage clocks and may drop
+	// the host dead, a 410 from a shared inbox drops it gone, a delivery to
+	// a dropped host is held at claim, and an accepted delivery ends the
+	// host's outage and restores it. Nil does none of this: a Group
+	// failure is then released and never counted.
+	HostContacts store.HostContacts
 	// CausalWaitBudget is the WALL-CLOCK deadline a reply waits for its
 	// bridge-origin parent to be accepted before poisoning parent_unaccepted.
 	// It is measured from the delivery's creation, NOT its attempt count — a
@@ -85,12 +116,28 @@ type WorkerOptions struct {
 	// the gate holds it before delivering anyway. Zero uses
 	// DefaultMediaWaitBudget.
 	MediaWaitBudget time.Duration
+	// HostedCommunities answers whether a Group-signed delivery's Group still
+	// federates at claim; one that does not is cancelled. Nil cancels every
+	// Group-signed delivery.
+	HostedCommunities store.HostedCommunities
+	// GroupFollowers is the Group-signed delivery's authority check: it goes
+	// only to an inbox that follows the Group. Nil poisons every Group-signed
+	// delivery cross_authority.
+	GroupFollowers store.GroupFollowers
+	// NativeCommunityFederation is the native community federation switch;
+	// off cancels every Group-signed delivery.
+	NativeCommunityFederation bool
+	// GroupCache is invalidated for a Group after a claim-time cancel of
+	// its delivery commits: the cancel of an Update changes the object GET
+	// /ap/object serves. Nil is a no-op.
+	GroupCache groupcache.Invalidator
 }
 
 // Delivery retry bounds.
 const (
 	// DefaultMaxDeliveryAttempts caps attempts before a retryable failure
-	// (transport/5xx/429) or an unaccepted parent poisons.
+	// (transport/5xx/429) or an unaccepted parent poisons a legacy
+	// delivery, and the counted failures that settle a Group delivery.
 	DefaultMaxDeliveryAttempts = 8
 	// DefaultBackoffBase is the first retry step; it doubles per attempt,
 	// capped at one hour.
@@ -125,6 +172,15 @@ type Worker struct {
 	// WorkerOptions.MediaBaseURL is empty.
 	mediaGate *MediaGate
 	logger    *slog.Logger
+	// Group-signed delivery gates (see WorkerOptions).
+	hostedCommunities         store.HostedCommunities
+	groupFollowers            store.GroupFollowers
+	nativeCommunityFederation bool
+	groupCache                groupcache.Invalidator
+	// Per-host fan-out pacing and contact state (see WorkerOptions).
+	pacer        *hostPacer
+	now          func() time.Time
+	hostContacts store.HostContacts
 	// beforeTakedownHold, when set, runs after holdIfTakenDown's autocommit
 	// pre-check finds a blocker and before the decision under the subject
 	// locks. Tests only: it commits a restore inside that window.
@@ -133,6 +189,14 @@ type Worker struct {
 	// takedown check finds the object not taken down and before the plain
 	// accepted_at stamp. Tests only: it commits a takedown inside that window.
 	beforeAcceptedStamp func()
+	// beforeHostHold, when set, runs in holdIfHostDropped after the
+	// unlocked read finds the host dropped and before the hold under the
+	// host's contact lock. Tests only: it commits a restore inside that
+	// window.
+	beforeHostHold func()
+	// acceptRetryDelay is the pause before recordAccepted writes an accept
+	// again after a failed write.
+	acceptRetryDelay time.Duration
 }
 
 // NewWorker wires a Worker.
@@ -181,6 +245,22 @@ func NewWorker(opts WorkerOptions) (*Worker, error) {
 	if causalWaitBudget <= 0 {
 		causalWaitBudget = DefaultCausalWaitBudget
 	}
+	hostConcurrency := opts.HostConcurrency
+	if hostConcurrency <= 0 {
+		hostConcurrency = DefaultHostConcurrency
+	}
+	hostRate := opts.HostRate
+	if hostRate <= 0 {
+		hostRate = DefaultHostRate
+	}
+	clock := opts.Now
+	if clock == nil {
+		clock = time.Now
+	}
+	// The database keeps stamps to the microsecond, so the worker's clock
+	// reads at that precision: a time it writes reads back as written, and
+	// compares with stored stamps exactly.
+	now := func() time.Time { return clock().Truncate(time.Microsecond) }
 	var mediaGate *MediaGate
 	if opts.MediaBaseURL != "" {
 		if opts.MediaProbeClient == nil {
@@ -221,6 +301,15 @@ func NewWorker(opts WorkerOptions) (*Worker, error) {
 		lease:            lease,
 		mediaGate:        mediaGate,
 		logger:           logger,
+
+		hostedCommunities:         opts.HostedCommunities,
+		groupFollowers:            opts.GroupFollowers,
+		nativeCommunityFederation: opts.NativeCommunityFederation,
+		groupCache:                opts.GroupCache,
+		pacer:                     newHostPacer(hostConcurrency, hostRate, opts.HostLimits),
+		now:                       now,
+		hostContacts:              opts.HostContacts,
+		acceptRetryDelay:          defaultAcceptRetryDelay,
 	}, nil
 }
 
@@ -252,8 +341,14 @@ func (w *Worker) Run(ctx context.Context, idle time.Duration) error {
 // claimed and handled, worked=false (nil error) when the queue held nothing
 // claimable. Only an infrastructure failure returns a non-nil error; every
 // normal delivery outcome is a handled success.
+//
+// Under the OUTBOUND_DISABLED emergency stop it claims nothing: rows only
+// queue, and nothing is cancelled, held or restored until the stop ends.
 func (w *Worker) DeliverNext(ctx context.Context) (worked bool, err error) {
-	delivery, err := w.deliveries.ClaimNext(ctx, w.lease)
+	if stop, ok := w.switches.(emergencyStop); ok && stop.Stopped() {
+		return false, nil
+	}
+	delivery, err := w.deliveries.ClaimNextAt(ctx, w.now(), w.lease)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			return false, nil // empty queue
@@ -270,6 +365,27 @@ func (w *Worker) DeliverNext(ctx context.Context) (worked bool, err error) {
 func (w *Worker) handle(ctx context.Context, delivery *store.OutboundDelivery) error {
 	activity, err := w.activities.Get(ctx, delivery.ActivityID)
 	if err != nil {
+		if code, unreadable := payloadUnreadable(err); unreadable {
+			excerpt := "stored activity cannot be read (SQLSTATE " + code + ")"
+			if code == outOfMemory {
+				// Possibly transient memory pressure: retry with backoff,
+				// poisoning a legacy row at the attempt cap so a row that
+				// never reads still frees its ordering key. A Group row's
+				// local failure never poisons (releaseOrPoison).
+				if !isGroupDelivery(delivery) && delivery.Attempts >= w.maxAttempts {
+					UnreadablePayloads.Add(1)
+				}
+				w.logger.Warn("delivery released: reading its stored activity ran out of memory",
+					"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "attempts", delivery.Attempts)
+				return w.releaseOrPoison(ctx, delivery, store.PoisonClassPayloadUnreadable, excerpt, 0)
+			}
+			// Retrying would claim this row forever at the head of its
+			// ordering key, blocking every delivery behind it.
+			UnreadablePayloads.Add(1)
+			w.logger.Error("delivery poisoned: its stored activity cannot be read",
+				"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "sqlstate", code)
+			return w.poison(ctx, delivery, store.PoisonClassPayloadUnreadable, excerpt, 0)
+		}
 		return fmt.Errorf("load activity %s: %w", delivery.ActivityID, err)
 	}
 
@@ -300,18 +416,98 @@ func (w *Worker) handle(ctx context.Context, delivery *store.OutboundDelivery) e
 	// delivered.
 	if delivery.LastErrorClass == store.DeliveryHeldForRefusalSettlement {
 		he := ap.HTTPError{URL: delivery.TargetInbox, StatusCode: statusOf(delivery), Body: delivery.ResponseExcerpt}
-		if isVote(activity) {
+		if isVote(activity) || isGroupVote(delivery, activity) {
 			return w.refuseVote(ctx, delivery, activity, he)
 		}
 		return w.rejectVoteUndo(ctx, delivery, activity, he)
 	}
 
+	// A Group that stopped federating after its work was queued sends
+	// nothing more: the delivery is cancelled, labelled with why. Two
+	// exceptions go out (groupDeliveryAllowed): a deleted Group's Announce of
+	// its own Delete{Group}, and a removed Group's moderation
+	// Announce{Delete} of a subject. It runs before the moderation reroutes
+	// below, so a stopped Group's moderation is cancelled and recorded owed,
+	// not reassigned or parked for the service Person.
+	if isGroupDelivery(delivery) {
+		allowed, err := w.groupDeliveryAllowed(ctx, activity)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			// A dry run rewrites nothing: the cancel, its owed record and
+			// the unconfirmed follower's removal wait for a real run.
+			if w.switches.DryRun() {
+				w.logger.Info("dry-run: delivery of a Group that does not federate would be cancelled, not cancelled",
+					"activity", delivery.ActivityID, "inbox", delivery.TargetInbox)
+				return w.park(ctx, delivery, "dry_run", "dry-run mode")
+			}
+			return w.cancelGroupNotFederating(ctx, delivery, activity)
+		}
+	}
+
+	// An operator cancelled this moderation Announce's moderator while no
+	// service Person existed (reroute_reason
+	// store.DeliveryAwaitingServicePerson): it never goes out as the
+	// moderator's. It is reassigned to the service Person, or parked again
+	// while that Person is absent or a dry run is on (a dry run rewrites
+	// nothing). A cancel that lands after this claim is caught before the
+	// POST (cancelledBeforePost).
+	if delivery.RerouteReason == store.DeliveryAwaitingServicePerson && isModeration(activity.AuthorKind()) &&
+		activity.InnerAuthorDID.Valid {
+		serviceActorID, err := w.serviceModerationActorID(ctx)
+		if err != nil {
+			return err
+		}
+		switch {
+		case serviceActorID == "":
+			return w.park(ctx, delivery, store.DeliveryAwaitingServicePerson, "awaiting the service moderation Person")
+		case w.switches.DryRun():
+			return w.park(ctx, delivery, store.DeliveryAwaitingServicePerson, "dry-run mode")
+		}
+		rebuilt, err := w.reassignModerationTo(ctx, delivery, activity, serviceActorID)
+		if err != nil {
+			return err
+		}
+		activity = rebuilt
+	}
+
 	// Kill switch (decision 19): an operator block PARKS the delivery — it stays
 	// pending and resumes when the switch clears, never poisoned or cancelled.
+	// A Group-signed delivery's community is its Group, not its ordering key,
+	// and a Group Announce's actor is the author it wraps (AuthorDID).
 	scope := DeliveryScope{
-		ActorDID:      activity.ActorDID,
+		ActorDID:      activity.AuthorDID(),
 		CommunityAPID: delivery.OrderingKey,
 		InboxHost:     hostOf(delivery.TargetInbox),
+	}
+	if isGroupDelivery(delivery) {
+		scope.CommunityAPID = delivery.KillSwitchCommunity
+	}
+	// A moderation Announce blocked only by its moderator's actor switch
+	// (the same scope without the actor is allowed) is the community's
+	// decision, not the moderator's work: it goes out as the service
+	// Person's instead of parking, and is checked again as such. A host,
+	// community or global switch parks it with its moderator kept, and a dry
+	// run parks it as a dry run without rewriting it. With no service Person
+	// it is cancelled and its removal or record recorded owed
+	// (cancelModerationActorAbsent), not sent.
+	if !w.switches.OutboundAllowed(scope) && isModeration(activity.AuthorKind()) && scope.ActorDID != "" {
+		withoutActor := scope
+		withoutActor.ActorDID = ""
+		if w.switches.OutboundAllowed(withoutActor) {
+			if w.switches.DryRun() {
+				w.logger.Info("dry-run: moderation delivery would go out as the service Person, not POSTed",
+					"activity", delivery.ActivityID, "inbox", delivery.TargetInbox)
+				return w.park(ctx, delivery, "dry_run", "dry-run mode")
+			}
+			rebuilt, err := w.reassignModerationToServicePerson(ctx, delivery, activity)
+			if err != nil || rebuilt == nil {
+				return err
+			}
+			activity = rebuilt
+			scope.ActorDID = activity.AuthorDID()
+		}
 	}
 	if !w.switches.OutboundAllowed(scope) {
 		return w.park(ctx, delivery, "switch_parked", "outbound kill switch engaged")
@@ -387,13 +583,50 @@ func (w *Worker) handle(ctx context.Context, delivery *store.OutboundDelivery) e
 	// object's queued Create/Update: off the community's queue, so it blocks no
 	// other work there, and released, Undo first, only when consent returns
 	// (store.ReleaseConsentHeldTx, from every pause clear and the opt-in).
-	if isRetraction(activity.Kind) {
+	//
+	// A Group Announce is rechecked on the author it wraps and classified by
+	// the wrapped kind (AuthorDID, AuthorKind); one whose inner actor has no
+	// DID has no author consent to recheck.
+	if activity.AuthorKind() == store.InnerKindModerationBlock && blockEnded(activity.Payload, time.Now()) {
+		return w.cancelEndedBlock(ctx, delivery, activity)
+	}
+	author := activity.AuthorDID()
+	if author == "" {
+		return w.deliverChecked(ctx, delivery, activity)
+	}
+	if isGroupDelivery(delivery) && !activity.InnerKind.Valid {
+		// The Group's own lifecycle (an Accept, Update{Group},
+		// Delete{Group}): the Group is no author, and its DID's account
+		// status and federation preference belong to the hosted community
+		// reconcile, never to consent. Its federation was checked above.
+		return w.deliverChecked(ctx, delivery, activity)
+	}
+	if isModeration(activity.AuthorKind()) {
+		// A moderator's removal, ban or roster change is the community's
+		// decision, not the moderator's outward work (Q1): never cancelled
+		// or held for the moderator's consent. One whose moderator cannot act now (stopped,
+		// or no longer a moderator of the Group) goes out as the service
+		// Person's.
+		blocked, err := w.moderatorCannotAct(ctx, activity.ActorDID, author)
+		if err != nil {
+			return err
+		}
+		if blocked {
+			rebuilt, err := w.reassignModerationToServicePerson(ctx, delivery, activity)
+			if err != nil || rebuilt == nil {
+				return err
+			}
+			activity = rebuilt
+		}
+		return w.deliverChecked(ctx, delivery, activity)
+	}
+	if isRetraction(activity.AuthorKind()) {
 		restored, err := w.restoredObject(ctx, activity)
 		if err != nil {
 			return err
 		}
 		if restored != "" {
-			blocked, err := w.consentBlocked(ctx, activity.ActorDID)
+			blocked, err := w.consentBlocked(ctx, author)
 			if err != nil {
 				return err
 			}
@@ -404,7 +637,7 @@ func (w *Worker) handle(ctx context.Context, delivery *store.OutboundDelivery) e
 			}
 		}
 	} else {
-		blocked, err := w.consentBlocked(ctx, activity.ActorDID)
+		blocked, err := w.consentBlocked(ctx, author)
 		if err != nil {
 			return err
 		}
@@ -425,6 +658,7 @@ func (w *Worker) handle(ctx context.Context, delivery *store.OutboundDelivery) e
 			}
 			if applied {
 				metricCancelled.Add(1)
+				recordGroupDelivery(delivery, deliveryOutcomeCancelled)
 			}
 			return nil
 		}
@@ -433,12 +667,33 @@ func (w *Worker) handle(ctx context.Context, delivery *store.OutboundDelivery) e
 	return w.deliverChecked(ctx, delivery, activity)
 }
 
-// deliverChecked delivers after the last defense-in-depth check: never sign a
-// POST to an inbox that is not same-authority with the target community. The
-// resolver already refuses a cross-authority inbox at enqueue time; this
-// catches a tampered or legacy stored target.
+// deliverChecked delivers after the last defense-in-depth check on where the
+// POST goes. A community delivery's inbox must be same-authority with its
+// community (the ordering key); the resolver already refuses a
+// cross-authority inbox at enqueue time, so this catches a tampered or legacy
+// stored target. A Group-signed delivery (isGroupDelivery) has no community
+// authority to share: its inbox must be an accepted follower's inbox of that
+// Group in group_followers, which the ingest recorded only on the follower's
+// own authority.
 func (w *Worker) deliverChecked(ctx context.Context, delivery *store.OutboundDelivery,
 	activity *store.OutboundActivity) error {
+	if isGroupDelivery(delivery) {
+		// A Group signs only to its followers: there is no community whose
+		// authority the inbox could share, and its own authority is no
+		// exemption either.
+		follower, err := w.isGroupFollowerInbox(ctx, activity.ActorDID, delivery.TargetInbox)
+		if err != nil {
+			return err
+		}
+		if !follower {
+			return w.poison(ctx, delivery, store.PoisonClassCrossAuthority,
+				"target inbox does not follow the Group; refusing to deliver", 0)
+		}
+		if held, err := w.holdIfHostDropped(ctx, delivery); held || err != nil {
+			return err
+		}
+		return w.deliver(ctx, delivery, activity)
+	}
 	if !ap.SameAuthority(delivery.OrderingKey, delivery.TargetInbox) {
 		return w.poison(ctx, delivery, store.PoisonClassCrossAuthority,
 			"target inbox is not same-authority with the community; refusing to deliver", 0)
@@ -447,15 +702,22 @@ func (w *Worker) deliverChecked(ctx context.Context, delivery *store.OutboundDel
 }
 
 // holdOnPause holds a claimed outward delivery of a persona paused by a
-// takedown source (store.TakedownPausedTx) on HeldReasonPause, keyed by the
-// actor DID, until the pause set clears and store.ReleaseConsentHeldTx puts
-// it back at the tail. held reports the row was held here; consented reports
+// takedown source (store.TakedownPausedTx), or of a bridged inner author
+// under a standing account `!takedown` label, on HeldReasonPause, keyed by the
+// author DID (OutboundActivity.AuthorDID), until the pause set clears (a
+// persona) or the label is negated or lapses (a bridged author), and
+// store.ReleaseConsentHeldTx or store.ReleaseBridgedPauseHeldTx puts it back
+// at the tail. held reports the row was held here; consented reports
 // consent returned before the hold, so the delivery goes out now; neither
 // means the block is not a takedown pause and the caller cancels as before.
 //
-// Lock order is holdOnConsent's: the author's ap_actors row (shared) first,
-// then the delivery row. A pause clear updates that row before it reads the
-// held rows, so it either commits before the recheck here or finds this hold.
+// Lock order for a persona is holdOnConsent's: the author's ap_actors row
+// (shared) first, then the delivery row. A pause clear updates that row
+// before it reads the held rows, so it either commits before the recheck
+// here or finds this hold. For a bridged author it is the account lock
+// (store.LockAccountTx), which the label applier takes first, then the
+// delivery row; the label is read at statement time, so a negation or lapse
+// either commits before the read here or finds this hold.
 func (w *Worker) holdOnPause(ctx context.Context, delivery *store.OutboundDelivery,
 	activity *store.OutboundActivity) (held, consented bool, err error) {
 	tx, err := w.db.BeginTx(ctx, nil)
@@ -463,19 +725,46 @@ func (w *Worker) holdOnPause(ctx context.Context, delivery *store.OutboundDelive
 		return false, false, fmt.Errorf("begin pause hold of %s: %w", delivery.ActivityID, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	blocked, err := store.LockActorConsentTx(ctx, tx, activity.ActorDID)
-	if err != nil {
-		return false, false, err
+	author := activity.AuthorDID()
+	var persona bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM ap_actors WHERE did = $1)`,
+		author).Scan(&persona); err != nil {
+		return false, false, fmt.Errorf("read persona of %s: %w", author, err)
 	}
-	if !blocked {
-		return false, true, nil
-	}
-	takedownPaused, err := store.TakedownPausedTx(ctx, tx, activity.ActorDID)
-	if err != nil || !takedownPaused {
-		return false, false, err
+	if persona {
+		blocked, err := store.LockActorConsentTx(ctx, tx, author)
+		if err != nil {
+			return false, false, err
+		}
+		if !blocked {
+			return false, true, nil
+		}
+		takedownPaused, err := store.TakedownPausedTx(ctx, tx, author)
+		if err != nil || !takedownPaused {
+			return false, false, err
+		}
+	} else {
+		// A bridged inner author has no pause sources: a standing account
+		// `!takedown` label on its DID holds as a takedown pause does. The
+		// account lock is the one the label's applier takes first, so a
+		// negation or lapse either commits before the read here or finds
+		// this hold (store.ReleaseBridgedPauseHeldTx).
+		if err := store.LockAccountTx(ctx, tx, author); err != nil {
+			return false, false, err
+		}
+		state, err := store.ReadBridgedAuthorState(ctx, tx, author)
+		if err != nil {
+			return false, false, err
+		}
+		if !state.Blocked() {
+			return false, true, nil
+		}
+		if !state.Found || state.ConsentWithdrawn {
+			return false, false, nil // withdrawn, not paused: cancelled
+		}
 	}
 	_, applied, err := w.deliveries.HoldClaimedTx(ctx, tx, delivery.ActivityID, delivery.TargetInbox,
-		store.HeldReasonPause, activity.ActorDID, *delivery.ClaimedUntil)
+		store.HeldReasonPause, author, *delivery.ClaimedUntil)
 	if err != nil {
 		return false, false, fmt.Errorf("hold delivery %s: %w", delivery.ActivityID, err)
 	}
@@ -487,12 +776,13 @@ func (w *Worker) holdOnPause(ctx context.Context, delivery *store.OutboundDelive
 	if err := tx.Commit(); err != nil {
 		return false, false, fmt.Errorf("commit pause hold of %s: %w", delivery.ActivityID, err)
 	}
-	w.logger.Info("delivery held until the persona's takedown pause clears",
+	w.logger.Info("delivery held until the author's takedown pause or label clears",
 		"activity", delivery.ActivityID, "kind", activity.Kind)
 	return true, false, nil
 }
 
-// awaitMedia runs the media gate: a Create/Update whose image URLs the Coves
+// awaitMedia runs the media gate: a Create/Update (or a Group's Announce of
+// one, gated by its inner kind) whose image URLs the Coves
 // proxy does not serve yet is parked (attempt-neutral, media_pending) instead
 // of POSTed, so a peer fetching the images on receipt does not cache a 404.
 // held reports that the delivery was not delivered here. Both terminal
@@ -508,7 +798,7 @@ func (w *Worker) awaitMedia(ctx context.Context, delivery *store.OutboundDeliver
 		return false, nil
 	}
 	decision := w.mediaGate.Decide(ctx, MediaGateInput{
-		Kind:       activity.Kind,
+		Kind:       activity.AuthorKind(),
 		Payload:    activity.Payload,
 		MediaReady: activity.MediaReadyAt != nil,
 		CreatedAt:  delivery.CreatedAt,
@@ -556,7 +846,7 @@ func (w *Worker) markMediaReady(ctx context.Context, delivery *store.OutboundDel
 func (w *Worker) deliver(ctx context.Context, delivery *store.OutboundDelivery, activity *store.OutboundActivity) error {
 	signer, err := w.signers.SignerFor(ctx, activity.ActorDID)
 	if err != nil {
-		if identity.IsKeyUnsealable(err) {
+		if identity.IsKeyUnsealable(err) && !isGroupDelivery(delivery) {
 			// The actor's key is well-formed ciphertext that opened under NO
 			// configured KEK. Retrying re-reads the same bytes with the same
 			// BRIDGE_KEK and gets the same answer, so the retry budget buys
@@ -580,7 +870,9 @@ func (w *Worker) deliver(ctx context.Context, delivery *store.OutboundDelivery, 
 			// Terminal, not lost: a poisoned delivery is a dead-letter row an
 			// operator redrives after fixing BRIDGE_KEK, which is the whole
 			// point of failing loudly on the first attempt instead of quietly
-			// on the last.
+			// on the last. A Group delivery's signer failure is local, so it
+			// is released like any other and never poisoned: its line waits
+			// for the fixed key.
 			w.logger.Error("actor signing key does not open under the configured BRIDGE_KEK; poisoning without retry",
 				"activity", delivery.ActivityID, "actor", activity.ActorDID,
 				"inbox", delivery.TargetInbox, "error", err)
@@ -590,14 +882,420 @@ func (w *Worker) deliver(ctx context.Context, delivery *store.OutboundDelivery, 
 		// retry budget assumes: an actor row that has not replicated yet, a
 		// database blip. Those resolve on their own, and poisoning them would
 		// turn seconds of lag into a permanent non-delivery.
+		if identity.IsKeyUnsealable(err) {
+			w.logger.Error("Group actor signing key does not open under the configured BRIDGE_KEK; released",
+				"activity", delivery.ActivityID, "actor", activity.ActorDID, "inbox", delivery.TargetInbox, "error", err)
+		}
 		return w.releaseOrPoison(ctx, delivery, store.PoisonClassSigner, err.Error(), 0)
 	}
 
+	if isGroupDelivery(delivery) {
+		// Per-host fan-out pace and cap (docs/PROTOCOL.md "Group fan-out pacing"): a host with no free slot
+		// sends this delivery back to the queue until its next slot,
+		// attempt-neutral, so the worker moves on to other hosts' work. The
+		// row keeps its seq, so its (Group, inbox) line keeps its order.
+		host := hostOf(delivery.TargetInbox)
+		parked, tokenHeld, err := w.awaitHostSlot(ctx, delivery, host)
+		if parked || err != nil {
+			return err
+		}
+		if stopped, err := w.cancelledBeforePost(ctx, delivery, activity); stopped || err != nil {
+			w.pacer.release(host)
+			return err
+		}
+		sendCtx := ctx
+		if tokenHeld {
+			sendCtx = ap.WithReservedHostToken(ctx)
+		}
+		err = w.sender.SendActivityAs(sendCtx, signer, delivery.TargetInbox, json.RawMessage(activity.Payload))
+		w.pacer.release(host)
+		// Recorded before the delivery is marked, so a delivered row's host
+		// already reads as out of its outage. A dedupe answer is an
+		// accepted delivery.
+		if err == nil || dedupeAnswer(err, delivery) {
+			w.recordAccepted(ctx, delivery)
+		}
+		return w.classifyGroup(ctx, delivery, activity, err)
+	}
+	if stopped, err := w.cancelledBeforePost(ctx, delivery, activity); stopped || err != nil {
+		return err
+	}
 	err = w.sender.SendActivityAs(ctx, signer, delivery.TargetInbox, json.RawMessage(activity.Payload))
+	if err == nil || dedupeAccepted(err, delivery) {
+		// Any delivery the host accepts (a dedupe answer classify settles
+		// as delivered among them) ends the host's Group delivery outage; a
+		// failed one here is not a Group delivery and moves no clock.
+		w.recordAccepted(ctx, delivery)
+	}
 	return w.classify(ctx, delivery, activity, signer, err)
 }
 
-// classify maps a POST outcome onto the retry taxonomy.
+// cancelledBeforePost rereads, immediately before the POST, the
+// reroute_reason of a claimed moderation Announce its moderator still acts.
+// An operator's actor cancel marks claimed rows too
+// (MarkPendingModerationAwaitingServicePerson), and this worker loaded the
+// row before that mark if it landed after the claim: the delivery is parked
+// instead of sent, and its next claim reassigns it to the service Person or
+// parks it again. stopped is also true when the claim was lost, so a stale
+// worker never sends a row another claim may have rerouted. A cancel that
+// commits after this read is ordered after a POST already under way.
+func (w *Worker) cancelledBeforePost(ctx context.Context, delivery *store.OutboundDelivery,
+	activity *store.OutboundActivity) (stopped bool, err error) {
+	if !isModeration(activity.AuthorKind()) || !activity.InnerAuthorDID.Valid {
+		return false, nil
+	}
+	reason, held, err := w.deliveries.RerouteReasonClaimed(ctx, delivery.ActivityID, delivery.TargetInbox, *delivery.ClaimedUntil)
+	if err != nil {
+		return true, fmt.Errorf("recheck delivery %s before its POST: %w", delivery.ActivityID, err)
+	}
+	if !held {
+		w.logger.Warn("moderation delivery not sent: claim lost or row terminal before the POST",
+			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox)
+		return true, nil
+	}
+	if reason != store.DeliveryAwaitingServicePerson {
+		return false, nil
+	}
+	w.logger.Info("moderation delivery not sent: its moderator was cancelled after the claim",
+		"activity", delivery.ActivityID, "inbox", delivery.TargetInbox)
+	return true, w.park(ctx, delivery, store.DeliveryAwaitingServicePerson, "awaiting the service moderation Person")
+}
+
+// awaitHostSlot takes a fan-out slot at host for delivery. A slot at most
+// one pace interval away is waited for in place (one Run loop per host at a
+// time); otherwise the delivery goes back to the queue until the host's next
+// slot, attempt-neutral, and parked is true. A host with a request-rate
+// override also parks the delivery until its reserved turn on the host's
+// shared bucket (hostPacer.overrideToken); tokenHeld reports the POST spends
+// that reserved token. A shutdown while waiting returns the cancellation;
+// the claim lapses.
+func (w *Worker) awaitHostSlot(ctx context.Context, delivery *store.OutboundDelivery, host string) (parked, tokenHeld bool, err error) {
+	key := delivery.ActivityID + "\n" + delivery.TargetInbox
+	waiter := false
+	for {
+		// Checked again after every wait: a 429 that arrived while this
+		// loop slept holds its POST too.
+		if until, held := w.pacer.held(host, w.now()); held {
+			if waiter {
+				w.pacer.cancelWait(host)
+			}
+			_, _, err := w.deliveries.ReleaseParked(ctx, delivery.ActivityID, delivery.TargetInbox,
+				deliveryHostPaced, "waiting for the host's rate limit to pass", 0, until, *delivery.ClaimedUntil)
+			if err != nil {
+				return true, false, fmt.Errorf("park (host rate limit) delivery %s: %w", delivery.ActivityID, err)
+			}
+			return true, false, nil
+		}
+		wallNow := time.Now()
+		if !tokenHeld {
+			parkUntil, held := w.pacer.overrideToken(host, key, wallNow)
+			if !parkUntil.IsZero() {
+				if waiter {
+					w.pacer.cancelWait(host)
+				}
+				next := w.now().Add(parkUntil.Sub(wallNow))
+				_, _, err := w.deliveries.ReleaseParked(ctx, delivery.ActivityID, delivery.TargetInbox,
+					deliveryHostPaced, "waiting for its turn on the host's request-rate override", 0, next, *delivery.ClaimedUntil)
+				if err != nil {
+					return true, false, fmt.Errorf("park (host override) delivery %s: %w", delivery.ActivityID, err)
+				}
+				return true, false, nil
+			}
+			tokenHeld = held
+		}
+		wait, retryAt, acquired := w.pacer.acquire(host, wallNow, waiter)
+		if acquired {
+			if tokenHeld {
+				w.pacer.spendReservation(key)
+			}
+			return false, tokenHeld, nil
+		}
+		if wait == 0 {
+			// The pacer runs on the wall clock; the row is due the same
+			// delay later on the worker's clock.
+			next := w.now().Add(retryAt.Sub(wallNow))
+			_, _, err := w.deliveries.ReleaseParked(ctx, delivery.ActivityID, delivery.TargetInbox,
+				deliveryHostPaced, "waiting for a free slot at the host", 0, next, *delivery.ClaimedUntil)
+			if err != nil {
+				return true, false, fmt.Errorf("park (host pace) delivery %s: %w", delivery.ActivityID, err)
+			}
+			return true, false, nil
+		}
+		waiter = true
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			w.pacer.cancelWait(host)
+			return true, false, fmt.Errorf("wait for host slot for delivery %s: %w", delivery.ActivityID, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+// holdIfHostDropped is the claim-time host check of a Group delivery: one to
+// a host whose drop is recorded (dead or gone) is held on the host instead
+// of sent, under the host's contact lock (store.HoldClaimedOnDroppedHost).
+// The claim itself kept the line's order: it refuses a row while a
+// lower-seq row on its line is held on its host. held reports the delivery
+// was not sent here.
+func (w *Worker) holdIfHostDropped(ctx context.Context, delivery *store.OutboundDelivery) (held bool, err error) {
+	if w.hostContacts == nil {
+		return false, nil
+	}
+	host := hostOf(delivery.TargetInbox)
+	if host == "" {
+		return false, nil
+	}
+	dropped, err := store.HostDropped(ctx, w.db, host)
+	if err != nil || !dropped {
+		return false, err
+	}
+	if w.beforeHostHold != nil {
+		w.beforeHostHold()
+	}
+	held, lost, err := store.HoldClaimedOnDroppedHost(ctx, w.db, delivery.ActivityID, delivery.TargetInbox, host,
+		w.now(), *delivery.ClaimedUntil)
+	switch {
+	case err != nil:
+		return true, fmt.Errorf("host hold of delivery %s: %w", delivery.ActivityID, err)
+	case held:
+		recordGroupDelivery(delivery, deliveryOutcomeHeld)
+		w.logger.Info("delivery held: its host is dropped", "activity", delivery.ActivityID, "host", host)
+		return true, nil
+	case lost:
+		w.logger.Warn("host hold did not apply: claim lost or row terminal",
+			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox)
+		return true, nil
+	}
+	return false, nil
+}
+
+// deliveryHostPaced labels a Group delivery sent back to the queue by its
+// host's fan-out pace or cap; nothing was sent.
+const deliveryHostPaced = store.DeliveryClassHostPaced
+
+// rateLimited retries a Group delivery the peer answered 429 after the
+// peer's Retry-After or the backoff, whichever is longer, at most an hour,
+// attempt-neutral: a rate limit is the peer pacing us, not a failed
+// attempt, so it never counts, never poisons and moves no host clock. The
+// backoff grows with the delivery's consecutive 429s (its attempts do not
+// grow on a 429). The host's other Group deliveries wait as long
+// (awaitHostSlot).
+func (w *Worker) rateLimited(ctx context.Context, delivery *store.OutboundDelivery, he ap.HTTPError) error {
+	delay := min(max(he.RetryAfter, w.backoff(delivery.Attempts+delivery.RateLimitedStreak)), maxRetryAfter)
+	next := w.now().Add(delay)
+	w.pacer.holdUntil(hostOf(delivery.TargetInbox), next)
+	_, applied, err := w.deliveries.ReleaseRateLimited(ctx, delivery.ActivityID, delivery.TargetInbox,
+		classForStatus(he.StatusCode), he.Body, he.StatusCode, next, *delivery.ClaimedUntil)
+	if err != nil {
+		return fmt.Errorf("release rate-limited delivery %s: %w", delivery.ActivityID, err)
+	}
+	if applied {
+		recordGroupDelivery(delivery, deliveryOutcomeRetried)
+	}
+	return nil
+}
+
+// maxRetryAfter bounds how long a peer's Retry-After can hold a delivery.
+const maxRetryAfter = time.Hour
+
+// dedupeAccepted reports whether err is a dedupe answer classify settles
+// as delivered (dedupeDelivered): the peer holds the activity.
+func dedupeAccepted(err error, delivery *store.OutboundDelivery) bool {
+	var he ap.HTTPError
+	return stderrors.As(err, &he) && dedupeVerdictFor(he, delivery) == dedupeDelivered
+}
+
+// dedupeAnswer reports whether err is any dedupe answer, delivered or after
+// a rejection: either way the host answered and holds the activity, which
+// is an accepted delivery for its host's outage clocks.
+func dedupeAnswer(err error, delivery *store.OutboundDelivery) bool {
+	var he ap.HTTPError
+	return stderrors.As(err, &he) && dedupeVerdictFor(he, delivery) != dedupeNone
+}
+
+// hostAttributableFailure reports whether a failed Group delivery POST is
+// the host's (docs/PROTOCOL.md "Group delivery retry, outage and settle"): an answer other than 429, or a
+// transport failure reaching the host (no connection, no such host, TLS, a
+// timeout). A 429 (the host is alive and pacing us), a cancel (shutdown)
+// and a local failure before or instead of the request (signing, encoding,
+// the egress guard's refusal) are not.
+func hostAttributableFailure(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || stderrors.Is(err, context.Canceled) {
+		return false
+	}
+	var answered ap.HTTPError
+	if stderrors.As(err, &answered) {
+		return answered.StatusCode != http.StatusTooManyRequests
+	}
+	var refused errors.ValidationError
+	if stderrors.As(err, &refused) {
+		return false
+	}
+	var transport *url.Error
+	return stderrors.As(err, &transport)
+}
+
+// recordAccepted records a delivery its host accepted (store
+// RecordDeliverySuccess): the host's outage ends, and a dead host is
+// restored. The accept's clocks commit before the restore, and a failed
+// write is tried again up to acceptWriteTries times, so a lost accept does
+// not keep the host's outage clock running. A write that still fails is
+// logged and counted (MetricAcceptNotRecorded): the POST outcome itself is
+// settled by classify, and the host's next accepted delivery records it
+// again. The write is detached from ctx, so a shutdown right after the POST
+// does not lose it.
+func (w *Worker) recordAccepted(ctx context.Context, delivery *store.OutboundDelivery) {
+	if w.hostContacts == nil {
+		return
+	}
+	host := hostOf(delivery.TargetInbox)
+	if host == "" {
+		return
+	}
+	at := w.now()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostRestoreTimeout)
+	defer cancel()
+	var err error
+	for try := 1; try <= acceptWriteTries; try++ {
+		if err = w.hostContacts.RecordDeliverySuccess(ctx, host, at); err == nil {
+			return
+		}
+		if try == acceptWriteTries || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(w.acceptRetryDelay):
+		}
+	}
+	MetricAcceptNotRecorded.Add(1)
+	w.logger.Error("could not record an accepted delivery on its host",
+		"host", host, "activity", delivery.ActivityID, "error", err)
+}
+
+// hostRestoreTimeout bounds recording an accepted delivery, every try
+// together; the restore of a dead host it may run is among it.
+const hostRestoreTimeout = 2 * time.Minute
+
+// acceptWriteTries is how many times recordAccepted writes an accept.
+const acceptWriteTries = 3
+
+// defaultAcceptRetryDelay is the pause between those tries.
+const defaultAcceptRetryDelay = 500 * time.Millisecond
+
+// classifyGroup maps a Group delivery's POST outcome onto the Group
+// delivery state machine (docs/PROTOCOL.md "Group delivery retry, outage and settle"): an accepted delivery (a
+// 2xx, or a dedupe answer with no earlier rejection) is delivered; a dedupe
+// answer after an earlier rejection, and a vote's vote_not_allowed, are
+// terminal at once; a 429 is released attempt-neutral
+// (rateLimited); a 410 from the follower's shared inbox drops the host gone;
+// every other answer, and a transport failure reaching the host, is the
+// host's failure (settleGroupFailure); a local failure is released with
+// backoff and never counted (releaseOrPoison never poisons a Group row).
+func (w *Worker) classifyGroup(ctx context.Context, delivery *store.OutboundDelivery, activity *store.OutboundActivity, err error) error {
+	if err == nil {
+		return w.deliverSuccess(ctx, delivery, activity, http.StatusAccepted)
+	}
+	var he ap.HTTPError
+	if !stderrors.As(err, &he) {
+		if !hostAttributableFailure(ctx, err) {
+			return w.releaseOrPoison(ctx, delivery, store.DeliveryClassTransport, err.Error(), 0)
+		}
+		return w.settleGroupFailure(ctx, delivery, activity, store.GroupFailureHost, store.DeliveryClassTransport, err.Error(), 0)
+	}
+	switch dedupeVerdictFor(he, delivery) {
+	case dedupeDelivered:
+		return w.duplicateDelivered(ctx, delivery, activity, he)
+	case dedupeAfterRejection:
+		return w.groupDedupeAfterRejection(ctx, delivery, activity, he)
+	}
+	switch {
+	case he.StatusCode == http.StatusTooManyRequests:
+		return w.rateLimited(ctx, delivery, he)
+	case he.StatusCode == http.StatusGone:
+		shared := false
+		if w.groupFollowers != nil {
+			if shared, err = w.groupFollowers.IsSharedFollowerInbox(ctx, activity.ActorDID, delivery.TargetInbox); err != nil {
+				return fmt.Errorf("410 of delivery %s: check shared inbox: %w", delivery.ActivityID, err)
+			}
+		}
+		if shared {
+			return w.settleGroupFailure(ctx, delivery, activity, store.GroupFailureGone,
+				store.DeliveryClassInboxGone, he.Body, he.StatusCode)
+		}
+		return w.settleGroupFailure(ctx, delivery, activity, store.GroupFailureHost,
+			store.DeliveryClassInboxGone, he.Body, he.StatusCode)
+	case isGroupVote(delivery, activity) && isLemmyVoteNotAllowed(he):
+		// The one 4xx that is terminal at once: Lemmy recorded the
+		// activity id before refusing the vote, so a retry would only meet
+		// the dedupe answer and read as delivered.
+		return w.refuseVote(ctx, delivery, activity, he)
+	case isLemmyVoteNotAllowed(he):
+		return w.settleGroupFailure(ctx, delivery, activity, store.GroupFailureHost,
+			store.DeliveryClassVoteNotAllowed, he.Body, he.StatusCode)
+	}
+	class := classForStatus(he.StatusCode)
+	if he.StatusCode >= 400 && he.StatusCode < 500 && class == classForStatus(http.StatusBadRequest) {
+		class = store.DeliveryClass4xx
+	}
+	return w.settleGroupFailure(ctx, delivery, activity, store.GroupFailureHost, class, he.Body, he.StatusCode)
+}
+
+// groupDedupeAfterRejection makes a Group delivery's dedupe answer that
+// follows a recorded rejection terminal at once: the peer recorded the id
+// before it refused, so every retry meets the same dedupe. A vote Undo's
+// retraction is completed first (rejectVoteUndo); a vote refused
+// vote_not_allowed (an operator redrive re-POSTs it) keeps that class; an
+// owed kind settles as every owed settle does, cancelled
+// store.CancelClassHostRefused with nothing recorded owed, counted and
+// logged once at Warn; any other kind is poisoned.
+func (w *Worker) groupDedupeAfterRejection(ctx context.Context, delivery *store.OutboundDelivery,
+	activity *store.OutboundActivity, he ap.HTTPError) error {
+	if isGroupVoteUndo(delivery, activity) {
+		return w.rejectVoteUndo(ctx, delivery, activity, he)
+	}
+	if delivery.LastErrorClass == store.DeliveryClassVoteNotAllowed {
+		return w.poison(ctx, delivery, store.DeliveryClassVoteNotAllowed, delivery.ResponseExcerpt, he.StatusCode)
+	}
+	owed, err := w.owedKind(ctx, activity)
+	if err != nil {
+		return err
+	}
+	if !owed {
+		return w.poison(ctx, delivery, store.DeliveryClass4xx, he.Body, he.StatusCode)
+	}
+	const class = store.CancelClassHostRefused
+	tx, err := w.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("cancel delivery %s: begin: %w", delivery.ActivityID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, applied, err := w.deliveries.CancelClaimedWithClassTx(ctx, tx,
+		delivery.ActivityID, delivery.TargetInbox, class, *delivery.ClaimedUntil)
+	if err != nil {
+		return fmt.Errorf("cancel delivery %s: %w", delivery.ActivityID, err)
+	}
+	if !applied {
+		w.logger.Warn("cancel did not apply: claim lost or row terminal",
+			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "class", class)
+		return nil
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("cancel delivery %s: commit: %w", delivery.ActivityID, err)
+	}
+	metricCancelled.Add(1)
+	MetricGroupSettledHostRefused.Add(1)
+	recordGroupDelivery(delivery, deliveryOutcomeCancelled)
+	w.logger.Warn("Group delivery cancelled host_refused: its host answered the dedupe body after refusing it",
+		"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "group", activity.ActorDID,
+		"rejected_status", *delivery.RejectedStatusCode, "status", he.StatusCode)
+	return nil
+}
+
+// classify maps a legacy (bridged) delivery's POST outcome onto the retry
+// taxonomy. A Group delivery's goes to classifyGroup.
 func (w *Worker) classify(ctx context.Context, delivery *store.OutboundDelivery, activity *store.OutboundActivity, signer *ap.Signer, err error) error {
 	if err == nil {
 		return w.deliverSuccess(ctx, delivery, activity, http.StatusAccepted)
@@ -662,7 +1360,9 @@ func (w *Worker) classify(ctx context.Context, delivery *store.OutboundDelivery,
 			return w.releaseOrPoison(ctx, delivery, store.DeliveryClass4xx, he.Body, he.StatusCode)
 		}
 	}
-	// Transport failure (dial/TLS/timeout): transient.
+	// Transport failure (dial/TLS/timeout), or a local failure before or
+	// instead of the request (signing, request construction, the egress
+	// guard): retried on the attempt cap.
 	return w.releaseOrPoison(ctx, delivery, store.DeliveryClassTransport, err.Error(), 0)
 }
 
@@ -680,7 +1380,7 @@ func (w *Worker) rejectVoteUndo(ctx context.Context, delivery *store.OutboundDel
 		w.logger.Warn("vote undo refused by the peer but not cleared locally; holding for the local delete",
 			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox,
 			"attempts", delivery.Attempts, "error", err)
-		next := time.Now().Add(w.backoff(delivery.Attempts))
+		next := w.now().Add(w.backoff(delivery.Attempts))
 		if _, _, releaseErr := w.deliveries.Release(ctx, delivery.ActivityID, delivery.TargetInbox,
 			store.DeliveryHeldForRefusalSettlement, he.Body, he.StatusCode, next, *delivery.ClaimedUntil); releaseErr != nil {
 			return fmt.Errorf("hold refused undo %s for the local delete: %w", delivery.ActivityID, releaseErr)
@@ -702,7 +1402,8 @@ func (w *Worker) rejectVoteUndo(ctx context.Context, delivery *store.OutboundDel
 // hold behind, and the next claim resumes here without POSTing again; a
 // redelivery's dedupe answer would read as after a rejection, never as
 // delivered. If the local write fails, the hold is released with a backoff.
-// Like rejectVoteUndo, the hold has no attempt cap.
+// Like rejectVoteUndo, the hold has no attempt cap. A Group's Announce of a
+// vote takes the same path, but marks no vote row.
 func (w *Worker) refuseVote(ctx context.Context, delivery *store.OutboundDelivery, activity *store.OutboundActivity, he ap.HTTPError) error {
 	_, applied, err := w.deliveries.HoldForRefusalSettlement(ctx, delivery.ActivityID, delivery.TargetInbox,
 		he.Body, he.StatusCode, *delivery.ClaimedUntil)
@@ -714,11 +1415,19 @@ func (w *Worker) refuseVote(ctx context.Context, delivery *store.OutboundDeliver
 			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox)
 		return nil
 	}
+	// A Group's Announce of a vote leaves the vote row alone: the Group's
+	// other followers may have counted the vote.
+	if isGroupDelivery(delivery) {
+		w.logger.Info("announced vote refused by the peer",
+			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox,
+			"class", store.DeliveryClassVoteNotAllowed)
+		return w.poison(ctx, delivery, store.DeliveryClassVoteNotAllowed, he.Body, he.StatusCode)
+	}
 	if err := w.markVoteRefused(ctx, activity); err != nil {
 		w.logger.Warn("vote refused by the peer but not marked refused locally; holding for the local write",
 			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox,
 			"attempts", delivery.Attempts, "error", err)
-		next := time.Now().Add(w.backoff(delivery.Attempts))
+		next := w.now().Add(w.backoff(delivery.Attempts))
 		if _, _, releaseErr := w.deliveries.Release(ctx, delivery.ActivityID, delivery.TargetInbox,
 			store.DeliveryHeldForRefusalSettlement, he.Body, he.StatusCode, next, *delivery.ClaimedUntil); releaseErr != nil {
 			return fmt.Errorf("hold refused vote %s for the local write: %w", delivery.ActivityID, releaseErr)
@@ -894,6 +1603,9 @@ func (w *Worker) settleThenMark(ctx context.Context, delivery *store.OutboundDel
 		return nil
 	}
 	metricDelivered.Add(1)
+	if recordGroupDelivery(delivery, deliveryOutcomeDelivered) {
+		federationmetrics.RecordFanoutLag(time.Since(delivery.CreatedAt))
+	}
 	return nil
 }
 
@@ -919,7 +1631,7 @@ func (w *Worker) settleLater(ctx context.Context, delivery *store.OutboundDelive
 	w.logger.Warn("delivery accepted by the peer but not yet settled locally; holding for settlement",
 		"activity", delivery.ActivityID, "inbox", delivery.TargetInbox,
 		"attempts", delivery.Attempts, "error", cause)
-	next := time.Now().Add(w.backoff(delivery.Attempts))
+	next := w.now().Add(w.backoff(delivery.Attempts))
 	if _, _, err := w.deliveries.Release(ctx, delivery.ActivityID, delivery.TargetInbox,
 		deliveryLedgerUnsettled, excerpt, status, next, *delivery.ClaimedUntil); err != nil {
 		return fmt.Errorf("hold %s for settlement: %w", delivery.ActivityID, err)
@@ -1260,16 +1972,41 @@ func (w *Worker) restoredObject(ctx context.Context, activity *store.OutboundAct
 }
 
 // voteCallback applies decision-16 delivery callbacks: a Like/Dislike success
-// flips outbound_votes.delivered_state; an Undo success clears the row.
+// flips outbound_votes.delivered_state; an Undo success clears the row. A
+// hosted Group's Announce of a vote or vote Undo settles the same way, by
+// the activity it wraps.
 func (w *Worker) voteCallback(ctx context.Context, activity *store.OutboundActivity) error {
-	switch activity.Kind {
+	kind, id, payload := activity.Kind, activity.ActivityID, activity.Payload
+	if activity.InnerKind.Valid {
+		var announce struct {
+			Object json.RawMessage `json:"object"`
+		}
+		if err := json.Unmarshal(activity.Payload, &announce); err != nil || len(announce.Object) == 0 {
+			return nil
+		}
+		var inner struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(announce.Object, &inner); err != nil {
+			return nil
+		}
+		kind, id, payload = activity.InnerKind.String, inner.ID, announce.Object
+	}
+	// Only the vote row's own actor settles it: the Group's Announce of a
+	// remote voter's activity (no inner author, or a bridged one) never
+	// touches a persona's row, whatever vote id it names.
+	author := activity.AuthorDID()
+	switch kind {
 	case "Like", "Dislike":
-		vote, err := w.votes.GetByActivityID(ctx, activity.ActivityID)
+		vote, err := w.votes.GetByActivityID(ctx, id)
 		if errors.IsNotFound(err) {
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("resolve vote for %s: %w", activity.ActivityID, err)
+			return fmt.Errorf("resolve vote for %s: %w", id, err)
+		}
+		if vote.ActorDID != author {
+			return nil
 		}
 		if err := w.votes.SetDeliveredState(ctx, vote.VoteATURI, store.DeliveredStateDelivered); err != nil {
 			return fmt.Errorf("flip vote %s delivered: %w", vote.VoteATURI, err)
@@ -1279,7 +2016,7 @@ func (w *Worker) voteCallback(ctx context.Context, activity *store.OutboundActiv
 		// replacement vote on the same post is live. That is why
 		// RedrivePoisoned refuses an Undo a live vote has superseded: the peer
 		// would drop the replacement while its row still reads delivered.
-		innerID := innerObjectID(activity.Payload)
+		innerID := innerObjectID(payload)
 		if innerID == "" {
 			return nil
 		}
@@ -1290,6 +2027,9 @@ func (w *Worker) voteCallback(ctx context.Context, activity *store.OutboundActiv
 		if err != nil {
 			return fmt.Errorf("resolve vote for undo %s: %w", innerID, err)
 		}
+		if vote.ActorDID != author {
+			return nil
+		}
 		if err := w.votes.Delete(ctx, vote.VoteATURI); err != nil {
 			return fmt.Errorf("clear vote %s on undo: %w", vote.VoteATURI, err)
 		}
@@ -1297,16 +2037,164 @@ func (w *Worker) voteCallback(ctx context.Context, activity *store.OutboundActiv
 	return nil
 }
 
-// releaseOrPoison reschedules a retryable failure with backoff, or poisons it
-// once the attempt cap is reached (the claim already bumped attempts).
+// outOfMemory is SQLSTATE 53200. Postgres raises it both for a stored row too
+// large to render and for transient server memory pressure.
+const outOfMemory = "53200"
+
+// payloadUnreadable reports whether err, from loading a delivery's activity,
+// is Postgres refusing to render the stored row: out of memory (53200, which
+// may be transient), a program limit (class 54) or a data exception (class
+// 22, both deterministic). It returns the SQLSTATE.
+func payloadUnreadable(err error) (string, bool) {
+	var pqErr *pq.Error
+	if !stderrors.As(err, &pqErr) {
+		return "", false
+	}
+	code := string(pqErr.Code)
+	return code, code == outOfMemory || strings.HasPrefix(code, "54") || strings.HasPrefix(code, "22")
+}
+
+// groupFailureBackoffShift starts a Group delivery's host-failure backoff
+// two doublings up (2 minutes at the default 30s base, then doubling to the
+// 1-hour cap): a host's refusal of one row is retried only after the host
+// had time to answer the Group's other lines, so a refusal between two of
+// the host's accepts is counted once, not twice.
+const groupFailureBackoffShift = 2
+
+// settleGroupFailure applies a Group delivery's failed POST to the state
+// machine (store.SettleGroupFailure, one transaction under the host's
+// contact lock): the row is released with its backoff, settled at
+// MaxAttempts counted failures (an owed kind cancelled
+// store.CancelClassHostRefused, another poisoned), or held with its host's
+// other rows when the failure makes the host dead or the shared inbox
+// answered 410. Each settle and each drop is logged once at Warn and
+// counted.
+func (w *Worker) settleGroupFailure(ctx context.Context, delivery *store.OutboundDelivery,
+	activity *store.OutboundActivity, failure store.GroupFailure, class, excerpt string, status int) error {
+	owed, err := w.owedKind(ctx, activity)
+	if err != nil {
+		return err
+	}
+	now := w.now()
+	voteUndo := isGroupVoteUndo(delivery, activity)
+	in := store.GroupFailureInput{
+		ActivityID: delivery.ActivityID, TargetInbox: delivery.TargetInbox, Host: hostOf(delivery.TargetInbox),
+		ClaimToken: *delivery.ClaimedUntil, Failure: failure, Owed: owed, SettleAfterLocalWrite: voteUndo,
+		ErrorClass: class, Excerpt: excerpt, StatusCode: status,
+		NextAttempt: now.Add(w.backoff(delivery.Attempts + groupFailureBackoffShift)), Now: now, MaxAttempts: w.maxAttempts,
+	}
+	if w.hostContacts == nil || in.Host == "" {
+		// No host state: the worker cannot tell whether the host accepted
+		// anything since the row's previous failure, so no failure can
+		// count; it is released and never counted.
+		return w.releaseOrPoison(ctx, delivery, class, excerpt, status)
+	}
+	result, err := store.SettleGroupFailure(ctx, w.db, in)
+	if err != nil {
+		// Nothing written: the claim lapses and the delivery is tried again.
+		return fmt.Errorf("settle failure of delivery %s: %w", delivery.ActivityID, err)
+	}
+	next := result.Transition
+	switch next.Action {
+	case store.GroupActionHoldDead, store.GroupActionHoldGone:
+		w.logger.Warn("follower host dropped; its Group deliveries are held",
+			"host", in.Host, "reason", next.Host.DropReason, "activity", delivery.ActivityID,
+			"outage_elapsed", next.Host.OutageElapsed, "held", result.HeldOthers)
+	}
+	if !result.Applied {
+		w.logger.Warn("Group failure not written to its delivery: claim lost or row terminal",
+			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "class", class)
+		return nil
+	}
+	switch next.Action {
+	case store.GroupActionRelease:
+		recordGroupDelivery(delivery, deliveryOutcomeRetried)
+	case store.GroupActionSettle:
+		if owed {
+			metricCancelled.Add(1)
+			MetricGroupSettledHostRefused.Add(1)
+			recordGroupDelivery(delivery, deliveryOutcomeCancelled)
+			w.logger.Warn("Group delivery cancelled host_refused: its host accepts other deliveries but kept refusing this one",
+				"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "group", activity.ActorDID,
+				"counted_failures", next.Row.CountedFailures, "failure_class", class, "status", status)
+			return nil
+		}
+		if in.SettleAfterLocalWrite {
+			// The settle was written as a refusal settlement hold: the
+			// withdrawn vote's row is cleared before the Undo is poisoned,
+			// as a delivered Undo clears it (rejectVoteUndo).
+			if err := w.rejectVoteUndo(ctx, delivery, activity,
+				ap.HTTPError{URL: delivery.TargetInbox, StatusCode: status, Body: excerpt}); err != nil {
+				return err
+			}
+			MetricGroupSettledPoisoned.Add(1)
+			w.logger.Warn("Group vote Undo settled: its host accepts other deliveries but kept refusing this one",
+				"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "group", activity.ActorDID,
+				"counted_failures", next.Row.CountedFailures, "failure_class", class, "status", status)
+			return nil
+		}
+		metricPoisoned.Add(1)
+		MetricGroupSettledPoisoned.Add(1)
+		recordGroupDelivery(delivery, deliveryOutcomePoisoned)
+		w.logger.Warn("Group delivery poisoned: its host accepts other deliveries but kept refusing this one",
+			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "group", activity.ActorDID,
+			"counted_failures", next.Row.CountedFailures, "failure_class", class, "status", status)
+	case store.GroupActionHoldDead, store.GroupActionHoldGone:
+		recordGroupDelivery(delivery, deliveryOutcomeHeld)
+	}
+	return nil
+}
+
+// owedKindCandidate reports whether activity may be a Group Announce of an
+// owed kind (store.IsHeldUntilRestoreInnerKind), or one with no inner kind,
+// which is owed when it is a deleted Group's Delete{Group}.
+func owedKindCandidate(activity *store.OutboundActivity) bool {
+	return activity.Kind == ap.TypeAnnounce &&
+		(!activity.InnerKind.Valid || store.IsHeldUntilRestoreInnerKind(activity.InnerKind.String))
+}
+
+// owedKind reports whether activity is a Group Announce of an owed kind:
+// one whose inner kind is (store.IsHeldUntilRestoreInnerKind), or a deleted
+// Group's Delete{Group}. The Group's other lifecycle Announces are not.
+func (w *Worker) owedKind(ctx context.Context, activity *store.OutboundActivity) (bool, error) {
+	if !owedKindCandidate(activity) {
+		return false, nil
+	}
+	if activity.InnerKind.Valid {
+		return true, nil
+	}
+	if w.hostedCommunities == nil {
+		return false, nil
+	}
+	state, err := w.hostedCommunities.GetFederationState(ctx, activity.ActorDID)
+	if errors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read group %s of delivery %s: %w", activity.ActorDID, activity.ActivityID, err)
+	}
+	return w.groupDeleteOfItself(state, activity), nil
+}
+
+// releaseOrPoison reschedules a retryable failure with backoff, or poisons a
+// legacy delivery once the attempt cap is reached (the claim already bumped
+// attempts). A Group delivery reaches it for a local failure (signing,
+// encoding, the egress guard, a database error, a shutdown, an
+// out-of-memory read of its payload), and for a host failure when the
+// worker has no host state (settleGroupFailure); either is never counted,
+// moves no host clock and never poisons: it is released with the capped
+// backoff.
 func (w *Worker) releaseOrPoison(ctx context.Context, delivery *store.OutboundDelivery, class, excerpt string, status int) error {
-	if delivery.Attempts >= w.maxAttempts {
+	if !isGroupDelivery(delivery) && delivery.Attempts >= w.maxAttempts {
 		return w.poison(ctx, delivery, class, excerpt, status)
 	}
-	next := time.Now().Add(w.backoff(delivery.Attempts))
-	_, _, err := w.deliveries.Release(ctx, delivery.ActivityID, delivery.TargetInbox, class, excerpt, status, next, *delivery.ClaimedUntil)
+	next := w.now().Add(w.backoff(delivery.Attempts))
+	_, applied, err := w.deliveries.Release(ctx, delivery.ActivityID, delivery.TargetInbox, class, excerpt, status, next, *delivery.ClaimedUntil)
 	if err != nil {
 		return fmt.Errorf("release delivery %s: %w", delivery.ActivityID, err)
+	}
+	if applied {
+		recordGroupDelivery(delivery, deliveryOutcomeRetried)
 	}
 	return nil
 }
@@ -1333,6 +2221,7 @@ func (w *Worker) poison(ctx context.Context, delivery *store.OutboundDelivery, c
 		return nil
 	}
 	metricPoisoned.Add(1)
+	recordGroupDelivery(delivery, deliveryOutcomePoisoned)
 	return nil
 }
 
@@ -1373,7 +2262,7 @@ const parkDelay = 5 * time.Second
 // the fence is what makes that give-back safe). A held delivery reaches the
 // attempt cap only through attempts it actually made.
 func (w *Worker) park(ctx context.Context, delivery *store.OutboundDelivery, class, reason string) error {
-	next := time.Now().Add(parkDelay)
+	next := w.now().Add(parkDelay)
 	_, applied, err := w.deliveries.ReleaseParked(ctx, delivery.ActivityID, delivery.TargetInbox, class, reason, 0, next, *delivery.ClaimedUntil)
 	if err != nil {
 		return fmt.Errorf("park delivery %s: %w", delivery.ActivityID, err)
@@ -1432,7 +2321,7 @@ const causalParkDelay = time.Second
 // causalStatus poisons on the CausalWaitBudget deadline, so however many times a
 // child cycles through this hold, what ends the wait is elapsed time.
 func (w *Worker) parkCausal(ctx context.Context, delivery *store.OutboundDelivery, class, reason string, delay time.Duration) error {
-	next := time.Now().Add(delay)
+	next := w.now().Add(delay)
 	_, applied, err := w.deliveries.ReleaseParked(ctx, delivery.ActivityID, delivery.TargetInbox, class, reason, 0, next, *delivery.ClaimedUntil)
 	if err != nil {
 		return fmt.Errorf("park (causal) delivery %s: %w", delivery.ActivityID, err)
@@ -1507,17 +2396,300 @@ func (w *Worker) causalStatus(ctx context.Context, delivery *store.OutboundDeliv
 	return causalWait
 }
 
+// isGroupDelivery reports whether delivery is Group-signed (enqueued by
+// EnqueueGroupDelivery). KillSwitchCommunity is the discriminator: set, the
+// row takes the Group gates (kill switch on the Group, claim-time federating
+// check, follower-inbox check, no inbox re-resolve).
+func isGroupDelivery(delivery *store.OutboundDelivery) bool {
+	return delivery.KillSwitchCommunity != ""
+}
+
+// Group delivery outcomes recorded on the federation metrics.
+const (
+	deliveryOutcomeDelivered = "delivered"
+	deliveryOutcomeRetried   = "retried"
+	deliveryOutcomePoisoned  = "poisoned"
+	deliveryOutcomeCancelled = "cancelled"
+	// deliveryOutcomeHeld: held at claim because its host is dropped.
+	deliveryOutcomeHeld = "held"
+)
+
+// recordGroupDelivery counts an applied outcome of a Group-signed delivery
+// for its target inbox's host on the federation metrics, and reports whether
+// delivery is Group-signed.
+func recordGroupDelivery(delivery *store.OutboundDelivery, outcome string) bool {
+	if !isGroupDelivery(delivery) {
+		return false
+	}
+	federationmetrics.RecordDelivery(deliveryMetricHost(delivery.TargetInbox), outcome)
+	return true
+}
+
+// deliveryHostUnparseable is the metrics host of an inbox with no parseable
+// host.
+const deliveryHostUnparseable = "unparseable"
+
+// deliveryMetricHost is the host a delivery to inbox counts under: the
+// inbox's lowercased host, never the raw URL.
+func deliveryMetricHost(inbox string) string {
+	if host := hostOf(inbox); host != "" {
+		return host
+	}
+	return deliveryHostUnparseable
+}
+
+// groupFederating reports whether the Group groupDID still federates. With no
+// HostedCommunities configured it does not: a Group delivery is never sent
+// unchecked.
+func (w *Worker) groupFederating(ctx context.Context, groupDID string) (bool, error) {
+	if w.hostedCommunities == nil {
+		return false, nil
+	}
+	_, err := w.hostedCommunities.GetFederating(ctx, groupDID, w.nativeCommunityFederation)
+	if errors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check group %s federates: %w", groupDID, err)
+	}
+	return true, nil
+}
+
+// groupDeliveryAllowed reports whether the claimed Group activity may go
+// out: its Group federates, or the activity is the deleted Group's Announce of
+// its own Delete{Group} (groupDeleteOfItself), or a removed Group's moderation
+// Announce{Delete} (groupModerationDeleteWhileRemoved).
+func (w *Worker) groupDeliveryAllowed(ctx context.Context, activity *store.OutboundActivity) (bool, error) {
+	federating, err := w.groupFederating(ctx, activity.ActorDID)
+	if err != nil || federating {
+		return federating, err
+	}
+	if w.hostedCommunities == nil || !w.nativeCommunityFederation || activity.Kind != ap.TypeAnnounce {
+		return false, nil
+	}
+	state, err := w.hostedCommunities.GetFederationState(ctx, activity.ActorDID)
+	if errors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check group %s deletion: %w", activity.ActorDID, err)
+	}
+	return w.groupDeleteOfItself(state, activity) || w.groupModerationDeleteWhileRemoved(state, activity), nil
+}
+
+// groupDeleteOfItself is the deleted Group's delivery that goes out while its
+// Group does not federate (a removed Group's sibling exception is
+// groupModerationDeleteWhileRemoved): the switch is on, the Group is minted and deleted,
+// and the activity is the Group's Announce of a Delete whose object is the
+// Group's actor id (a moderator's deletion of the Group, the shape Lemmy
+// 0.19 federates a community deletion in). Every other activity of a deleted
+// Group, and a Delete{Group} of a Group that is only frozen or removed, is
+// cancelled. The delivery still passes deliverChecked's follower-inbox
+// check. A payload that does not parse is logged and is not the exception.
+func (w *Worker) groupDeleteOfItself(state store.FederationState, activity *store.OutboundActivity) bool {
+	community := state.Community
+	if !w.nativeCommunityFederation || !state.GroupMinted || community == nil || community.DeletedAt == nil ||
+		community.ActorID == "" || activity.Kind != ap.TypeAnnounce {
+		return false
+	}
+	announce, err := ap.ParseObject(activity.Payload)
+	if err != nil {
+		w.logger.Warn("deleted Group's Announce does not parse; cancelled with its Group's other work",
+			"activity", activity.ActivityID, "group_did", activity.ActorDID, "error", err)
+		return false
+	}
+	if announce.Type != ap.TypeAnnounce || announce.Actor == nil || announce.Actor.ID != community.ActorID {
+		return false
+	}
+	deleted := announce.Object
+	return deleted != nil && deleted.Type == ap.TypeDelete && deleted.Actor != nil && deleted.Actor.ID != "" &&
+		deleted.Object != nil && deleted.Object.ID == community.ActorID
+}
+
+// groupModerationDeleteWhileRemoved reports whether activity is a removed
+// Group's moderation Announce{Delete} that passes the claim-time check (docs/PROTOCOL.md "Coves instance takedowns"): the Group is removed but otherwise would federate
+// (store.FederationState.AnnouncesRemovalsOnly, the predicate the fan-out
+// reads when it announces the Delete), and the activity is the Group's
+// Announce of a moderation Delete of a subject (inner_kind
+// store.InnerKindModerationDelete). A removed Group still tells
+// its followers which subjects were taken down; every other delivery of it,
+// a restore's Undo{Delete} included, is cancelled and owed to its replay. A
+// federating Group's work is left to the normal path. The service Person's
+// Delete of a subject whose remote author deleted their account records its
+// subject (object_at_uri; a removal's names none) and is not the exception:
+// an ingest-time Delete{Person} in a removed Group records it owed, so the
+// claim-time cancel does the same. A payload that does not parse is logged
+// and is not the exception.
+func (w *Worker) groupModerationDeleteWhileRemoved(state store.FederationState, activity *store.OutboundActivity) bool {
+	community := state.Community
+	if !state.AnnouncesRemovalsOnly(w.nativeCommunityFederation) ||
+		community.ActorID == "" || activity.Kind != ap.TypeAnnounce || activity.ObjectATURI != "" ||
+		!activity.InnerKind.Valid || activity.InnerKind.String != store.InnerKindModerationDelete {
+		return false
+	}
+	announce, err := ap.ParseObject(activity.Payload)
+	if err != nil {
+		w.logger.Warn("removed Group's moderation Announce does not parse; cancelled with its Group's other work",
+			"activity", activity.ActivityID, "group_did", activity.ActorDID, "error", err)
+		return false
+	}
+	if announce.Type != ap.TypeAnnounce || announce.Actor == nil || announce.Actor.ID != community.ActorID {
+		return false
+	}
+	deleted := announce.Object
+	return deleted != nil && deleted.Type == ap.TypeDelete && deleted.Actor != nil && deleted.Actor.ID != "" &&
+		deleted.Object != nil && deleted.Object.ID != "" && deleted.Object.ID != community.ActorID
+}
+
+// isGroupFollowerInbox reports whether inbox follows the Group groupDID. With
+// no GroupFollowers configured nothing does.
+func (w *Worker) isGroupFollowerInbox(ctx context.Context, groupDID, inbox string) (bool, error) {
+	if w.groupFollowers == nil {
+		return false, nil
+	}
+	follower, err := w.groupFollowers.IsFollowerInbox(ctx, groupDID, inbox)
+	if err != nil {
+		return false, fmt.Errorf("check follower inbox of group %s: %w", groupDID, err)
+	}
+	return follower, nil
+}
+
+// cancelGroupNotFederating cancels the claimed Group delivery under its
+// fencing token, labelled group_not_federating. When it is the Group's Accept
+// of a Follow, the follower's row goes in the same transaction unless an
+// earlier Accept of it was delivered or a newer one is still pending: the
+// peer never saw this follow accepted, so the row would let the Group's later
+// work through to an inbox whose subscription is still pending there.
+//
+// The transaction first locks the hosted community's row exclusively and
+// rechecks federation from it. A Group that federates again by then (resumed,
+// perhaps with a new Follow committed since the worker's check), or a
+// delivery that by then is its deleted Group's Announce of its own
+// Delete{Group} (groupDeleteOfItself) or a removed Group's moderation
+// Announce{Delete} (groupModerationDeleteWhileRemoved), has nothing
+// cancelled or deleted: the claim is released so the delivery goes out on
+// its next claim. Otherwise the lock holds off a resume, a Follow's recheck and
+// any other cancel of the Group's deliveries until this one commits, so the
+// cleanup sees every earlier cancel and no Follow lands under it.
+func (w *Worker) cancelGroupNotFederating(ctx context.Context, delivery *store.OutboundDelivery, activity *store.OutboundActivity) error {
+	const class = store.CancelClassGroupNotFederating
+	tx, err := w.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("cancel delivery %s: begin: %w", delivery.ActivityID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var state store.FederationState
+	if w.hostedCommunities != nil {
+		state, err = w.hostedCommunities.GetFederationStateForUpdateTx(ctx, tx, activity.ActorDID)
+		if err != nil && !errors.IsNotFound(err) {
+			return fmt.Errorf("cancel delivery %s: recheck group %s federates: %w", delivery.ActivityID, activity.ActorDID, err)
+		}
+	}
+	if state.Federates(w.nativeCommunityFederation) || w.groupDeleteOfItself(state, activity) ||
+		w.groupModerationDeleteWhileRemoved(state, activity) {
+		if err := tx.Rollback(); err != nil {
+			return fmt.Errorf("cancel delivery %s: rollback: %w", delivery.ActivityID, err)
+		}
+		return w.releaseGroupFederatingAgain(ctx, delivery)
+	}
+	// The transition this Announce carried is owed to the resume replay
+	// (update_owed, delete_owed, undo_owed, an owed ban or role record),
+	// recorded before the delivery row
+	// is touched; it rolls back with a cancel that does not apply.
+	if err := store.RecordOwedFromCancelledAnnounceTx(ctx, tx, activity); err != nil {
+		return fmt.Errorf("cancel delivery %s: %w", delivery.ActivityID, err)
+	}
+	_, applied, err := w.deliveries.CancelClaimedWithClassTx(ctx, tx,
+		delivery.ActivityID, delivery.TargetInbox, class, *delivery.ClaimedUntil)
+	if err != nil {
+		return fmt.Errorf("cancel delivery %s: %w", delivery.ActivityID, err)
+	}
+	if !applied {
+		w.logger.Warn("cancel did not apply: claim lost or row terminal",
+			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "class", class)
+		return nil
+	}
+	followerRemoved := false
+	if activity.Kind == ap.TypeAccept && w.groupFollowers != nil {
+		// The payload is the Accept the ingest built; one that names no
+		// follower cannot be retried into shape, so the cancel stands and
+		// the row is left, logged.
+		follower, err := acceptedFollower(activity.Payload)
+		if err != nil {
+			w.logger.Error("cancelled Group Accept names no follower; follower row left",
+				"activity", delivery.ActivityID, "group", activity.ActorDID, "error", err)
+		} else {
+			followerRemoved, err = w.groupFollowers.DeleteUnconfirmedTx(ctx, tx, activity.ActorDID, follower)
+			if err != nil {
+				return fmt.Errorf("cancel delivery %s: %w", delivery.ActivityID, err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("cancel delivery %s: commit: %w", delivery.ActivityID, err)
+	}
+	// A cancelled Update put the subject's served object back to the
+	// version the peers hold (store.RecordOwedFromCancelledAnnounceTx).
+	if w.groupCache != nil {
+		w.groupCache.Invalidate(activity.ActorDID)
+	}
+	metricCancelled.Add(1)
+	recordGroupDelivery(delivery, deliveryOutcomeCancelled)
+	w.logger.Info("Group delivery cancelled",
+		"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "group", activity.ActorDID,
+		"class", class, "follower_removed", followerRemoved)
+	return nil
+}
+
+// releaseGroupFederatingAgain gives back the claim on a Group delivery whose
+// Group federates again by the time its cancel rechecked, attempt-neutral and
+// due now: the next claim sends it.
+func (w *Worker) releaseGroupFederatingAgain(ctx context.Context, delivery *store.OutboundDelivery) error {
+	_, applied, err := w.deliveries.ReleaseParked(ctx, delivery.ActivityID, delivery.TargetInbox,
+		"group_federating_again", "Group federates again; cancel withdrawn", 0, w.now(), *delivery.ClaimedUntil)
+	if err != nil {
+		return fmt.Errorf("release delivery %s: %w", delivery.ActivityID, err)
+	}
+	w.logger.Info("Group federates again; delivery released, not cancelled",
+		"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "applied", applied)
+	return nil
+}
+
+// acceptedFollower is the actor of the Follow a Group's Accept embeds.
+func acceptedFollower(payload []byte) (string, error) {
+	accept, err := ap.ParseObject(payload)
+	if err != nil {
+		return "", fmt.Errorf("parse Group Accept: %w", err)
+	}
+	if accept.Object == nil || accept.Object.Actor == nil || accept.Object.Actor.ID == "" {
+		return "", stderrors.New("the Group Accept embeds no Follow actor")
+	}
+	return accept.Object.Actor.ID, nil
+}
+
 // consentBlocked reports whether an outward delivery for actorDID may not go
-// out now: the actor is disabled, delivery-paused, or has a federation
-// opt-out. A missing pref MEANS default-on (not blocked). A takedown pause
-// holds the delivery (holdOnPause); every other block cancels it.
+// out now. The check is split by actor table: a persona (ap_actors) is
+// blocked when disabled, delivery-paused, or opted out of federation (a
+// missing pref MEANS default-on); a bridged actor (bridged_actors, the inner
+// author of a Group Announce of its activity) when its consent_state is
+// nobridge or deleted, or a standing account `!takedown` label is on its DID;
+// a DID in neither table is blocked. A takedown pause, or a bridged actor's
+// takedown label, holds the delivery (holdOnPause); every other block
+// cancels it.
 func (w *Worker) consentBlocked(ctx context.Context, actorDID string) (bool, error) {
 	actor, err := w.actors.GetByDID(ctx, actorDID)
 	if err != nil {
-		if errors.IsNotFound(err) {
-			return true, nil // no actor to sign as: cannot deliver
+		if !errors.IsNotFound(err) {
+			return false, fmt.Errorf("load actor %s: %w", actorDID, err)
 		}
-		return false, fmt.Errorf("load actor %s: %w", actorDID, err)
+		if w.db == nil {
+			return true, nil // no bridged actors to read: cannot deliver
+		}
+		state, err := store.ReadBridgedAuthorState(ctx, w.db, actorDID)
+		if err != nil {
+			return false, err
+		}
+		return state.Blocked(), nil
 	}
 	if !actor.Enabled || actor.DeliveryPaused {
 		return true, nil
@@ -1530,6 +2702,182 @@ func (w *Worker) consentBlocked(ctx context.Context, actorDID string) (bool, err
 		return false, fmt.Errorf("load federation pref %s: %w", actorDID, err)
 	}
 	return !pref.Enabled, nil
+}
+
+// moderatorCannotAct reports whether the moderator who acts a Group's
+// moderation Announce cannot act it now (moderationactor.Standing.CanAct,
+// the predicate the fan-out resolves actors with): no longer on the Group's
+// roster, no persona that can send (disabled, delivery-paused, takedown-
+// paused or tombstoned), or opted out of federation.
+func (w *Worker) moderatorCannotAct(ctx context.Context, groupDID, moderatorDID string) (bool, error) {
+	standing, err := moderationactor.NewStoreLookup(w.db).Standing(ctx, groupDID, moderatorDID)
+	if err != nil {
+		return false, err
+	}
+	return !standing.CanAct(), nil
+}
+
+// reassignModerationToServicePerson rebuilds the claimed moderation Announce
+// (a removal's Delete, a ban's Block or a roster Add; a restore's or an
+// unban's Undo and a roster Remove are always the service Person's) for
+// the service moderation Person in place of its moderator, who cannot act,
+// and stores it with no inner author, so this delivery and every later one
+// of the activity go out as the service Person's while each keeps its place
+// in its (Group, inbox) queue; a delivery already sent is not sent again.
+// The stored payload is rewritten once (the one exception to outbound
+// payloads never changing): GET /ap/activity serves the service Person's
+// version from then on. The rebuild is deterministic, so a concurrent claim
+// of another inbox that rebuilt first is the same activity. With no service
+// Person to act (its name taken), the delivery is cancelled and its removal
+// recorded owed (cancelModerationActorAbsent), and nil is returned.
+func (w *Worker) reassignModerationToServicePerson(ctx context.Context, delivery *store.OutboundDelivery,
+	activity *store.OutboundActivity) (*store.OutboundActivity, error) {
+	serviceActorID, err := w.serviceModerationActorID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if serviceActorID == "" {
+		return nil, w.cancelModerationActorAbsent(ctx, delivery, activity)
+	}
+	return w.reassignModerationTo(ctx, delivery, activity, serviceActorID)
+}
+
+// serviceModerationActorID is the service moderation Person's actor id, ""
+// when it is absent.
+func (w *Worker) serviceModerationActorID(ctx context.Context) (string, error) {
+	service, err := w.actors.GetByDID(ctx, store.ModerationPersonDID)
+	switch {
+	case err == nil:
+		return service.ActorID, nil
+	case errors.IsNotFound(err):
+		return "", nil
+	default:
+		return "", fmt.Errorf("read the service moderation Person: %w", err)
+	}
+}
+
+// reassignModerationTo rewrites the moderation activity for serviceActorID
+// (store.ReassignModerationActivityTx) and returns it as rewritten.
+func (w *Worker) reassignModerationTo(ctx context.Context, delivery *store.OutboundDelivery,
+	activity *store.OutboundActivity, serviceActorID string) (*store.OutboundActivity, error) {
+	payload, err := GroupModerationAnnounceAs(activity.Payload, serviceActorID)
+	if err != nil {
+		return nil, fmt.Errorf("rebuild moderation activity %s for the service Person: %w", delivery.ActivityID, err)
+	}
+	tx, err := w.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin reassigning moderation activity %s: %w", delivery.ActivityID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	reassigned, err := store.ReassignModerationActivityTx(ctx, tx, activity.ActivityID, activity.AuthorDID(), payload)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit reassigning moderation activity %s: %w", delivery.ActivityID, err)
+	}
+	if reassigned {
+		w.logger.Info("moderation activity reassigned to the service Person: its moderator cannot act",
+			"activity", activity.ActivityID, "kind", activity.AuthorKind())
+	}
+	rebuilt := *activity
+	rebuilt.Payload = payload
+	rebuilt.InnerAuthorDID = sql.NullString{}
+	return &rebuilt, nil
+}
+
+// cancelModerationActorAbsent cancels a claimed moderation delivery that
+// nobody can act (its moderator cannot, and the service Person is absent)
+// and, in the same transaction, records the subject's removal partly
+// announced (store.RecordOwedFromCancelledAnnounceTx), so the Group's retry
+// pass (fanout.Service.RetryOwed) sends the removal state again once
+// someone can act it; a ban's Block or a roster Add records its ban or role
+// record owed, so the reconciler's retry pass sends the record's state once
+// the service Person is back (hostedcommunities RetryOwedModeration).
+// Lock order: the Group's hosted_communities row, the
+// subject's state row, then the delivery row.
+func (w *Worker) cancelModerationActorAbsent(ctx context.Context, delivery *store.OutboundDelivery,
+	activity *store.OutboundActivity) error {
+	const class = store.CancelClassModerationActorAbsent
+	tx, err := w.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("cancel delivery %s: begin: %w", delivery.ActivityID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if w.hostedCommunities != nil {
+		if _, err := w.hostedCommunities.GetFederationStateForUpdateTx(ctx, tx, activity.ActorDID); err != nil &&
+			!errors.IsNotFound(err) {
+			return fmt.Errorf("cancel delivery %s: lock group %s: %w", delivery.ActivityID, activity.ActorDID, err)
+		}
+	}
+	if err := store.RecordOwedFromCancelledAnnounceTx(ctx, tx, activity); err != nil {
+		return fmt.Errorf("cancel delivery %s: %w", delivery.ActivityID, err)
+	}
+	_, applied, err := w.deliveries.CancelClaimedWithClassTx(ctx, tx,
+		delivery.ActivityID, delivery.TargetInbox, class, *delivery.ClaimedUntil)
+	if err != nil {
+		return fmt.Errorf("cancel delivery %s: %w", delivery.ActivityID, err)
+	}
+	if !applied {
+		w.logger.Warn("cancel did not apply: claim lost or row terminal",
+			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "class", class)
+		return nil
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("cancel delivery %s: commit: %w", delivery.ActivityID, err)
+	}
+	metricCancelled.Add(1)
+	recordGroupDelivery(delivery, deliveryOutcomeCancelled)
+	w.logger.Error("moderation delivery cancelled and recorded owed: its moderator cannot act and the service moderation Person is absent",
+		"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "group", activity.ActorDID, "class", class)
+	return nil
+}
+
+// blockEnded reports whether the Block a Group's Announce payload embeds
+// has an endTime that is not after now. A Block with no endTime (a
+// permanent ban) or one that does not decode has not ended.
+func blockEnded(payload []byte, now time.Time) bool {
+	var announce struct {
+		Object struct {
+			EndTime string `json:"endTime"`
+		} `json:"object"`
+	}
+	if err := json.Unmarshal(payload, &announce); err != nil || announce.Object.EndTime == "" {
+		return false
+	}
+	endTime, err := time.Parse(time.RFC3339Nano, announce.Object.EndTime)
+	return err == nil && !endTime.After(now)
+}
+
+// cancelEndedBlock cancels a claimed Announce of a ban's Block whose
+// endTime has passed (store.CancelClassBlockEnded): PieFed's ban_user
+// stores a ban with a past endTime as permanent, and a peer that has the
+// Block expired it at its endTime, so nothing is owed.
+func (w *Worker) cancelEndedBlock(ctx context.Context, delivery *store.OutboundDelivery, activity *store.OutboundActivity) error {
+	const class = store.CancelClassBlockEnded
+	tx, err := w.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("cancel delivery %s: begin: %w", delivery.ActivityID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, applied, err := w.deliveries.CancelClaimedWithClassTx(ctx, tx,
+		delivery.ActivityID, delivery.TargetInbox, class, *delivery.ClaimedUntil)
+	if err != nil {
+		return fmt.Errorf("cancel delivery %s: %w", delivery.ActivityID, err)
+	}
+	if !applied {
+		w.logger.Warn("cancel did not apply: claim lost or row terminal",
+			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "class", class)
+		return nil
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("cancel delivery %s: commit: %w", delivery.ActivityID, err)
+	}
+	metricCancelled.Add(1)
+	recordGroupDelivery(delivery, deliveryOutcomeCancelled)
+	w.logger.Info("ban Block delivery cancelled: its endTime has passed",
+		"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "group", activity.ActorDID, "class", class)
+	return nil
 }
 
 // backoff is the retry delay for a given attempt count: backoffBase doubled per
@@ -1554,6 +2902,10 @@ func (w *Worker) backoff(attempts int) time.Duration {
 // an activity this worker would still deliver could be cancelled out from under
 // it — or the reverse.
 func isRetraction(kind string) bool { return slices.Contains(store.RetractionKinds, kind) }
+
+// isModeration reports whether kind is a moderation Announce's inner kind
+// (store.ModerationInnerKinds).
+func isModeration(kind string) bool { return slices.Contains(store.ModerationInnerKinds, kind) }
 
 // dedupeVerdict is what a peer's activity-dedupe answer means for a delivery.
 type dedupeVerdict int
@@ -1595,7 +2947,9 @@ var lemmyDedupeBodies = []map[string]string{
 // id BEFORE it processes the activity (lemmy crates/apub/src/lib.rs:206-214,
 // lemmy-1.0 crates/apub/apub/src/http/mod.rs:64-96), so the answer proves only
 // that some earlier POST reached that point, and the history decides what it
-// means: a recorded rejection outranks an unanswered POST.
+// means: a recorded rejection outranks an unanswered POST. Short of a
+// recorded rejection, a Group delivery's dedupe answer is delivered
+// (docs/PROTOCOL.md "Group delivery retry, outage and settle": a dedupe answer is an accepted delivery).
 func dedupeVerdictFor(he ap.HTTPError, delivery *store.OutboundDelivery) dedupeVerdict {
 	if he.StatusCode != http.StatusBadRequest || !isLemmyDedupeBody(he.Body) {
 		return dedupeNone
@@ -1603,6 +2957,8 @@ func dedupeVerdictFor(he ap.HTTPError, delivery *store.OutboundDelivery) dedupeV
 	switch {
 	case delivery.RejectedStatusCode != nil:
 		return dedupeAfterRejection
+	case isGroupDelivery(delivery):
+		return dedupeDelivered
 	case delivery.UnansweredPosts > 0:
 		return dedupeDelivered
 	default:
@@ -1708,6 +3064,39 @@ func objectATURIFromPayload(payload []byte) string {
 // isVote reports whether activity is a Like or Dislike.
 func isVote(activity *store.OutboundActivity) bool {
 	return activity.Kind == "Like" || activity.Kind == "Dislike"
+}
+
+// isGroupVote reports whether a Group delivery is the Group's Announce of a
+// Like or Dislike. Lemmy verifies the inner activity of an Announce and
+// answers its refusal to the Announce.
+func isGroupVote(delivery *store.OutboundDelivery, activity *store.OutboundActivity) bool {
+	return isGroupDelivery(delivery) && activity.Kind == ap.TypeAnnounce &&
+		(activity.InnerKind.String == ap.TypeLike || activity.InnerKind.String == ap.TypeDislike)
+}
+
+// isGroupVoteUndo reports whether a Group delivery is the Group's Announce
+// of a vote's Undo: the Undo embeds the Like or Dislike, or, re-announced
+// from a remote voter, may name it by id.
+func isGroupVoteUndo(delivery *store.OutboundDelivery, activity *store.OutboundActivity) bool {
+	if !isGroupDelivery(delivery) || activity.Kind != ap.TypeAnnounce || activity.InnerKind.String != ap.TypeUndo {
+		return false
+	}
+	var announce struct {
+		Object struct {
+			Object json.RawMessage `json:"object"`
+		} `json:"object"`
+	}
+	if err := json.Unmarshal(activity.Payload, &announce); err != nil {
+		return false
+	}
+	var undone struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(announce.Object.Object, &undone); err != nil {
+		var id string
+		return json.Unmarshal(announce.Object.Object, &id) == nil && id != ""
+	}
+	return undone.Type == ap.TypeLike || undone.Type == ap.TypeDislike
 }
 
 // isVoteUndo reports whether the activity is an Undo of a Like or Dislike.

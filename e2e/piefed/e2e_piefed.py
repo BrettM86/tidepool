@@ -12,7 +12,8 @@ they name pylova.
                                             exists
     python /app/e2e_piefed.py site          the site settings the suite needs:
                                             NSFW and downvotes enabled, NSFW
-                                            shown to the admin
+                                            shown to the admin, incoming
+                                            activities' JSON logged
     python /app/e2e_piefed.py user NAME PASSWORD
                                             create a verified local user
                                             (the /api/alpha register route is
@@ -42,6 +43,11 @@ they name pylova.
                                             print as JSON a remote account's
                                             post_count and
                                             created_very_recently()
+    python /app/e2e_piefed.py follow-state USER_NAME COMMUNITY_ID
+                                            print as JSON the id of the local
+                                            user's Follow of a remote
+                                            community and whether PieFed
+                                            processed an Accept of it
     python /app/e2e_piefed.py remote-identity PROFILE_ID
                                             print as JSON a remote account's
                                             user_name and ap_id
@@ -141,11 +147,15 @@ def setup_site() -> int:
     downvotes on (piefed app/models.py:3880, checked by can_downvote,
     app/utils.py:2034): PUT /api/alpha/site is a stub (piefed
     app/api/alpha/routes.py:1721). The admin sees NSFW posts (hide_nsfw 0),
-    as the Lemmy lanes register users with show_nsfw."""
+    as the Lemmy lanes register users with show_nsfw. Incoming activities'
+    JSON is logged (Site.log_activitypub_json, piefed app/models.py:3900,
+    read per inbox request at app/activitypub/routes.py:616-617), so
+    follow-state can tie an Accept to the Follow it embeds."""
     with app.app_context():
         site = db.session.get(Site, 1)
         site.enable_nsfw = True
         site.enable_downvotes = True
+        site.log_activitypub_json = True
         admin = User.query.filter_by(user_name=ADMIN_USER_NAME, instance_id=1).one()
         admin.hide_nsfw = 0
         db.session.commit()
@@ -314,6 +324,42 @@ def remote_user(profile_id: str) -> int:
         return 0
 
 
+def follow_state(user_name: str, community_id: str) -> int:
+    """Whether the remote community accepted USER_NAME's Follow. PieFed
+    records no pending state a client can read: POST /api/alpha/community/follow
+    adds the CommunityMember row as it sends the Follow (piefed
+    app/shared/community.py:32-48), so the API's subscribed is "Subscribed"
+    either way. What does change is the inbox log: an Accept whose embedded
+    Follow matches the user's CommunityJoinRequest is logged as an incoming
+    Accept with result success (piefed app/activitypub/routes.py:1052-1094).
+    The Follow's id is SERVER_URL/activities/follow/<join request uuid>
+    (piefed app/shared/tasks/follows.py:74-89), and the Accept's logged JSON
+    carries it (Site.log_activitypub_json, set by `site`). state is
+    "accepted" when such a row exists, "pending" when only the join request
+    does, "not-followed" when the user sent no Follow."""
+    from app.models import CommunityJoinRequest
+    with app.app_context():
+        user = User.query.filter_by(user_name=user_name, instance_id=1).first()
+        if user is None:
+            print(f"no local user {user_name}", file=sys.stderr)
+            return 1
+        join_request = (CommunityJoinRequest.query
+                        .filter_by(user_id=user.id, community_id=int(community_id))
+                        .first())
+        if join_request is None:
+            print(json.dumps({"follow_id": "", "state": "not-followed"}))
+            return 0
+        follow_id = f"{app.config['SERVER_URL']}/activities/follow/{join_request.uuid}"
+        accepted = (ActivityPubLog.query
+                    .filter(ActivityPubLog.direction == "in",
+                            ActivityPubLog.activity_type == "Accept",
+                            ActivityPubLog.result == "success",
+                            ActivityPubLog.activity_json.contains(json.dumps(follow_id), autoescape=True))
+                    .first())
+        print(json.dumps({"follow_id": follow_id, "state": "accepted" if accepted else "pending"}))
+        return 0
+
+
 def remote_identity(profile_id: str) -> int:
     """A remote account's user_name (its preferredUsername) and ap_id, which
     the peer builds from the actor id's last path segment and host (pylova
@@ -409,6 +455,7 @@ if __name__ == "__main__":
         "activity-log": (activity_log, 1),
         "remote-user": (remote_user, 1),
         "remote-identity": (remote_identity, 1),
+        "follow-state": (follow_state, 2),
         "post-vote": (post_vote, 2),
         "post-score": (post_score, 1),
         "mod-remove-post": (mod_remove_post_web_form, 2),

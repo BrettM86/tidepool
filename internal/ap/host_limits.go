@@ -1,9 +1,11 @@
 package ap
 
 import (
+	"context"
 	"math"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/time/rate"
 )
@@ -68,6 +70,61 @@ func (h *HostLimits) limiterFor(host string) *rate.Limiter {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.limiters[host]
+}
+
+// RequestsPerSecond returns host's override rate, or false when the host has
+// none. A nil registry has no overrides.
+func (h *HostLimits) RequestsPerSecond(host string) (float64, bool) {
+	limiter := h.limiterFor(normalizeLimiterHost(host))
+	if limiter == nil {
+		return 0, false
+	}
+	return float64(limiter.Limit()), true
+}
+
+// TokenDelay returns how long from now until host's override bucket holds a
+// token, counting tokens other clients have spent or reserved, without
+// taking one. It is zero for a host with no override or a token at hand.
+func (h *HostLimits) TokenDelay(host string, now time.Time) time.Duration {
+	limiter := h.limiterFor(normalizeLimiterHost(host))
+	if limiter == nil {
+		return 0
+	}
+	tokens := limiter.TokensAt(now)
+	if tokens >= 1 {
+		return 0
+	}
+	return time.Duration((1 - tokens) / float64(limiter.Limit()) * float64(time.Second))
+}
+
+// ReserveToken takes a place in host's override bucket queue: it reserves
+// one token and returns when it may be spent. A request sent with that token
+// carries WithReservedHostToken so it does not wait on the bucket again. It
+// reports false for a host with no override.
+func (h *HostLimits) ReserveToken(host string, now time.Time) (time.Time, bool) {
+	limiter := h.limiterFor(normalizeLimiterHost(host))
+	if limiter == nil {
+		return time.Time{}, false
+	}
+	reservation := limiter.ReserveN(now, 1)
+	if !reservation.OK() {
+		return time.Time{}, false
+	}
+	return now.Add(reservation.DelayFrom(now)), true
+}
+
+type reservedHostTokenKey struct{}
+
+// WithReservedHostToken marks a request as already holding a token reserved
+// from its host's override bucket (HostLimits.ReserveToken), so the client
+// does not wait on that bucket for it.
+func WithReservedHostToken(ctx context.Context) context.Context {
+	return context.WithValue(ctx, reservedHostTokenKey{}, true)
+}
+
+func hasReservedHostToken(ctx context.Context) bool {
+	reserved, _ := ctx.Value(reservedHostTokenKey{}).(bool)
+	return reserved
 }
 
 // normalizeLimiterHost lowercases host and strips a trailing dot so every

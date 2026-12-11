@@ -41,8 +41,8 @@ func TestComposeHTTPSBridge_TLSFrontAndTrustWiring(t *testing.T) {
 
 	t.Run("tidepool-tls shares handle-tls's CA", func(t *testing.T) {
 		front := service(t, "tidepool-tls")
-		if !slices.Equal(front.Profiles, []string{"https"}) {
-			t.Errorf("tidepool-tls profiles = %v, want [https]", front.Profiles)
+		if !slices.Equal(front.Profiles, []string{"https", "piefed"}) {
+			t.Errorf("tidepool-tls profiles = %v, want [https piefed] (the piefed lane needs the TLS front: PieFed resolves WebFinger over https only)", front.Profiles)
 		}
 		if front.NetworkMode != "service:tidepool" {
 			t.Errorf("tidepool-tls network_mode = %q, want service:tidepool (it must listen on :443 in the bridge's namespace)", front.NetworkMode)

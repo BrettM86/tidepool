@@ -195,37 +195,100 @@ func (r *postgresBridgedActors) SetConsentState(ctx context.Context, apActorID s
 		return errors.NewValidationError("consent_state", fmt.Sprintf("unknown state %q", state))
 	}
 
-	// Deleted is terminal: the update's WHERE refuses to move an actor out
-	// of it (setting deleted on an already-deleted actor stays an
-	// idempotent no-op success). One statement reads the current state and
-	// attempts the update atomically, so "not found" and "terminal state"
-	// are distinguished without a racy follow-up query.
-	query := `
-		WITH current AS (
-			SELECT consent_state FROM bridged_actors WHERE ap_actor_id = $1
-		), attempted AS (
-			UPDATE bridged_actors
-			SET consent_state = $2
-			WHERE ap_actor_id = $1 AND (consent_state <> 'deleted' OR $2 = 'deleted')
-			RETURNING 1
-		)
-		SELECT (SELECT consent_state FROM current),
-		       EXISTS (SELECT 1 FROM attempted)`
-
-	var currentState sql.NullString
-	var updated bool
-	err := r.db.QueryRowContext(ctx, query, apActorID, string(state)).Scan(&currentState, &updated)
+	// Deleted is terminal: moving an actor out of it is refused (setting
+	// deleted on an already-deleted actor stays an idempotent no-op
+	// success). The row is locked and read first, so "not found" and
+	// "terminal state" are told apart without a racy follow-up query.
+	//
+	// Withdrawing consent (ok to nobridge) or deleting the actor also ends
+	// its follows of hosted Groups in the same transaction, as
+	// GroupFollowers.Delete does: a row holding a subscription record is left
+	// removing, any other row is deleted. Lock order: the account lock,
+	// the bridged_actors row, then group_followers rows. Across the
+	// codebase the order is: the global repo commit lock, the account lock,
+	// then the bridged_actors row (a direct Create takes the first two, a
+	// handle rename the first and the last).
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("set consent_state for %q: begin: %w", apActorID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	// The account lock first (the direct Create's commit order: account
+	// lock, then reads of this row): a flip waits for a Create that read the
+	// old state, so a scrub run after the flip sees its record, and a Create
+	// after the flip reads the new state (refuseDeletedAuthorTx).
+	var did string
+	err = tx.QueryRowContext(ctx, `SELECT did FROM bridged_actors WHERE ap_actor_id = $1`, apActorID).Scan(&did)
+	if stderrors.Is(err, sql.ErrNoRows) {
+		return errors.NewNotFoundError("bridged_actor", apActorID)
+	}
 	if err != nil {
 		return fmt.Errorf("set consent_state for %q: %w", apActorID, err)
 	}
-	if !currentState.Valid {
+	if err := LockAccountTx(ctx, tx, did); err != nil {
+		return fmt.Errorf("set consent_state for %q: %w", apActorID, err)
+	}
+	var current ConsentState
+	err = tx.QueryRowContext(ctx,
+		`SELECT consent_state FROM bridged_actors WHERE ap_actor_id = $1 FOR UPDATE`, apActorID).Scan(&current)
+	if stderrors.Is(err, sql.ErrNoRows) {
 		return errors.NewNotFoundError("bridged_actor", apActorID)
 	}
-	if !updated {
+	if err != nil {
+		return fmt.Errorf("set consent_state for %q: %w", apActorID, err)
+	}
+	if current == ConsentStateDeleted && state != ConsentStateDeleted {
 		return errors.NewValidationError("consent_state",
-			fmt.Sprintf("cannot transition out of terminal state %q", currentState.String))
+			fmt.Sprintf("cannot transition out of terminal state %q", current))
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE bridged_actors SET consent_state = $2 WHERE ap_actor_id = $1`, apActorID, string(state)); err != nil {
+		return fmt.Errorf("set consent_state for %q: %w", apActorID, err)
+	}
+	endsFollows := (state == ConsentStateDeleted && current != ConsentStateDeleted) ||
+		(state == ConsentStateNoBridge && current == ConsentStateOK)
+	if endsFollows {
+		if _, err := endGroupFollows(ctx, tx, `gf.follower_actor_id = $1`, apActorID); err != nil {
+			return fmt.Errorf("set consent_state for %q: end group follows: %w", apActorID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("set consent_state for %q: commit: %w", apActorID, err)
 	}
 	return nil
+}
+
+func (r *postgresBridgedActors) ConsentStateUnderAccountLock(ctx context.Context, apActorID string) (ConsentState, error) {
+	// Lock order as SetConsentState: the account lock, then the row.
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("read consent_state for %q: begin: %w", apActorID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var did string
+	err = tx.QueryRowContext(ctx, `SELECT did FROM bridged_actors WHERE ap_actor_id = $1`, apActorID).Scan(&did)
+	if stderrors.Is(err, sql.ErrNoRows) {
+		return "", errors.NewNotFoundError("bridged_actor", apActorID)
+	}
+	if err != nil {
+		return "", fmt.Errorf("read consent_state for %q: %w", apActorID, err)
+	}
+	if err := LockAccountTx(ctx, tx, did); err != nil {
+		return "", fmt.Errorf("read consent_state for %q: %w", apActorID, err)
+	}
+	var state ConsentState
+	err = tx.QueryRowContext(ctx,
+		`SELECT consent_state FROM bridged_actors WHERE ap_actor_id = $1 FOR SHARE`, apActorID).Scan(&state)
+	if stderrors.Is(err, sql.ErrNoRows) {
+		return "", errors.NewNotFoundError("bridged_actor", apActorID)
+	}
+	if err != nil {
+		return "", fmt.Errorf("read consent_state for %q: %w", apActorID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("read consent_state for %q: commit: %w", apActorID, err)
+	}
+	return state, nil
 }
 
 func (r *postgresBridgedActors) MarkProfileSynced(ctx context.Context, apActorID string, syncedAt time.Time, preferredUsername string) error {
@@ -268,13 +331,19 @@ func (r *postgresBridgedActors) SetPreferredUsernameByDID(ctx context.Context, d
 
 // DeleteActorRow runs onDelete only when a row was deleted, in the delete's
 // transaction, so the row, its cascaded handle claim and whatever onDelete
-// writes commit or roll back together.
-func (r *postgresBridgedActors) DeleteActorRow(ctx context.Context, apActorID, did string, onDelete func(context.Context, *sql.Tx) error) error {
+// writes commit or roll back together. lockCommits runs first, before the
+// row is deleted (see FinalizeHandleRename).
+func (r *postgresBridgedActors) DeleteActorRow(ctx context.Context, apActorID, did string, lockCommits, onDelete func(context.Context, *sql.Tx) error) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("delete bridged actor row for %q: begin transaction: %w", apActorID, err)
 	}
 	defer tx.Rollback()
+	if lockCommits != nil {
+		if err := lockCommits(ctx, tx); err != nil {
+			return fmt.Errorf("delete bridged actor row for %q: lock commits: %w", apActorID, err)
+		}
+	}
 
 	query := `DELETE FROM bridged_actors WHERE ap_actor_id = $1 AND did = $2`
 	result, err := tx.ExecContext(ctx, query, apActorID, did)
@@ -639,12 +708,17 @@ func (r *postgresBridgedActors) RecordHandleMigrationError(ctx context.Context, 
 	return nil
 }
 
-func (r *postgresBridgedActors) FinalizeHandleRename(ctx context.Context, did, expectedPending string, onFinalize func(ctx context.Context, tx *sql.Tx, renamed *BridgedActor) error) (*BridgedActor, error) {
+func (r *postgresBridgedActors) FinalizeHandleRename(ctx context.Context, did, expectedPending string, lockCommits func(ctx context.Context, tx *sql.Tx) error, onFinalize func(ctx context.Context, tx *sql.Tx, renamed *BridgedActor) error) (*BridgedActor, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("finalize handle rename for %s: begin transaction: %w", did, err)
 	}
 	defer tx.Rollback()
+	if lockCommits != nil {
+		if err := lockCommits(ctx, tx); err != nil {
+			return nil, fmt.Errorf("finalize handle rename for %s: lock commits: %w", did, err)
+		}
+	}
 
 	var actorID int64
 	var consentState ConsentState
@@ -816,12 +890,17 @@ func (r *postgresBridgedActors) MarkPendingRevertSubmitted(ctx context.Context, 
 	return nil
 }
 
-func (r *postgresBridgedActors) AbandonPendingHandle(ctx context.Context, did, expectedPending string, onPLCReverted func(ctx context.Context, tx *sql.Tx, actor *BridgedActor) error) (*BridgedActor, error) {
+func (r *postgresBridgedActors) AbandonPendingHandle(ctx context.Context, did, expectedPending string, lockCommits func(ctx context.Context, tx *sql.Tx) error, onPLCReverted func(ctx context.Context, tx *sql.Tx, actor *BridgedActor) error) (*BridgedActor, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("abandon pending handle for %s: begin transaction: %w", did, err)
 	}
 	defer tx.Rollback()
+	if lockCommits != nil {
+		if err := lockCommits(ctx, tx); err != nil {
+			return nil, fmt.Errorf("abandon pending handle for %s: lock commits: %w", did, err)
+		}
+	}
 
 	var actorID int64
 	var consentState ConsentState
@@ -861,4 +940,40 @@ func (r *postgresBridgedActors) AbandonPendingHandle(ctx context.Context, did, e
 		return nil, fmt.Errorf("abandon pending handle for %s: commit: %w", did, err)
 	}
 	return updated, nil
+}
+
+// BridgedAuthorState is what the outbound worker checks of a bridged actor
+// that is the inner author of a Group Announce of its activity.
+type BridgedAuthorState struct {
+	// Found is false when no bridged actor has the DID.
+	Found bool
+	// ConsentWithdrawn: the actor opted out (nobridge) or was deleted
+	// upstream; its outward work is cancelled.
+	ConsentWithdrawn bool
+	// TakenDown: a standing account `!takedown` label is on the bare DID;
+	// its outward work is held until the label is negated or lapses.
+	TakenDown bool
+}
+
+// Blocked reports whether the actor's outward work may not go out now.
+func (s BridgedAuthorState) Blocked() bool { return !s.Found || s.ConsentWithdrawn || s.TakenDown }
+
+// ReadBridgedAuthorState reads did's BridgedAuthorState through q (a *sql.DB
+// or *sql.Tx), the label's exp against the database clock at this statement
+// (clock_timestamp(), not the transaction's start): a lapse that commits
+// while the caller's transaction is open must not read as standing, or the
+// caller would hold a delivery that lapse never releases.
+func ReadBridgedAuthorState(ctx context.Context, q queryRower, did string) (BridgedAuthorState, error) {
+	var state ConsentState
+	var takenDown bool
+	err := q.QueryRowContext(ctx, `
+		SELECT consent_state, `+standingAccountTakedownSQL("$1", "clock_timestamp()")+`
+		FROM bridged_actors WHERE did = $1`, did).Scan(&state, &takenDown)
+	if stderrors.Is(err, sql.ErrNoRows) {
+		return BridgedAuthorState{}, nil
+	}
+	if err != nil {
+		return BridgedAuthorState{}, fmt.Errorf("read bridged author state of %q: %w", did, err)
+	}
+	return BridgedAuthorState{Found: true, ConsentWithdrawn: state != ConsentStateOK, TakenDown: takenDown}, nil
 }

@@ -198,7 +198,14 @@ func takedownPauseSourceCondition(column string) string {
 // aliased alias stands: it is not a negation and its exp, if any, is still
 // ahead of the database clock. It applies to the latest row of a (uri, val).
 func StandingLabelCondition(alias string) string {
-	return `(NOT ` + alias + `.neg AND (` + alias + `.exp IS NULL OR ` + alias + `.exp::timestamptz > now()))`
+	return standingLabelConditionAt(alias, "now()")
+}
+
+// standingLabelConditionAt is StandingLabelCondition with exp weighed against
+// the SQL expression at (a query parameter, or now()) instead of the database
+// clock.
+func standingLabelConditionAt(alias, at string) string {
+	return `(NOT ` + alias + `.neg AND (` + alias + `.exp IS NULL OR ` + alias + `.exp::timestamptz > ` + at + `))`
 }
 
 func checkPauseSource(tx *sql.Tx, src PauseSource) error {

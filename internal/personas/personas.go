@@ -19,6 +19,7 @@ import (
 
 	"tidepool/internal/ap"
 	"tidepool/internal/errors"
+	"tidepool/internal/groupcache"
 	"tidepool/internal/identity"
 	"tidepool/internal/store"
 )
@@ -71,6 +72,13 @@ type Options struct {
 	// outbound Translator uses, so a re-fetched object matches the delivered
 	// one. Empty renders placements as their covered text.
 	MediaBaseURL string
+	// NativeCommunityFederation is NATIVE_COMMUNITY_FEDERATION_ENABLED, the
+	// global switch for native community federation. Off, the service
+	// moderation Person is never minted.
+	NativeCommunityFederation bool
+	// GroupCache caches served Group documents and collections by Group DID.
+	// Nil serves every request from the store.
+	GroupCache *groupcache.Cache
 }
 
 // Service mints and serves Coves user actors.
@@ -97,9 +105,20 @@ type Service struct {
 	// outboundTakedowns answers whether a native object is taken down, which
 	// GET /ap/object serves as a Tombstone.
 	outboundTakedowns store.OutboundTakedowns
+	// hostedCommunities backs Group serving: the federating predicate, the
+	// community profile and the roster.
+	hostedCommunities store.HostedCommunities
+	// announceStates backs the Group outbox: each announced subject's
+	// Announce{Create}.
+	announceStates *store.AnnounceStates
+	// groupCache is Options.GroupCache; nil serves every Group request from
+	// the store.
+	groupCache *groupcache.Cache
 	// mediaBaseURL is Options.MediaBaseURL.
 	mediaBaseURL string
-	logger       *slog.Logger
+	// nativeCommunityFederation is Options.NativeCommunityFederation.
+	nativeCommunityFederation bool
+	logger                    *slog.Logger
 }
 
 // New builds a Service. The origin is canonicalized once here — config
@@ -143,9 +162,26 @@ func New(opts Options) (*Service, error) {
 		outboundObjects:    store.NewOutboundObjects(opts.DB),
 		outboundActivities: store.NewOutboundActivities(opts.DB),
 		outboundTakedowns:  store.NewOutboundTakedowns(opts.DB),
+		hostedCommunities:  store.NewHostedCommunities(opts.DB),
+		announceStates:     store.NewAnnounceStates(opts.DB),
+		groupCache:         opts.GroupCache,
 		mediaBaseURL:       opts.MediaBaseURL,
 		logger:             logger,
+
+		nativeCommunityFederation: opts.NativeCommunityFederation,
 	}, nil
+}
+
+// GroupCache returns Options.GroupCache, which the writers that change what a
+// Group serves invalidate; nil when the service caches nothing.
+func (s *Service) GroupCache() *groupcache.Cache {
+	return s.groupCache
+}
+
+// UserOrigin returns the canonical origin the personas' and Groups' actors
+// live under.
+func (s *Service) UserOrigin() string {
+	return s.userOrigin
 }
 
 // CreateActorForDID get-or-creates the AP Person actor for a Coves DID:
@@ -181,27 +217,9 @@ func (s *Service) CreateActorForDID(ctx context.Context, did, handle string) (*s
 	// here reads the appview or the PDS: the profile columns start empty
 	// and task 14's sync fills them, so a federating interaction never
 	// waits on a third party to get an identity.
-	key, err := ap.GenerateRSAKey()
+	actor, err := s.newPersonRecord(did)
 	if err != nil {
-		return nil, fmt.Errorf("personas: generate AP key for %s: %w", did, err)
-	}
-	sealed, err := s.custodian.EncryptActorRSAKey(did, key)
-	if err != nil {
-		return nil, fmt.Errorf("personas: seal AP key for %s: %w", did, err)
-	}
-	publicPEM, err := ap.EncodePublicKeyPEM(&key.PublicKey)
-	if err != nil {
-		return nil, fmt.Errorf("personas: encode public key for %s: %w", did, err)
-	}
-
-	actor := store.APActor{
-		DID:              did,
-		Kind:             store.ActorTypePerson,
-		ActorID:          s.userOrigin + "/ap/actor/" + did,
-		NormalizedOrigin: s.userHost,
-		RSAKeySealed:     sealed,
-		RSAKeyVersion:    currentRSAKeyVersion,
-		PublicKeyPEM:     string(publicPEM),
+		return nil, err
 	}
 
 	// The collision search is driven by the INSERT's unique violation, not
@@ -236,6 +254,33 @@ func (s *Service) CreateActorForDID(ctx context.Context, did, handle string) (*s
 	s.logger.Error("local part namespace exhausted: no free suffix left for a derived name",
 		"local_part", base, "attempts", maxLocalPartAttempts, "did", did)
 	return nil, fmt.Errorf("%w: %q after %d attempts", ErrLocalPartExhausted, base, maxLocalPartAttempts)
+}
+
+// newPersonRecord builds an unsaved Person row for did on the user origin: a
+// fresh RSA key sealed by the custodian with the DID as AAD, its public PEM,
+// and the actor id. The caller sets the local part and inserts it.
+func (s *Service) newPersonRecord(did string) (store.APActor, error) {
+	key, err := ap.GenerateRSAKey()
+	if err != nil {
+		return store.APActor{}, fmt.Errorf("personas: generate AP key for %s: %w", did, err)
+	}
+	sealed, err := s.custodian.EncryptActorRSAKey(did, key)
+	if err != nil {
+		return store.APActor{}, fmt.Errorf("personas: seal AP key for %s: %w", did, err)
+	}
+	publicPEM, err := ap.EncodePublicKeyPEM(&key.PublicKey)
+	if err != nil {
+		return store.APActor{}, fmt.Errorf("personas: encode public key for %s: %w", did, err)
+	}
+	return store.APActor{
+		DID:              did,
+		Kind:             store.ActorTypePerson,
+		ActorID:          s.userOrigin + "/ap/actor/" + did,
+		NormalizedOrigin: s.userHost,
+		RSAKeySealed:     sealed,
+		RSAKeyVersion:    currentRSAKeyVersion,
+		PublicKeyPEM:     string(publicPEM),
+	}, nil
 }
 
 // validateActorDID gates the OTHER frozen identity input. DeriveLocalPart runs
@@ -306,4 +351,92 @@ func (s *Service) actorSigner(ctx context.Context, did string) (*ap.Signer, erro
 		return nil, fmt.Errorf("personas: unseal AP key for %s: %w", did, err)
 	}
 	return ap.NewSigner(actor.ActorID+"#main-key", key), nil
+}
+
+// ModerationPersonDID keys the service moderation Person. It is valid DID
+// syntax under a method atproto never issues, so no Coves user can hold it,
+// and it has no '/' or '%', so /ap/actor/<did> serves it.
+const ModerationPersonDID = store.ModerationPersonDID
+
+// ServiceModeratorActorID is the actor id of the service moderation Person
+// (Q1): the moderator every Group lists, the actor of the Group's own Update
+// and Delete, and of every removal or restore no roster persona acts. It is
+// "" when the Person is absent (its name is taken; see
+// ErrModerationNameTaken): the caller then sends nothing and says so.
+func ServiceModeratorActorID(ctx context.Context, actors interface {
+	GetByDID(ctx context.Context, did string) (*store.APActor, error)
+}) (string, error) {
+	service, err := actors.GetByDID(ctx, ModerationPersonDID)
+	if errors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("personas: read the service moderation Person: %w", err)
+	}
+	return service.ActorID, nil
+}
+
+// ModerationLocalPart is the service moderation Person's name on the user
+// origin: @moderation@<user origin host>.
+const ModerationLocalPart = "moderation"
+
+// ErrModerationNameTaken reports that a Person other than the service
+// moderation Person already holds the name moderation on the user origin. That
+// persona is never reused or touched: an operator has to resolve the clash.
+var ErrModerationNameTaken = stderrors.New("personas: moderation name taken")
+
+// EnsureModerationPerson get-or-creates the service moderation Person on the
+// user origin. With the native community federation switch off it writes
+// nothing and returns (nil, nil). It is idempotent and safe against a
+// concurrent start: a lost INSERT race re-reads the row and applies the same
+// rule, so two starts converge on one row and one key.
+func (s *Service) EnsureModerationPerson(ctx context.Context) (*store.APActor, error) {
+	if !s.nativeCommunityFederation {
+		return nil, nil
+	}
+	existing, err := s.moderationPersonHolder(ctx)
+	if err != nil || existing != nil {
+		return existing, err
+	}
+
+	actor, err := s.newPersonRecord(ModerationPersonDID)
+	if err != nil {
+		return nil, err
+	}
+	actor.LocalPart = ModerationLocalPart
+	created, createErr := s.actors.Create(ctx, actor)
+	if createErr == nil {
+		return created, nil
+	}
+	var conflict errors.ConflictError
+	if !stderrors.As(createErr, &conflict) {
+		return nil, fmt.Errorf("personas: create moderation person: %w", createErr)
+	}
+	// Someone else claimed the name or the DID between the read and the
+	// INSERT. The row that won decides.
+	winner, err := s.moderationPersonHolder(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if winner == nil {
+		return nil, fmt.Errorf("personas: create moderation person: %w", createErr)
+	}
+	return winner, nil
+}
+
+// moderationPersonHolder reads the Person holding moderation on the user
+// origin: the service Person itself, ErrModerationNameTaken when another DID
+// holds it, or (nil, nil) when the name is free.
+func (s *Service) moderationPersonHolder(ctx context.Context) (*store.APActor, error) {
+	holder, err := s.actors.GetByOriginLocalPart(ctx, s.userHost, ModerationLocalPart)
+	if errors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("personas: look up moderation person: %w", err)
+	}
+	if holder.DID != ModerationPersonDID {
+		return nil, fmt.Errorf("%w: %s@%s is held by another persona", ErrModerationNameTaken, ModerationLocalPart, s.userHost)
+	}
+	return holder, nil
 }

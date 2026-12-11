@@ -6,6 +6,7 @@
 package ingest
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 
 	"tidepool/internal/ap"
 	"tidepool/internal/errors"
+	"tidepool/internal/federationmetrics"
 	"tidepool/internal/ratelimit"
 	"tidepool/internal/store"
 )
@@ -34,6 +36,11 @@ import (
 // invisible, since refusals are sampled in the logs. Every refusal
 // increments it.
 var InboxRateLimited = expvar.NewInt("tidepool_inbox_ratelimited")
+
+// InboxBlockedHostRefusals counts Follows and Undo{Follow}s of a served
+// hosted Group refused at the inbox door because the signer's host is on the
+// block list. Published as "tidepool_inbox_blocked_host_refusals".
+var InboxBlockedHostRefusals = expvar.NewInt("tidepool_inbox_blocked_host_refusals")
 
 // refusalLogInterval throttles the (otherwise noisy) refusal Warn logs: a
 // flood must be visible without drowning the log, and the expvar counter
@@ -74,7 +81,19 @@ const (
 	// limiter is redelivered by the sender's queue, never dropped.
 	defaultTombstoneConfirmRatePerSecond = 0.1
 	defaultTombstoneConfirmBurst         = 10
+
+	// flagOrderingKeyPrefix prefixes the reporter's actor id in an admitted
+	// Flag's ordering key.
+	flagOrderingKeyPrefix = "flag:"
+	// followOrderingKeyPrefix prefixes the follower's actor id in the
+	// ordering key of a Follow of a hosted Group and of its Undo.
+	followOrderingKeyPrefix = "follow:"
 )
+
+// DefaultFlagsPerHostPerMinute limits the Flags (reports) one sending host
+// delivers to hosted Groups when InboxOptions.FlagsPerHostPerMinute is 0
+// (and is FLAGS_PER_HOST_PER_MINUTE's default).
+const DefaultFlagsPerHostPerMinute = 30
 
 // ActorFetcher fetches an AP actor document by IRI — the slice of
 // *ap.Client the inbox needs to confirm an actor tombstone (see
@@ -102,6 +121,10 @@ type InboxOptions struct {
 	// whose actor document it already serves as 410 Gone).
 	Fetcher ActorFetcher
 	Logger  *slog.Logger
+	// HostContacts restores a dead follower host on a verified delivery
+	// signed by it (docs/PROTOCOL.md "Dead-follower shedding"). Nil, as under an outbound emergency stop,
+	// restores nothing.
+	HostContacts store.HostContacts
 
 	// Admission-control tuning; zero values take the defaults above
 	// (tests shrink them). See the default constants for the model.
@@ -115,6 +138,16 @@ type InboxOptions struct {
 	// ClientIPs resolves the client IP the per-IP buckets key on; a
 	// nil trusts nobody (keys on the TCP peer).
 	ClientIPs *ratelimit.ClientIPResolver
+
+	// Blocked-host door check for Follows of hosted Groups (all optional;
+	// a nil BlockedHosts means no check).
+	UserOrigin                string
+	HostedCommunities         store.HostedCommunities
+	BlockedHosts              store.BlockedHosts
+	NativeCommunityFederation bool
+
+	// FlagsPerHostPerMinute limits Flags per sending host; 0 means 30.
+	FlagsPerHostPerMinute int
 }
 
 // Inbox is the HTTP face of ingestion: POST /inbox (+ the actor inbox
@@ -132,6 +165,16 @@ type Inbox struct {
 	signerLimiter    *ratelimit.Limiter
 	tombstoneLimiter *ratelimit.Limiter
 	refusalLog       *ratelimit.Sampler
+
+	// Blocked-host door check (see InboxOptions).
+	userOrigin                string
+	hostedCommunities         store.HostedCommunities
+	blockedHosts              store.BlockedHosts
+	nativeCommunityFederation bool
+	// flagsPerHost limits Flags to hosted Groups per sending host.
+	flagsPerHost *ratelimit.WindowCounter
+	// inboundContacts records verified signers' hosts. Nil records nothing.
+	inboundContacts *inboundContacts
 }
 
 // NewInbox validates options and builds the Inbox.
@@ -179,6 +222,14 @@ func NewInbox(opts InboxOptions) (*Inbox, error) {
 		tombstoneLimiter: limiterOf(opts.TombstoneConfirmRatePerSecond, defaultTombstoneConfirmRatePerSecond,
 			opts.TombstoneConfirmBurst, defaultTombstoneConfirmBurst),
 		refusalLog: ratelimit.NewSampler(refusalLogInterval),
+
+		userOrigin:                opts.UserOrigin,
+		hostedCommunities:         opts.HostedCommunities,
+		blockedHosts:              opts.BlockedHosts,
+		nativeCommunityFederation: opts.NativeCommunityFederation,
+		flagsPerHost: ratelimit.NewWindowCounter(cmp.Or(opts.FlagsPerHostPerMinute, DefaultFlagsPerHostPerMinute),
+			time.Minute, nil),
+		inboundContacts: newInboundContacts(opts.HostContacts, logger),
 	}, nil
 }
 
@@ -206,15 +257,26 @@ func (ib *Inbox) Routes(r chi.Router) {
 // user origin's POST /ap/inbox dispatches straight here: signature
 // verification, actor binding, dedupe, admission control, and the refusal
 // taxonomy are one implementation, and a second copy would drift.
+//
+// Deliveries through this handler are marked as received by the Coves inbox:
+// only they pass the direct-delivery gate of hosted Groups (docs/PROTOCOL.md "Direct deliveries to hosted Groups").
 func (ib *Inbox) InboxHandler() http.Handler {
-	return http.HandlerFunc(ib.handleInbox)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ib.receive(w, r, true)
+	})
 }
 
-// handleInbox receives one AP delivery: verify the HTTP signature, bind the
+// handleInbox receives one delivery to the bridge /inbox.
+func (ib *Inbox) handleInbox(w http.ResponseWriter, r *http.Request) {
+	ib.receive(w, r, false)
+}
+
+// receive receives one AP delivery: verify the HTTP signature, bind the
 // activity's actor to the signer, dedupe by activity id, enqueue for the
 // worker pool, 202. Everything heavier happens async — remote instances
-// time deliveries and treat slow inboxes as dead.
-func (ib *Inbox) handleInbox(w http.ResponseWriter, r *http.Request) {
+// time deliveries and treat slow inboxes as dead. covesInbox marks a delivery
+// to the Coves user origin's /ap/inbox.
+func (ib *Inbox) receive(w http.ResponseWriter, r *http.Request, covesInbox bool) {
 	// Admission layer 1, per client IP, before the body is even read: one
 	// host gets a bounded delivery rate no matter how many identities it
 	// signs with. Refusals are 503, NOT 429: Lemmy's federation crate
@@ -237,6 +299,16 @@ func (ib *Inbox) handleInbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	actorID, err := ib.verifier.Verify(r.Context(), r, body)
+	if err == nil {
+		// A verified signature is the signer's host speaking: it restores
+		// the host if fan-out to it was dropped dead (never a gone or
+		// blocked host). It moves no outage clock. A failed write is
+		// logged; it never refuses the delivery.
+		host, _ := ap.HostKey(actorID)
+		if recordErr := ib.inboundContacts.record(r.Context(), host, time.Now()); recordErr != nil {
+			ib.logger.Warn("could not record a verified delivery's host contact", "host", host, "error", recordErr)
+		}
+	}
 	var activity *ap.Object
 	if err != nil {
 		selfDelete, tombstonedActor, deferConfirm := ib.tombstonedSelfDelete(r.Context(), body, err, clientIP)
@@ -337,6 +409,27 @@ func (ib *Inbox) handleInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The direct-delivery gate's door (docs/PROTOCOL.md "Direct deliveries to hosted Groups"): an activity to the Coves
+	// inbox naming a hosted Group is refused here when it names too many
+	// Group-shaped addresses, its signer's host is blocked, or its signer is
+	// not exactly its actor. An admitted one is ordered under the Group's
+	// actor id however it addresses the Group, so a vote and its Undo share
+	// a key.
+	var direct directVerdict
+	if covesInbox && ib.directGateWired() {
+		var status int
+		direct, status, err = ib.directDoor(r.Context(), activity, actorID)
+		if err != nil {
+			ib.logger.Error("inbox delivery deferred: direct-delivery gate", "activity_id", activity.ID, "error", err)
+			http.Error(w, "direct-delivery check failed", http.StatusInternalServerError)
+			return
+		}
+		if status != 0 {
+			http.Error(w, "direct delivery to a hosted Group refused", status)
+			return
+		}
+	}
+
 	// THE QUEUED ACTOR IS THE VERIFIED SIGNER, NEVER THE ACTIVITY'S CLAIM.
 	//
 	// Downstream authorization keys off this id, and several decisions turn on
@@ -367,12 +460,55 @@ func (ib *Inbox) handleInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	boundActor := actorID
 
+	blocked, err := ib.followOfGroupFromBlockedHost(r.Context(), activity, boundActor)
+	if err != nil {
+		ib.logger.Error("inbox delivery deferred: blocked-host check", "activity_id", activity.ID, "error", err)
+		http.Error(w, "blocked-host check failed", http.StatusInternalServerError)
+		return
+	}
+	if blocked {
+		InboxBlockedHostRefusals.Add(1)
+		federationmetrics.RecordRefusal(string(refusalHostBlocked))
+		http.Error(w, "host is blocked", http.StatusForbidden)
+		return
+	}
+
+	bareFollowUndo, err := ib.undoesFollowByID(r.Context(), activity, boundActor)
+	if err != nil {
+		ib.logger.Error("inbox delivery deferred: bare-id Undo lookup", "activity_id", activity.ID, "error", err)
+		http.Error(w, "undo lookup failed", http.StatusInternalServerError)
+		return
+	}
+
+	orderingKey := orderingKeyFor(activity, boundActor)
+	switch {
+	case direct.admitted() && direct.Kind == directKindFlag:
+		// A Flag may park for long (the reporter's mint limits, Coves's
+		// 429s): ordered per reporter, it never holds the Group's other
+		// deliveries, and one reporter's Flags stay serial for the
+		// (subject, reporter) dedupe.
+		orderingKey = flagOrderingKeyPrefix + boundActor
+	case bareFollowUndo:
+		// An Undo naming a Follow of a hosted Group by bare id is keyed as
+		// one embedding it is (below), whatever the gate made of it.
+		orderingKey = followOrderingKeyPrefix + boundActor
+	case direct.admitted():
+		orderingKey = direct.GroupActorID
+	case followsGroupActor(activity, ib.userOrigin):
+		// A Follow of a hosted Group parks while the consumer is off
+		// (ErrGroupFollowsHeld): keyed apart from its follower's other
+		// deliveries, it holds none of them (the follower's own
+		// Delete{Person} among them). Its Undo shares the key, so it never
+		// applies before the Follow.
+		orderingKey = followOrderingKeyPrefix + boundActor
+	}
 	isNew, err := ib.events.Enqueue(r.Context(), store.InboxEvent{
 		ActivityID:  activity.ID,
 		Type:        activity.Type,
 		Payload:     body,
 		ActorID:     boundActor,
-		OrderingKey: orderingKeyFor(activity, boundActor),
+		OrderingKey: orderingKey,
+		CovesInbox:  covesInbox,
 	})
 	if err != nil {
 		ib.logger.Error("enqueue inbox event", "activity_id", activity.ID, "error", err)
@@ -386,6 +522,73 @@ func (ib *Inbox) handleInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	ib.queue.Nudge()
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// followsGroupActor reports whether activity is a Follow, or an Undo of an
+// embedded Follow, of a Group actor id on userOrigin (parseGroupFollow), read
+// from the body alone as an ordering key must be.
+func followsGroupActor(activity *ap.Object, userOrigin string) bool {
+	follow := activity
+	if activity.Type == ap.TypeUndo {
+		follow = activity.Object
+	}
+	if follow == nil || follow.Type != ap.TypeFollow {
+		return false
+	}
+	_, err := parseGroupFollow(follow, userOrigin)
+	return err == nil
+}
+
+// undoesFollowByID reports whether activity is an Undo naming, by bare id, a
+// Follow of a hosted Group by signer that the inbox queued (keyed
+// follow:<signer>): the body alone cannot say what a bare id names, so the
+// queued Follow is read.
+func (ib *Inbox) undoesFollowByID(ctx context.Context, activity *ap.Object, signer string) (bool, error) {
+	if activity.Type != ap.TypeUndo || activity.Object == nil || activity.Object.Type != "" || activity.Object.ID == "" {
+		return false, nil
+	}
+	follow, err := ib.events.GetEvent(ctx, activity.Object.ID)
+	if errors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("ingest: queued activity %s: %w", activity.Object.ID, err)
+	}
+	return follow.Type == ap.TypeFollow && follow.OrderingKey == followOrderingKeyPrefix+signer, nil
+}
+
+// followOfGroupFromBlockedHost reports whether activity is a Follow, or an
+// Undo of an embedded Follow, of a served hosted Group signed from a blocked
+// host (docs/PROTOCOL.md "Follows of hosted Groups"), or from a host with no canonical form a block could name. The block list is read only once the activity names such a
+// Group, so other deliveries cost no extra query.
+func (ib *Inbox) followOfGroupFromBlockedHost(ctx context.Context, activity *ap.Object, signer string) (bool, error) {
+	if ib.blockedHosts == nil || ib.hostedCommunities == nil || ib.userOrigin == "" {
+		return false, nil
+	}
+	follow := activity
+	if activity.Type == ap.TypeUndo {
+		follow = activity.Object
+	}
+	if follow == nil || follow.Type != ap.TypeFollow {
+		return false, nil
+	}
+	parsed, err := parseGroupFollow(follow, ib.userOrigin)
+	if err != nil {
+		return false, nil //nolint:nilerr // not a Follow of a Tidepool actor: no Group to guard
+	}
+	if _, err := ib.hostedCommunities.GetServable(ctx, parsed.GroupDID, ib.nativeCommunityFederation); err != nil {
+		if errors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("look up hosted Group %s: %w", parsed.GroupDID, err)
+	}
+	host, ok := canonicalActorHost(signer)
+	if !ok {
+		// No block can name this host, so the operator could never stop it:
+		// refuse it as if blocked.
+		return true, nil
+	}
+	return ib.blockedHosts.IsBlocked(ctx, host)
 }
 
 // tombstonedSelfDelete decides whether an unverifiable delivery must be

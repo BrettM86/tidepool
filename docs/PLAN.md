@@ -11,9 +11,10 @@ anything else that speaks FEP-1b12 group federation) and Coves.
   appear on the fediverse as `@name@coves.social`. The outbound side lives in
   `internal/consume` (Jetstream consumer), `internal/accept` (acceptance
   engine) and `internal/outbound` (translation and delivery queue).
-- Not yet built: communities created natively on Coves do not federate. Making
-  them followable AP Groups is Scope B. Decisions 10 to 20 are written so that
-  Scope B adds code without migrating schemas or URLs.
+- Scope B: public communities created natively on Coves federate as
+  followable AP Groups, behind `NATIVE_COMMUNITY_FEDERATION_ENABLED` (off by
+  default). The protocol is in
+  [docs/PROTOCOL.md](PROTOCOL.md#hosted-community-groups).
 
 Decisions are numbered. Code comments and other docs cite them by number, so
 the numbers stay fixed even when a decision is superseded.
@@ -122,7 +123,8 @@ Outbound:
 9. Out of scope. Outbound federation for native users was deferred here at
    first and is now built (decisions 10 to 20). Still out of scope: key claiming
    or migration for bridged users (their keys are held in escrow so claiming
-   can be built later), DMs, and Scope B. Software other than Lemmy is
+   can be built later) and DMs. Scope B, deferred here at first, is built
+   behind `NATIVE_COMMUNITY_FEDERATION_ENABLED`. Software other than Lemmy is
    targeted through the FEP and tested only as decision 19's support matrix
    describes.
 
@@ -194,9 +196,9 @@ is left with the Group-actor AP surface and the admission-policy wiring.
       it needs web configuration on the user's side, and moving an existing
       actor to a new origin is an AP identity change: remote instances see a
       new account. Default-origin assignments are permanent either way.
-    - Local parts are unique per `(normalized_origin, local_part)`, not
-      globally, in one namespace shared with future Group actors (Scope B).
-      Every lookup carries the origin.
+    - Local parts are unique per `(normalized_origin, kind, local_part)`
+      (migration 085), not globally, so a Person and a Group may share a
+      name. Every lookup carries the origin.
     - Actors are `Person` documents with ids keyed by DID, so they stay stable
       across handle changes: actor `{origin}/ap/actor/{did}`, objects
       `{origin}/ap/object/{did}/{collection}/{rkey}`, one shared inbox
@@ -361,6 +363,21 @@ is left with the Group-actor AP surface and the admission-policy wiring.
       Lemmy fans out the Announce. Announces come back to Tidepool only because
       the inbound service actor follows every bridged community. That Follow is
       also the outbound side's return channel, so it must stay in place.
+    - Group-signed rows (a hosted Group's `Accept{Follow}`, chunk 04 of native
+      community federation) are the exception to per-community ordering and
+      the same-authority check. They are ordered per (Group, target inbox),
+      carry the Group's actor id in `kill_switch_community` as their
+      kill-switch community, go only to an inbox in `group_followers` for that
+      Group, and are cancelled `group_not_federating` at claim once the Group
+      stops federating.
+    - A hosted Group's `Announce` of another actor's activity (chunk 06 of
+      native community federation) records the inner author DID and inner
+      activity kind on its row (`inner_author_did`, `inner_kind`). Consent,
+      takedown pause, per-actor kill switch and the destructive opt-out's
+      inbox list read the inner author; retraction classification reads the
+      inner kind, so an `Announce{Delete}` is exempt as a bare `Delete` is.
+      The opt-out's `Delete{Person}` to an inbox reached only through a Group
+      is ordered on that inbox, not the Group's line.
 16. Native votes are `social.coves.feed.vote` records in users' repos, read
     from Jetstream and sent out per actor. Inbound fediverse votes become
     records only for bridged voters who already have a repo (decision 21). The
@@ -383,10 +400,15 @@ is left with the Group-actor AP surface and the admission-policy wiring.
       than worked around.
 17. Scope B guardrails. Everything in the reverse direction is kind-agnostic:
     `ap_actors` carries a kind (person or group), AP URL shapes and the shared
-    inbox do not encode kind, the WebFinger local-part namespace is shared, the
-    acceptance engine's admission policy is configured per community kind, and
-    outbound translation dispatches on collection. Adding Group actors for
-    Coves-native communities must not need a schema or URL migration.
+    inbox do not encode kind, the acceptance engine's admission policy is
+    configured per community kind, and outbound translation dispatches on
+    collection. Adding Group actors for Coves-native communities needs no URL
+    migration.
+    - Amended by native community federation: the WebFinger
+      local-part namespace is per kind, not shared. Migration 085 changed the
+      unique key to `(normalized_origin, kind, local_part)`, overriding the
+      earlier no-schema-migration promise, so a Person and a Group may share a
+      name and WebFinger lists both, Person first.
 18. Inbound moderation of native content uses its own authorization rule.
     For fediverse content, an announced Delete is authorized by repo membership
     in the announcing community: posts by `mapping.DID`, comments by their

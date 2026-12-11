@@ -170,6 +170,26 @@ func (h *Handler) handleDelete(ctx context.Context, del *ap.Object, signer strin
 	if err := h.tombstones.Record(ctx, targetID, announcerGroupID(announcer)); err != nil {
 		return fmt.Errorf("ingest: record tombstone for %s: %w", targetID, err)
 	}
+	// A bare Delete of an actor (its own account deletion) also ends its
+	// follows of hosted Groups, whatever their subscription state and
+	// whether or not it was ever bridged; for any other target no follower
+	// row matches. A row holding a subscription record is left removing, and
+	// its record is deleted here, before the delete below tombstones the
+	// actor's account, so the deletion precedes the #account frame. A removal
+	// that fails is logged and left to the subscription sweep, and the
+	// account is deleted regardless: a record deletion after the #account
+	// frame is the lesser harm than an account deletion that never happens.
+	if announcer == nil && h.groupFollowers != nil {
+		if _, err := h.groupFollowers.DeleteFollowerEverywhere(ctx, targetID); err != nil {
+			return fmt.Errorf("ingest: end group follows of %s: %w", targetID, err)
+		}
+		if h.followerSubscriptions != nil {
+			if err := h.followerSubscriptions.FinishRemovalsOf(ctx, targetID); err != nil {
+				h.logger.Warn("subscription record removal on self-Delete left to the sweep",
+					"actor", targetID, "error", err)
+			}
+		}
+	}
 	// Actor vs content is decided ONCE, by authorizeDelete, and the dispatch
 	// here carries that decision into the materializer instead of letting it
 	// re-derive one. An ANNOUNCED delete can only ever have been authorized
@@ -194,6 +214,18 @@ func (h *Handler) handleDelete(ctx context.Context, del *ap.Object, signer strin
 	}
 	if err := deleteTarget(ctx, targetID); err != nil {
 		return err
+	}
+	// A bare Delete of a bridged actor (their own account deletion, or their
+	// instance's) has just scrubbed their records and marked the account
+	// deleted: their posts and comments in hosted Groups are retracted too,
+	// so peers do not keep what Coves no longer has. It runs after the mark
+	// so that a direct Create racing the scrub is either listed here or
+	// refused (deleteRemoteAuthorSubjects); a retry after a failure here
+	// finds the account deleted, skips the scrub and runs this again.
+	if announcer == nil {
+		if err := h.deleteRemoteAuthorSubjects(ctx, targetID); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -700,8 +732,14 @@ func (h *Handler) handleUndo(ctx context.Context, undo *ap.Object, signer string
 		// removes nothing, so it has no ban time or carrying Announce to pass.
 		return h.handleBlock(ctx, inner, announcer, false, "", time.Time{})
 	case ap.TypeFollow:
-		// A remote undoing a follow of us — the bridge has no followers in
-		// v1 (read-only), nothing to do.
+		// A follower of a hosted Group unfollowing it, delivered directly. Any
+		// other undone Follow is a remote undoing a follow of the bridge,
+		// which has no followers: nothing to do.
+		if announcer == nil {
+			if handled, err := h.handleUndoGroupFollow(ctx, undo, inner, signer); handled {
+				return err
+			}
+		}
 		return skip(undo.ID, "undo of a follow is not applicable to the bridge")
 	default:
 		return skip(undo.ID, "unsupported undone activity type "+inner.Type)

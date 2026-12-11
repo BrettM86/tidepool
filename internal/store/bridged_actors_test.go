@@ -368,7 +368,7 @@ func TestBridgedActors_DeleteActorRow(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			err := repo.DeleteActorRow(ctx, "https://lemmy.world/u/alice", testCase.deleteDID, nil)
+			err := repo.DeleteActorRow(ctx, "https://lemmy.world/u/alice", testCase.deleteDID, nil, nil)
 			if testCase.wantNotFound {
 				assert.True(t, errors.IsNotFound(err), "expected IsNotFound, got %v", err)
 			} else {
@@ -909,7 +909,7 @@ func TestBridgedActors_FinalizeHandleRenameClearsRecordedMigrationError(t *testi
 	require.NoError(t, repo.SetPendingHandle(ctx, testDID, testPendingHandle))
 	require.NoError(t, repo.RecordHandleMigrationError(ctx, testDID, HandleMigrationPLCRejected, "handle rejected by PLC"))
 
-	_, err = repo.FinalizeHandleRename(ctx, testDID, testPendingHandle, func(context.Context, *sql.Tx, *BridgedActor) error { return nil })
+	_, err = repo.FinalizeHandleRename(ctx, testDID, testPendingHandle, nil, func(context.Context, *sql.Tx, *BridgedActor) error { return nil })
 	require.NoError(t, err)
 
 	var code, message sql.NullString
@@ -930,7 +930,7 @@ func TestBridgedActors_FinalizeHandleRenameRefusesDeletedActor(t *testing.T) {
 	before := readPendingRenameRow(t, db, testDID)
 
 	called := false
-	renamed, err := repo.FinalizeHandleRename(ctx, testDID, testPendingHandle, func(context.Context, *sql.Tx, *BridgedActor) error {
+	renamed, err := repo.FinalizeHandleRename(ctx, testDID, testPendingHandle, nil, func(context.Context, *sql.Tx, *BridgedActor) error {
 		called = true
 		return nil
 	})

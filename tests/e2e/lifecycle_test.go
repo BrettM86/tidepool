@@ -5,12 +5,12 @@ package e2e
 // Task 10 lifecycle scenarios: consent (#nobridge), Delete(Actor),
 // unsubscribe, community profile update. All assert through the relay-fed
 // Jetstream like the rest of the suite; fine-grained repo lifecycle STATE
-// is asserted against the bridge's own sync surface (bigsky serves no
-// getRepoStatus and filters tombstoned repos from listRepos). Since task 11
-// the bridge emits #account{active:false, status:"deleted"} on
-// Delete(Actor), so TestDeleteActor additionally asserts the frame on the
-// bridge's OWN firehose and the repo's DISAPPEARANCE from the relay's
-// listRepos (bigsky tombstones the repo and purges its data on that frame).
+// is asserted against the bridge's own sync surface. Since task 11 the
+// bridge emits #account{active:false, status:"deleted"} on Delete(Actor),
+// so TestDeleteActor additionally asserts the frame on the bridge's OWN
+// firehose and the relay's view of it: the relay (cmd/relay) records the
+// upstream status, answers getRepoStatus active:false status:deleted, and
+// drops the repo from its listRepos, which lists only active accounts.
 //
 // Negative-assertion discipline: every "nothing bridged" claim is bounded
 // by a positive control. Where the control post shares the suppressed
@@ -188,8 +188,8 @@ func TestConsent_NobridgeLifecycle(t *testing.T) {
 //
 // Task 11 added the #account{active:false, status:"deleted"} firehose frame
 // (emitted after the scrub delete-commits): this scenario asserts the frame
-// on the bridge's own subscribeRepos AND its relay-side consequence — bigsky
-// consumes it, marks the repo tombstoned, and stops listing it.
+// on the bridge's own subscribeRepos AND its relay-side consequence — the
+// relay consumes it, marks the account deleted, and stops listing it.
 func TestDeleteActor_ScrubsAndTombstones(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
@@ -359,23 +359,30 @@ func TestDeleteActor_ScrubsAndTombstones(t *testing.T) {
 		}
 	}
 
-	// RELAY-SIDE CONSEQUENCE of the #account frame (flipped from the task-09
-	// pin): bigsky consumes it, re-resolves the DID doc to confirm the
-	// bridge is authoritative, marks the account tombstoned, and drops the
-	// repo from its listRepos (source-verified against the pinned bigsky:
-	// status "deleted" → tombstoned=true + carstore purge; listRepos filters
-	// NOT tombstoned). Polled: the relay processes the frame asynchronously.
+	// RELAY-SIDE CONSEQUENCE of the #account frame. cmd/relay consumes it,
+	// stores the upstream status "deleted" (relay/ingest.go
+	// processAccountEvent), answers getRepoStatus with active:false
+	// status:deleted, and drops the repo from its listRepos, which lists
+	// only accounts whose status and upstream status are active
+	// (relay/account.go ListAccountsDetailed). Polled: the relay processes
+	// the frame asynchronously.
 	relayDeadline := time.Now().Add(eventTimeout)
 	for {
+		relayStatus, statusErr := h.relayGetRepoStatus(authorDID)
 		relayRepos, err := h.relayListRepos()
 		if err != nil {
 			t.Fatalf("relay listRepos: %v", err)
 		}
-		if _, ok := relayRepos[authorDID]; !ok {
+		_, listed := relayRepos[authorDID]
+		if statusErr == nil && !relayStatus.Active && !listed {
+			if relayStatus.Status != "deleted" {
+				t.Errorf("relay getRepoStatus(%s).status = %q, want deleted", authorDID, relayStatus.Status)
+			}
 			break
 		}
 		if time.Now().After(relayDeadline) {
-			t.Fatalf("relay still lists tombstoned repo %s after the #account frame — did the relay reject it?", authorDID)
+			t.Fatalf("relay never recorded the #account frame for %s: getRepoStatus %+v (err %v), still in listRepos: %v",
+				authorDID, relayStatus, statusErr, listed)
 		}
 		time.Sleep(2 * time.Second)
 	}

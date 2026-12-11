@@ -144,13 +144,18 @@ shutdown resumes in its original mode at the next boot. The pace is
 | Route | What it does | Body and answers |
 |---|---|---|
 | `GET /admin/outbound` | Counts deliveries by state (`pending`, `poisoned`, `cancelled`, and so on). | **200** `{"by_state":{…}}`. Answers even with the consumer off and no workers; an empty queue then is accurate. |
-| `POST /admin/outbound/redrive` | Moves poisoned deliveries back to pending. | `{"activity":"…"}`, `{"community":"…"}`, or `{"all":true}`. **200** `{"redriven":N,"superseded":M}`. **400** with no filter: an unscoped redrive is refused. |
-| `POST /admin/outbound/cancel` | Cancels an actor's or a community's pending deliveries, for consent withdrawal or community removal. | Exactly one of `{"actor":"did:…"}` or `{"community":"https://…"}`, otherwise **400**. **200** `{"cancelled":N}`. |
+| `POST /admin/outbound/redrive` | Moves poisoned deliveries back to pending. | `{"activity":"…"}`, `{"community":"…"}` (a community AP id, or a hosted Group's actor id for its Group-signed deliveries), or `{"all":true}`. **200** `{"redriven":N,"superseded":M}`. **400** with no filter: an unscoped redrive is refused. |
+| `POST /admin/outbound/cancel` | Cancels an actor's or a community's pending deliveries, for consent withdrawal or community removal. | Exactly one of `{"actor":"did:…"}` or `{"community":"https://…"}` (a hosted Group's actor id matches its Group-signed deliveries), otherwise **400**. **200** `{"cancelled":N}`, and for an actor `"rebuilt":M`. An actor cancel leaves the actor's moderation Announces (removal, ban, roster) pending and first rebuilds them for the service Person (`@moderation`), so they still reach peers but never as that actor. Only Announces pending at the time of the call are rebuilt; rows held for refusal settlement are not. With no service Person minted nothing is rebuilt: the moderation Announces' pending deliveries, claimed ones included, are marked `awaiting_service_person` (their `reroute_reason`, which no retry or park rewrites; only the rebuild for the service Person clears it), and the worker never sends them as that actor. At each claim, and again just before the POST for a row a worker already held when the cancel ran, it sends them as the service Person once that Person exists, and until then (or while a dry run is on) parks them (`last_error_class` `awaiting_service_person`), so they hold their Group's queue to that inbox. A POST already on the wire when the cancel commits is not recalled. The actor's other work is still cancelled, and the answer adds `"service_person_absent":true` and `"awaiting_service_person":K`, the deliveries marked. |
 | `GET /admin/admissions` | Lists acceptance decisions. | Optional `?status=` and `?community=`. **200** `{"admissions":[{post, community, status, decisionCode, evaluatedCid}]}`. **404** when `CONSUMER_ENABLED` is off. |
 | `POST /admin/admissions/readmit` | Runs admission again for one rejected post. | `{"post":"at://…"}`. **200** `{post, status, decisionCode, enqueued}`, also when the post is still rejected; **404** no admission for that post, or `CONSUMER_ENABLED` is off; **422** no stored record snapshot to re-run from. |
 
 Cancel is terminal: a cancelled delivery is never claimed again, and
-`redrive` revives only `poisoned` rows. It also skips a poisoned vote Undo
+`redrive` revives only `poisoned` rows. That includes a Group delivery of an
+owed kind the worker cancelled `host_refused` (a live follower host refused
+it for `MaxAttempts` counted failures, or answered the dedupe body after
+refusing it; see
+[PROTOCOL.md](PROTOCOL.md#group-delivery-retry-outage-and-settle)): no redrive and no owed
+retry sends it again. It also skips a poisoned vote Undo
 once the user has a newer vote on the same post (a vote flip) that the peer
 holds or can still receive (delivered, or a delivery of it still pending), and
 counts it in `superseded`. Lemmy matches an Undo of a vote by actor and post,
@@ -165,8 +170,47 @@ the newer state on the peer. A delivery that a worker is already
 sending can still reach the peer. To pause delivery and resume it later, use the
 kill switches in [CONFIGURATION.md](CONFIGURATION.md#outbound-federation).
 
+A community cancel of a hosted Group (its actor id) cancels every pending
+Group-signed delivery of the Group, its removals and restores, author
+`Delete`s, bans and unbans, roster `Add`s and `Remove`s and `Delete{Group}`
+included. They are cancelled with no class and recorded owed nowhere, so
+neither the owed-transition retry nor any replay sends them again: peers keep
+what those deliveries would have removed. Only `pending` rows are cancelled, and
+not those held for settlement: rows `held` at the time of the call (on a
+dropped host or behind a takedown, for example) stay held and go out when
+their hold is released, a Restore of their host for one. To pause a hosted Group and send
+its queue later, list its actor id under `outbound_disabled_communities` in
+the [follow list](#declarative-follow-list-follow_list_path) instead; its
+deliveries wait parked and go out in order once the entry is removed.
+
 The admissions routes exist only when `CONSUMER_ENABLED` is on, so a 404 from
 `GET /admin/admissions` means the consumer is off.
+
+### Blocked hosts and Group followers
+
+The block list keeps a remote host from following hosted Groups. A host is
+stored as a bare hostname: lowercased, with any `:port` and trailing dot
+removed. An internationalized name is stored in its ASCII (punycode) form and
+an IPv6 literal in its canonical compressed form, so `bücher.example` and
+`xn--bcher-kva.example`, or `[2001:db8:0::1]` and `2001:db8::1`, name the same
+block. The match is exact: blocking `bad.example` does not block
+`sub.bad.example`. A `Follow` or `Undo{Follow}` of a served hosted Group
+signed from a blocked host, or from a host with no such canonical form, gets
+**403** at the inbox and counts in `tidepool_inbox_blocked_host_refusals`. A
+`Follow` still waiting in the inbox queue when the block commits records no
+follower and sends no `Accept`. The block cancels every pending Group-signed
+delivery to an inbox on the host (an `Accept` or a fan-out `Announce`) with
+class `host_blocked`, and removes the host's follower rows, so the host gets no
+further fan-out. Every other delivery from that host is handled as before.
+Changes apply at once, with no restart.
+
+| Route | What it does | Body and answers |
+|---|---|---|
+| `GET /admin/blocked-hosts` | Lists the blocked hosts, ordered by host. | **200** `{"blocked_hosts":[{host, reason, created_by, created_at}]}`. |
+| `POST /admin/blocked-hosts` | Blocks a host, cancels pending Group-signed deliveries to it and removes its followers from every hosted Group. Their subscription records are deleted by the next subscription sweep. | `{"host":"bad.example","reason":"…","created_by":"…"}`; `created_by` defaults to `admin`. **201** `{"host":"bad.example","removed_followers":N}`. **400** not a bare hostname or IP literal (a scheme, path, `@` or space); **409** already blocked. |
+| `DELETE /admin/blocked-hosts/{host}` | Unblocks a host. Removed followers are not restored. | **204**; **404** host not blocked. |
+| `GET /admin/groups/{did}/followers` | Lists a hosted Group's followers with each one's subscription state: `pending`, `subscribed` or `consent_withheld` (see [PROTOCOL.md](PROTOCOL.md#follows-of-hosted-groups)). A follower being removed is not listed. | **200** `{"followers":[{actor_id, inbox, state, subscription_state, follower_did, created_at}]}`; `follower_did` (the follower's Tidepool DID) only once its subscription record is written. |
+| `DELETE /admin/groups/{did}/followers?actor=<actor id>` | Removes one follower from a hosted Group and deletes its subscription record (the subscription sweep retries a deletion that fails). | **204**; **400** no `actor`; **404** no such follower. |
 
 ### Blob withholds
 
@@ -337,6 +381,21 @@ curl -X POST localhost:8091/admin/actors/purge \
 curl -X POST localhost:8091/admin/outbound/redrive \
   -H "Authorization: Bearer dev-admin-token" \
   -d '{"community":"https://lemmy.world/c/comicstrips"}'
+
+# Block a host (removes its followers from every hosted Group), list, unblock.
+curl -X POST localhost:8091/admin/blocked-hosts \
+  -H "Authorization: Bearer dev-admin-token" \
+  -d '{"host":"bad.example","reason":"spam","created_by":"ops"}'
+curl localhost:8091/admin/blocked-hosts \
+  -H "Authorization: Bearer dev-admin-token"
+curl -X DELETE localhost:8091/admin/blocked-hosts/bad.example \
+  -H "Authorization: Bearer dev-admin-token"
+
+# List a hosted Group's followers and remove one.
+curl localhost:8091/admin/groups/did:plc:aaa.../followers \
+  -H "Authorization: Bearer dev-admin-token"
+curl -X DELETE "localhost:8091/admin/groups/did:plc:aaa.../followers?actor=https%3A%2F%2Flemmy.world%2Fu%2Falice" \
+  -H "Authorization: Bearer dev-admin-token"
 
 # Community-bare handles: dry run, run, then progress.
 curl -X POST localhost:8091/admin/handles/migrate \

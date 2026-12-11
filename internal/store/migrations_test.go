@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -104,11 +105,12 @@ func TestMigrations_UniqueConstraintNames(t *testing.T) {
 
 	expected := []string{
 		// ap_actors (task 13). The composite name is EXPLICIT: postgres
-		// would default it to ap_actors_normalized_origin_local_part_key,
-		// so the migration must name the constraint itself.
+		// would default it to ap_actors_normalized_origin_local_part_kind_key,
+		// so the migration must name the constraint itself. Migration 085
+		// scoped local-part uniqueness to (origin, kind).
 		"ap_actors_pkey",
 		"ap_actors_actor_id_key",
-		"ap_actors_origin_local_part_key",
+		"ap_actors_origin_kind_local_part_key",
 		"ap_objects_ap_id_key",
 		"ap_objects_at_uri_key",
 		"bridged_actors_ap_actor_id_key",
@@ -453,4 +455,122 @@ func TestMigration075_DownRefusesWithARefusedVote(t *testing.T) {
 	require.NoError(t, database.QueryRowContext(ctx,
 		`SELECT delivered_state FROM outbound_votes WHERE vote_at_uri = $1`, m050VoteA).Scan(&state))
 	assert.Equal(t, "refused", state, "the refused row survives")
+}
+
+// After migrating up, the outbound indexes 108 builds concurrently are valid
+// and the CHECKs added NOT VALID on the outbound tables are validated.
+func TestMigration108_OutboundIndexesValidAndChecksValidated(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+	for _, index := range []string{
+		"idx_outbound_activities_inner_author", "outbound_votes_undo_owed_idx",
+		"outbound_activities_group_subject_idx", "idx_outbound_deliveries_group_pending_host",
+	} {
+		var valid bool
+		require.NoError(t, database.QueryRowContext(ctx, `
+			SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+			WHERE c.relname = $1`, index).Scan(&valid), "index %s exists", index)
+		assert.True(t, valid, "index %s is valid", index)
+	}
+	for _, constraint := range []string{
+		"outbound_deliveries_group_ordering_key_check", "outbound_votes_unsent_transition_check",
+		"outbound_deliveries_held_reason_check", "outbound_deliveries_reroute_reason_check",
+	} {
+		var validated bool
+		require.NoError(t, database.QueryRowContext(ctx,
+			`SELECT convalidated FROM pg_constraint WHERE conname = $1`, constraint).Scan(&validated),
+			"constraint %s exists", constraint)
+		assert.True(t, validated, "constraint %s is validated", constraint)
+	}
+}
+
+// A Group's per-subject lookups of its Announces (a removal's locked
+// announces, the owed Update's cancelled check, the moderation revive) read
+// the Group's Announces of that subject through an index, not every
+// activity the Group ever sent.
+func TestMigration108_GroupSubjectLookupsUseTheSubjectIndex(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+	tx, err := database.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `SET LOCAL enable_seqscan = off`)
+	require.NoError(t, err)
+	for name, query := range map[string]string{
+		"subject announces": `SELECT a.activity_id FROM outbound_activities a
+			WHERE a.actor_did = 'did:plc:explaingroup' AND a.object_at_uri = 'at://did:plc:explain/c/1'
+			  AND a.kind = 'Announce' AND a.inner_kind IN ('Create', 'Update')`,
+		"moderation record": `SELECT a.activity_id FROM outbound_activities a
+			WHERE a.actor_did = 'did:plc:explaingroup' AND a.object_at_uri = 'at://did:plc:explain/b/1'
+			  AND a.inner_kind = ANY('{moderation_block,moderation_undo_block}'::text[])`,
+	} {
+		rows, err := tx.QueryContext(ctx, `EXPLAIN `+query)
+		require.NoError(t, err)
+		var plan strings.Builder
+		for rows.Next() {
+			var line string
+			require.NoError(t, rows.Scan(&line))
+			plan.WriteString(line + "\n")
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		assert.Contains(t, plan.String(), "outbound_activities_group_subject_idx", "%s:\n%s", name, plan.String())
+	}
+}
+
+// S6 (final review r4): the owed replay's Group-wide scans read 110's
+// partial indexes: the revive of cancelled vote Undos, the owed vote Undo's
+// check of the vote's Announce, and an unconfirmed follower's Accepts.
+func TestMigration110_GroupWideScansUseTheirIndexes(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+	for _, index := range []string{
+		"outbound_deliveries_group_not_federating_idx", "outbound_activities_group_vote_undo_idx",
+		"outbound_activities_group_vote_inner_idx", "outbound_activities_group_accept_follower_idx",
+	} {
+		var valid bool
+		require.NoError(t, database.QueryRowContext(ctx, `
+			SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+			WHERE c.relname = $1`, index).Scan(&valid), "index %s exists", index)
+		assert.True(t, valid, "index %s is valid", index)
+	}
+	tx, err := database.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `SET LOCAL enable_seqscan = off`)
+	require.NoError(t, err)
+	for name, tc := range map[string]struct {
+		query   string
+		indexes []string
+	}{
+		"cancelled vote Undos": {`SELECT d.activity_id FROM outbound_deliveries d
+			JOIN outbound_activities a ON a.activity_id = d.activity_id
+			WHERE a.actor_did = 'did:plc:explaingroup' AND a.kind = 'Announce' AND a.inner_kind = 'Undo'
+			  AND d.state = 'cancelled' AND d.last_error_class = 'group_not_federating'`,
+			[]string{"outbound_deliveries_group_not_federating_idx", "outbound_activities_group_vote_undo_idx"}},
+		"owed vote's Announce": {`SELECT 1 FROM outbound_activities a
+			WHERE a.actor_did = 'did:plc:explaingroup' AND a.kind = 'Announce' AND a.inner_kind IN ('Like', 'Dislike')
+			  AND a.payload -> 'object' ->> 'id' = 'https://coves.test/ap/activity/1'`,
+			[]string{"outbound_activities_group_vote_inner_idx"}},
+		"follower's Accepts": {`SELECT 1 FROM outbound_activities a
+			WHERE a.actor_did = 'did:plc:explaingroup' AND a.kind = 'Accept'
+			  AND a.payload->'object'->>'actor' = 'https://lemmy.test/u/alice'`,
+			[]string{"outbound_activities_group_accept_follower_idx"}},
+	} {
+		rows, err := tx.QueryContext(ctx, `EXPLAIN `+tc.query)
+		require.NoError(t, err)
+		var plan strings.Builder
+		for rows.Next() {
+			var line string
+			require.NoError(t, rows.Scan(&line))
+			plan.WriteString(line + "\n")
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		used := false
+		for _, index := range tc.indexes {
+			used = used || strings.Contains(plan.String(), index)
+		}
+		assert.True(t, used, "%s reads one of %v:\n%s", name, tc.indexes, plan.String())
+	}
 }

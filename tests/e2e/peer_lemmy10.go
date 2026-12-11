@@ -976,6 +976,21 @@ func (c *lemmy10Client) CommentContent(commentID int) (string, error) {
 	return out.CommentView.Comment.Content, nil
 }
 
+// CommentParentID reads a comment's parent comment id from its Lemmy path.
+func (c *lemmy10Client) CommentParentID(commentID int) (int, error) {
+	var out struct {
+		CommentView struct {
+			Comment struct {
+				Path string `json:"path"`
+			} `json:"comment"`
+		} `json:"comment_view"`
+	}
+	if err := c.do(http.MethodGet, fmt.Sprintf("/api/v4/comment?id=%d", commentID), nil, &out); err != nil {
+		return 0, err
+	}
+	return commentParentFromPath(out.CommentView.Comment.Path)
+}
+
 func (c *lemmy10Client) CommentIDByContent(communityID int, content string) (id int, found bool, err error) {
 	comments, err := c.listComments("community_id", communityID)
 	if err != nil {
@@ -1006,6 +1021,28 @@ func (c *lemmy10Client) PostScore(postID int) (int, error) {
 		return 0, fmt.Errorf("post %d carries no score", postID)
 	}
 	return *out.PostView.Post.Score, nil
+}
+
+// PostRemovalLog is not read on Lemmy 1.0: the only scenario that reads it,
+// TestHostedCommunity_PeerShowsWhoRemovedAndRestoredNativePosts, is na on
+// lemmy10 (Lemmy 1.0 is covered by fixture conformance,
+// docs/PEER_SUPPORT.md), and Lemmy 1.0's modlog has a different, unified shape
+// (lemmy-1.0 crates/db_views/modlog).
+func (c *lemmy10Client) PostRemovalLog(postID int) ([]peerPostRemoval, error) {
+	return nil, fmt.Errorf("post %d removal log: not implemented on lemmy10, which runs no scenario that reads it", postID)
+}
+
+// CommunityBanLog is not implemented on lemmy10, which runs no scenario that
+// reads it.
+func (c *lemmy10Client) CommunityBanLog(communityID, personID int) ([]peerCommunityBan, error) {
+	return nil, fmt.Errorf("community %d ban log of person %d: not implemented on lemmy10, which runs no scenario that reads it",
+		communityID, personID)
+}
+
+// CommentCreatorBannedFromCommunity is not implemented on lemmy10, which runs
+// no scenario that reads it.
+func (c *lemmy10Client) CommentCreatorBannedFromCommunity(commentID int) (bool, error) {
+	return false, fmt.Errorf("comment %d creator ban: not implemented on lemmy10, which runs no scenario that reads it", commentID)
 }
 
 // LockComment locks a comment and its subtree (POST /api/v4/comment/lock;

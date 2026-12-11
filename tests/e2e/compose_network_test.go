@@ -301,6 +301,15 @@ func TestComposeNetwork_LanePeersIsolatedOnInternalNetwork(t *testing.T) {
 
 	for _, name := range profiled {
 		service := compose.Services[name]
+		// A service in the bridge's own network namespace (tidepool-tls, the
+		// TLS front the piefed lane needs) is not a peer: it has no networks
+		// or dns of its own. It still must publish no ports.
+		if service.NetworkMode == "service:tidepool" {
+			if service.Ports.Kind != 0 {
+				t.Errorf("service %q publishes ports (line %d); it shares the bridge's namespace and must not open a host route", name, service.Ports.Line)
+			}
+			continue
+		}
 		networks := composeServiceNetworks(t, name, service.Networks)
 		if names := sortedNetworkNames(networks); len(names) != 1 || names[0] != peersNetwork {
 			t.Errorf("service %q attaches to [%s], want only [%s]", name, strings.Join(names, ", "), peersNetwork)

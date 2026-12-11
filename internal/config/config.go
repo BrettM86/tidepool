@@ -158,6 +158,34 @@ type Config struct {
 	// an attacker chose.
 	APHostFallthroughDev bool
 
+	// NativeCommunityFederationEnabled (NATIVE_COMMUNITY_FEDERATION_ENABLED)
+	// is the one global switch for native community federation. Default OFF.
+	// On, start mints the service moderation Person. Without ConsumerEnabled
+	// or with OutboundWorkers at 0 (the emergency stops) Load warns and starts.
+	NativeCommunityFederationEnabled bool
+
+	// CovesAppViewURL (COVES_APPVIEW_URL) is the Coves AppView that hosted
+	// communities are read from. Required when the switch is on.
+	CovesAppViewURL string
+	// CovesInstanceDID (COVES_INSTANCE_DID) is the DID a community's hostedBy
+	// must equal for it to federate here. Required when the switch is on.
+	CovesInstanceDID string
+	// HostedCommunitySubscriberRefreshInterval
+	// (HOSTED_COMMUNITY_SUBSCRIBER_REFRESH_INTERVAL, default 5m) is how old a
+	// hosted community's subscriber count may get before it is refetched, and
+	// how often reconciles and ban loads that failed are retried.
+	HostedCommunitySubscriberRefreshInterval time.Duration
+	// PerHostIdentityMintsPerHour (PER_HOST_IDENTITY_MINTS_PER_HOUR, default
+	// 20) caps follower and reporter identity mints per sending host per hour.
+	PerHostIdentityMintsPerHour int
+	// FlagsPerHostPerMinute (FLAGS_PER_HOST_PER_MINUTE, default 30) caps the
+	// Flags (reports) one sending host delivers to hosted Groups per minute.
+	FlagsPerHostPerMinute int
+	// FollowerSubscriptionSweepInterval (FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL)
+	// is how often the follower subscription sweep runs: it finishes removals
+	// left to it and retries pending follower subscriptions.
+	FollowerSubscriptionSweepInterval time.Duration
+
 	// ConsumerEnabled turns on the Jetstream consumer (task 14). Default OFF:
 	// the consumer writes durable outbound state and hands work to delivery,
 	// so a deployment that has not been wired end to end should not start
@@ -181,6 +209,12 @@ type Config struct {
 	// gate transaction — state accumulates and nothing is POSTed, so raising
 	// workers later drains the backlog rather than starting from empty.
 	OutboundWorkers int
+	// OutboundHostConcurrency caps how many Group fan-out POSTs are open to one
+	// host at once (OUTBOUND_HOST_CONCURRENCY, default 2).
+	OutboundHostConcurrency int
+	// OutboundHostRate paces Group fan-out to one host, in deliveries a second
+	// (OUTBOUND_HOST_RATE, default 10).
+	OutboundHostRate float64
 	// AdmissionMaxPerAuthorPerCommunity caps how many posts one native author may
 	// have accepted into one bridged community — the acceptance engine's flood
 	// guard (ADMISSION_MAX_PER_AUTHOR_PER_COMMUNITY, generous default 50). 0 means
@@ -196,8 +230,9 @@ type Config struct {
 	OutboundDisabled bool
 	// OutboundDisabledActors is the scoped actor kill switch: any delivery whose
 	// actor DID is in the set is parked (comma-separated
-	// OUTBOUND_DISABLED_ACTORS). Empty = allow. The host and community switches
-	// live in the follow list.
+	// OUTBOUND_DISABLED_ACTORS), except a listed moderator's moderation
+	// Announces, which go out as the service Person. Empty = allow. The host
+	// and community switches live in the follow list.
 	OutboundDisabledActors map[string]struct{}
 	// AdminToken is the bearer token protecting the /admin API (community
 	// subscribe/unsubscribe/backfill). ADMIN_TOKEN; required in production,
@@ -746,6 +781,14 @@ func Load(logger *slog.Logger) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	cfg.OutboundHostConcurrency, err = intVar(logger, "OUTBOUND_HOST_CONCURRENCY", 2)
+	if err != nil {
+		return nil, err
+	}
+	cfg.OutboundHostRate, err = positiveFloatVar(logger, "OUTBOUND_HOST_RATE", 10)
+	if err != nil {
+		return nil, err
+	}
 	// The acceptance engine's per-author-per-community flood cap. Generous by
 	// default so a legitimate poster is never throttled; 0 disables it entirely.
 	cfg.AdmissionMaxPerAuthorPerCommunity, err = intVarNonNegative(logger, "ADMISSION_MAX_PER_AUTHOR_PER_COMMUNITY", 50)
@@ -757,6 +800,44 @@ func Load(logger *slog.Logger) (*Config, error) {
 		return nil, err
 	}
 	cfg.OutboundDisabled, err = boolVarDefault(logger, "OUTBOUND_DISABLED", false)
+	if err != nil {
+		return nil, err
+	}
+	cfg.NativeCommunityFederationEnabled, err = boolVarDefault(logger, "NATIVE_COMMUNITY_FEDERATION_ENABLED", false)
+	if err != nil {
+		return nil, err
+	}
+	// The delivery worker, the host probe and record fan-out run only inside
+	// the consumer, and delivery only with workers. Both are the documented
+	// emergency stops, so neither refuses the switch: with workers at 0
+	// deliveries queue and drain when workers return; with the consumer off
+	// the inbox parks Follows of hosted Groups (no Accept could go out) and
+	// nothing is fanned out until the consumer resumes from its cursor.
+	if cfg.NativeCommunityFederationEnabled && !cfg.ConsumerEnabled {
+		logger.Warn("NATIVE_COMMUNITY_FEDERATION_ENABLED is on with CONSUMER_ENABLED=false: " +
+			"no Group delivery, host probe or record fan-out runs, and Follows of hosted Groups wait in the inbox queue until the consumer is back")
+	}
+	if cfg.NativeCommunityFederationEnabled && cfg.OutboundWorkers <= 0 {
+		logger.Warn("NATIVE_COMMUNITY_FEDERATION_ENABLED is on with OUTBOUND_WORKERS=0: " +
+			"Group deliveries queue and nothing is sent until workers are raised")
+	}
+	cfg.CovesAppViewURL, cfg.CovesInstanceDID, err = hostedCommunitySource(cfg.IsDevelopment(), cfg.NativeCommunityFederationEnabled)
+	if err != nil {
+		return nil, err
+	}
+	cfg.HostedCommunitySubscriberRefreshInterval, err = durationVar(logger, "HOSTED_COMMUNITY_SUBSCRIBER_REFRESH_INTERVAL", 5*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	cfg.PerHostIdentityMintsPerHour, err = intVar(logger, "PER_HOST_IDENTITY_MINTS_PER_HOUR", 20)
+	if err != nil {
+		return nil, err
+	}
+	cfg.FlagsPerHostPerMinute, err = intVar(logger, "FLAGS_PER_HOST_PER_MINUTE", ingest.DefaultFlagsPerHostPerMinute)
+	if err != nil {
+		return nil, err
+	}
+	cfg.FollowerSubscriptionSweepInterval, err = durationVar(logger, "FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL", time.Minute)
 	if err != nil {
 		return nil, err
 	}
@@ -1170,6 +1251,43 @@ func stringVar(logger *slog.Logger, isDevelopment bool, name, devDefault string)
 	}
 	logger.Info("environment variable not set, using dev default", "name", name, "value", devDefault)
 	return devDefault, nil
+}
+
+// hostedCommunitySource reads COVES_APPVIEW_URL and COVES_INSTANCE_DID, the
+// Coves AppView hosted communities are read from and the DID their hostedBy
+// must equal. Both are required with the native community federation switch
+// on: without them start cannot learn which communities federate. Rosters and
+// profile fields are read from the AppView, so outside development it must be
+// https; http stays allowed in development for the local e2e stack.
+func hostedCommunitySource(development, enabled bool) (string, string, error) {
+	appView := strings.TrimRight(strings.TrimSpace(os.Getenv("COVES_APPVIEW_URL")), "/")
+	instanceDID := strings.TrimSpace(os.Getenv("COVES_INSTANCE_DID"))
+	if enabled && appView == "" {
+		return "", "", fmt.Errorf("config: COVES_APPVIEW_URL is required when NATIVE_COMMUNITY_FEDERATION_ENABLED is set")
+	}
+	if enabled && instanceDID == "" {
+		return "", "", fmt.Errorf("config: COVES_INSTANCE_DID is required when NATIVE_COMMUNITY_FEDERATION_ENABLED is set")
+	}
+	if appView != "" {
+		parsed, err := url.Parse(appView)
+		if err != nil {
+			return "", "", fmt.Errorf("config: COVES_APPVIEW_URL is not a valid URL: %w", err)
+		}
+		schemeAllowed := parsed.Scheme == "https" || development && parsed.Scheme == "http"
+		if !schemeAllowed || parsed.Host == "" || parsed.User != nil ||
+			parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || strings.Contains(appView, "#") {
+			if development {
+				return "", "", fmt.Errorf("config: COVES_APPVIEW_URL must be an http:// or https:// URL with no query, userinfo or fragment")
+			}
+			return "", "", fmt.Errorf("config: COVES_APPVIEW_URL must be an https:// URL with no query, userinfo or fragment")
+		}
+	}
+	if instanceDID != "" {
+		if _, err := syntax.ParseDID(instanceDID); err != nil {
+			return "", "", fmt.Errorf("config: COVES_INSTANCE_DID must be a DID, got %q", instanceDID)
+		}
+	}
+	return appView, instanceDID, nil
 }
 
 // covesMediaBaseURL reads COVES_MEDIA_BASE_URL. It is validated whenever set

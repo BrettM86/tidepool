@@ -45,6 +45,7 @@ const (
 //	GET  /.well-known/webfinger   discovery for a local part on the routed Host
 //	GET  /ap/actor/{did}          the user's Person document
 //	GET  /ap/actor/{did}/outbox   the (empty) outbox Lemmy requires
+//	GET  /ap/actor/{did}/followers|featured|moderators  a Group's collections
 //	POST /ap/inbox                shared inbox, dispatched to the ingest inbox
 //	GET/HEAD /                    the origin's instance (Application) actor
 //	GET  /.well-known/nodeinfo    nodeinfo discovery
@@ -101,8 +102,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !isGET(w, r) {
 			return
 		}
-		if did, isOutbox := strings.CutSuffix(rest, outboxSuffix); isOutbox {
-			s.handleOutbox(w, r, did)
+		if did, collection, ok := splitActorCollection(rest); ok {
+			s.handleActorCollection(w, r, did, collection)
 			return
 		}
 		if rest == "" || strings.Contains(rest, "/") {
@@ -135,6 +136,33 @@ func (s *Service) handleObject(w http.ResponseWriter, r *http.Request, rest stri
 		return
 	}
 	atURI := "at://" + rest
+	if !s.nativeCommunityFederation && parts[0] == ModerationPersonDID {
+		// Nothing the service Person wrote is served while the switch is
+		// off, as its actor document is not.
+		http.NotFound(w, r)
+		return
+	}
+	// Only the hosted path fills object entries, for a native subject with
+	// the switch on, so a hit is served before any store read: every
+	// follower instance refetches an announced object.
+	if s.nativeCommunityFederation {
+		if cached, ok := s.groupCache.GetObject(s.userOrigin + objectPathPrefix + rest); ok {
+			writeObjectEntry(w, r, cached)
+			return
+		}
+	}
+	// The fill is taken before the first store read, so an invalidation
+	// committed during the reads refuses the stale document.
+	fill := s.groupCache.BeginObjectFill()
+	hosted, err := s.announceStates.GetBySubject(r.Context(), atURI)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return
+	}
+	if hosted != nil {
+		s.serveHostedObject(w, r, rest, parts[1], hosted, fill)
+		return
+	}
 
 	object, err := s.outboundObjects.GetByATURI(r.Context(), atURI)
 	if err != nil {
@@ -189,7 +217,10 @@ func (s *Service) handleObject(w http.ResponseWriter, r *http.Request, rest stri
 // handleActivity serves a canonical activity payload VERBATIM. Activities are
 // immutable (objects are current): an already-served activity must not change
 // when the object it created is later edited, so the stored payload is written
-// byte-for-byte. An activity id we never minted is 404.
+// byte-for-byte. The one rewritten payload is a hosted Group's moderation
+// Announce rebuilt once at claim for the service moderation Person
+// (store.ReassignModerationActivityTx): from then on it serves that version.
+// An activity id we never minted is 404.
 func (s *Service) handleActivity(w http.ResponseWriter, r *http.Request, hash string) {
 	if normalizeHost(r.Host) != s.userHost {
 		http.NotFound(w, r)
@@ -204,25 +235,106 @@ func (s *Service) handleActivity(w http.ResponseWriter, r *http.Request, hash st
 		s.writeStoreError(w, r, err)
 		return
 	}
-	// Same erasure gate as handleObject: an activity is served by hash, so the
-	// author is resolved from the stored row's actor_did. Immutability does not
-	// survive the author's withdrawal — the payload embeds the user's content,
-	// and serving it past the purge would republish what every peer was just
-	// asked to delete.
-	withdrawn, err := s.authorWithdrawn(r.Context(), activity.ActorDID)
+	if !s.nativeCommunityFederation && s.servicePersonActs(activity) {
+		http.NotFound(w, r)
+		return
+	}
+	// A hosted Group's activities follow its actor document: none is served
+	// with the switch off, and once the Group is deleted an Announce
+	// publishing an object answers 410 as /ap/actor and /ap/object do.
+	groupActs, err := s.groupActs(r.Context(), activity)
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	if withdrawn {
-		http.Error(w, "gone", http.StatusGone)
+	if groupActs && !s.nativeCommunityFederation {
+		http.NotFound(w, r)
 		return
 	}
-	if activity.ObjectATURI != "" && !s.serveLinkedObjectGone(w, r, activity.ObjectATURI) {
-		return
+	if groupActs && publishesObject(activity) {
+		deleted, _, err := s.hostedGroup(r.Context(), activity.ActorDID)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		if deleted {
+			http.Error(w, "gone", http.StatusGone)
+			return
+		}
+	}
+	// Same erasure gate as handleObject: an activity is served by hash, so the
+	// author is resolved from the stored row's actor_did. Immutability does not
+	// survive the author's withdrawal — the payload embeds the user's content,
+	// and serving it past the purge would republish what every peer was just
+	// asked to delete. A Group's Announce embeds its inner author's activity,
+	// so that author's withdrawal gates it as well as the Group's.
+	authors := []string{activity.ActorDID}
+	if activity.InnerAuthorDID.Valid {
+		authors = append(authors, activity.InnerAuthorDID.String)
+	}
+	for _, author := range authors {
+		withdrawn, err := s.authorWithdrawn(r.Context(), author)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		if withdrawn {
+			http.Error(w, "gone", http.StatusGone)
+			return
+		}
+	}
+	// A Group's Announce publishing an object also follows its inner
+	// author's federation standing, as /ap/object and the outbox do: a
+	// disabled persona, a soft opt-out, or a remote author's withdrawn
+	// consent withholds it.
+	if groupActs && publishesObject(activity) && activity.InnerAuthorDID.Valid {
+		federates, err := s.announceStates.AnnouncedAuthorMayFederate(r.Context(), activity.InnerAuthorDID.String)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		if !federates {
+			http.Error(w, "gone", http.StatusGone)
+			return
+		}
+	}
+	// Only an activity publishing its object (a Create or Update, or a
+	// Group's Announce of one) is withheld once the object is gone: a
+	// moderation Announce{Delete} that records its subject, which is
+	// deleted by then, is served.
+	if publishesObject(activity) && activity.ObjectATURI != "" {
+		if !s.serveLinkedObjectGone(w, r, activity.ObjectATURI) {
+			return
+		}
+		if activity.InnerKind.Valid && !s.serveAnnouncedSubjectGone(w, r, activity) {
+			return
+		}
 	}
 	w.Header().Set("Content-Type", ap.ContentTypeActivityJSON)
 	_, _ = w.Write(activity.Payload)
+}
+
+// groupActs reports whether activity was signed by a Group actor of this
+// origin: a hosted Group. An actor with no row is not one.
+func (s *Service) groupActs(ctx context.Context, activity *store.OutboundActivity) (bool, error) {
+	actor, err := s.actors.GetByDID(ctx, activity.ActorDID)
+	if errors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return actor.Kind == store.ActorTypeGroup, nil
+}
+
+// publishesObject reports whether activity publishes its object: a Create or
+// Update, or a Group's Announce whose inner activity is one.
+func publishesObject(activity *store.OutboundActivity) bool {
+	kind := activity.Kind
+	if activity.InnerKind.Valid {
+		kind = activity.InnerKind.String
+	}
+	return kind == ap.TypeCreate || kind == ap.TypeUpdate
 }
 
 // serveLinkedObjectGone answers for a Create/Update whose linked object was
@@ -249,6 +361,46 @@ func (s *Service) serveLinkedObjectGone(w http.ResponseWriter, r *http.Request, 
 	}
 	if removed {
 		rest := strings.TrimPrefix(objectATURI, "at://")
+		collection := ""
+		if parts := strings.SplitN(rest, "/", 3); len(parts) == 3 {
+			collection = parts[1]
+		}
+		s.writeTakenDownObject(w, rest, collection)
+		return false
+	}
+	return true
+}
+
+// The group_announce_states states serveAnnouncedSubjectGone withholds: the
+// values of fanout.StateDeleted, fanout.StateHeld and fanout.StateRemoved.
+const (
+	announceStateDeleted = "deleted"
+	announceStateHeld    = "held"
+	announceStateRemoved = "removed"
+)
+
+// serveAnnouncedSubjectGone answers for a Group's Announce{Create/Update}
+// whose subject's announce state in that Group says peers must not see it:
+// deleted by its author (plain 410), or held or removed by the community (the
+// Tombstone a taken-down object answers with). It reports whether the caller should go on
+// to serve the payload. A hosted-Group subject has no outbound_objects row, so
+// serveLinkedObjectGone cannot see either; a missing state row withholds
+// nothing.
+func (s *Service) serveAnnouncedSubjectGone(w http.ResponseWriter, r *http.Request, activity *store.OutboundActivity) bool {
+	state, err := s.announceStates.Get(r.Context(), activity.ActorDID, activity.ObjectATURI)
+	if err != nil {
+		s.writeStoreError(w, r, err)
+		return false
+	}
+	if state == nil {
+		return true
+	}
+	switch state.State {
+	case announceStateDeleted:
+		http.Error(w, "gone", http.StatusGone)
+		return false
+	case announceStateHeld, announceStateRemoved:
+		rest := strings.TrimPrefix(activity.ObjectATURI, "at://")
 		collection := ""
 		if parts := strings.SplitN(rest, "/", 3); len(parts) == 3 {
 			collection = parts[1]
@@ -324,9 +476,17 @@ func (s *Service) handleInbox(w http.ResponseWriter, r *http.Request) {
 // Nothing on this path unseals a key: the published PEM is a stored column,
 // so serving an actor document never touches the KEK.
 func (s *Service) handleActorDocument(w http.ResponseWriter, r *http.Request, did string) {
+	if s.serveCachedGroup(w, r, did, groupDocument) {
+		return
+	}
+	fill := s.beginGroupFill(did)
 	actor, err := s.actors.GetByDID(r.Context(), did)
 	if err != nil {
 		s.writeStoreError(w, r, err)
+		return
+	}
+	if actor.Kind == store.ActorTypeGroup {
+		s.handleGroup(w, r, fill, actor, groupDocument)
 		return
 	}
 	// The gate runs BEFORE the tombstone branch: the Tombstone body publishes
@@ -415,16 +575,48 @@ func (s *Service) handleActorDocument(w http.ResponseWriter, r *http.Request, di
 	writeJSON(w, ap.ContentTypeActivityJSON, doc)
 }
 
-// handleOutbox serves the (empty) collection Lemmy dereferences after parsing
-// the actor. Task 13 mints identities only, so no content flows yet — but a
-// MISSING outbox breaks the actor, so it is served empty rather than not at
-// all.
-func (s *Service) handleOutbox(w http.ResponseWriter, r *http.Request, did string) {
+// splitActorCollection splits rest ("{did}/{collection}") into the DID and a
+// collection an actor can serve.
+func splitActorCollection(rest string) (did, collection string, ok bool) {
+	for _, suffix := range []string{outboxSuffix, followersSuffix, featuredSuffix, moderatorsSuffix} {
+		if did, found := strings.CutSuffix(rest, suffix); found {
+			if did == "" || strings.Contains(did, "/") {
+				return "", "", false
+			}
+			return did, suffix, true
+		}
+	}
+	return "", "", false
+}
+
+// handleActorCollection serves an actor's collection: a Group serves all four,
+// a Person only its outbox.
+func (s *Service) handleActorCollection(w http.ResponseWriter, r *http.Request, did, collection string) {
+	if s.serveCachedGroup(w, r, did, collection) {
+		return
+	}
+	fill := s.beginGroupFill(did)
 	actor, err := s.actors.GetByDID(r.Context(), did)
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}
+	if actor.Kind == store.ActorTypeGroup {
+		s.handleGroup(w, r, fill, actor, collection)
+		return
+	}
+	if collection != outboxSuffix {
+		http.NotFound(w, r)
+		return
+	}
+	s.handleOutbox(w, r, actor)
+}
+
+// handleOutbox serves the (empty) collection Lemmy dereferences after parsing
+// the actor. Task 13 mints identities only, so no content flows yet — but a
+// MISSING outbox breaks the actor, so it is served empty rather than not at
+// all.
+func (s *Service) handleOutbox(w http.ResponseWriter, r *http.Request, actor *store.APActor) {
 	// Same gate as the actor document, and for the same reason: this collection's
 	// id IS the actor_id with a suffix, so an id the actor document refuses to
 	// publish must not reach a peer through the outbox instead.
@@ -476,12 +668,27 @@ func (s *Service) writeActorTombstone(w http.ResponseWriter, actor *store.APActo
 func writeObjectTombstone(w http.ResponseWriter, objectID, formerType string) {
 	w.Header().Set("Content-Type", ap.ContentTypeActivityJSON)
 	w.WriteHeader(http.StatusGone)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	_ = json.NewEncoder(w).Encode(objectTombstone(objectID, formerType))
+}
+
+// objectTombstone is the AS2 Tombstone document of a gone native object.
+func objectTombstone(objectID, formerType string) map[string]any {
+	return map[string]any{
 		"@context":   asNamespace,
 		"id":         objectID,
 		"type":       ap.TypeTombstone,
 		"formerType": formerType,
-	})
+	}
+}
+
+// objectTombstoneBody is objectTombstone encoded, as writeObjectTombstone
+// writes it.
+func objectTombstoneBody(objectID, formerType string) ([]byte, error) {
+	body, err := json.Marshal(objectTombstone(objectID, formerType))
+	if err != nil {
+		return nil, fmt.Errorf("encode object tombstone: %w", err)
+	}
+	return append(body, '\n'), nil
 }
 
 // commentCollection is the native comment NSID (consume.CollectionComment;
@@ -498,9 +705,12 @@ func formerObjectType(collection string) string {
 }
 
 // handleWebFinger answers discovery for the local parts hosted on the ROUTED
-// Host. The lookup is (host, local part), so this origin can never answer for
+// Host. A Group is listed only while it federates (groupWithheld). The
+// lookup is (host, local part), so this origin can never answer for
 // an account it does not host, and two origins hosting the same local part
-// stay two different people.
+// stay two different people. Names are unique per kind, so one name can
+// answer with a Person and a Group: every enabled actor of the name is listed,
+// Person first, each link typed so a resolver can tell them apart.
 func (s *Service) handleWebFinger(w http.ResponseWriter, r *http.Request) {
 	resource := strings.TrimSpace(r.URL.Query().Get("resource"))
 	if resource == "" {
@@ -512,38 +722,54 @@ func (s *Service) handleWebFinger(w http.ResponseWriter, r *http.Request) {
 	}
 
 	host := normalizeHost(r.Host)
-	actor, err := s.lookupResource(r.Context(), resource, host)
+	actors, err := s.lookupResource(r.Context(), resource, host)
 	if err != nil {
 		s.writeStoreError(w, r, err)
 		return
 	}
-	if !actor.Enabled {
-		// Discovery is exactly what disabling removes.
+	// Discovery is exactly what disabling removes.
+	var enabled []*store.APActor
+	for _, actor := range actors {
+		if actor.Enabled {
+			enabled = append(enabled, actor)
+		}
+	}
+	if len(enabled) == 0 {
 		http.Error(w, "resource not found", http.StatusNotFound)
 		return
 	}
 
 	// The subject echoes the canonical acct form whichever spelling was
 	// asked for, so both resolutions answer identically.
-	writeJSON(w, jrdContentType, ap.WebFingerResponse{
-		Subject: "acct:" + actor.LocalPart + "@" + actor.NormalizedOrigin,
-		Aliases: []string{actor.ActorID},
-		// Two rel=self links, activity+json FIRST: resolvers that take the
-		// first match must land on the AP document, and Lemmy accepts
-		// either type.
-		Links: []ap.WebFingerLink{
-			{Rel: "self", Type: ap.ContentTypeActivityJSON, Href: actor.ActorID},
-			{Rel: "self", Type: ap.ContentTypeLDJSON, Href: actor.ActorID},
-		},
-	})
+	response := ap.WebFingerResponse{
+		Subject: "acct:" + enabled[0].LocalPart + "@" + enabled[0].NormalizedOrigin,
+	}
+	for _, actor := range enabled {
+		actorType := ap.TypePerson
+		if actor.Kind == store.ActorTypeGroup {
+			actorType = ap.TypeGroup
+		}
+		properties := map[string]any{"https://www.w3.org/ns/activitystreams#type": actorType}
+		response.Aliases = append(response.Aliases, actor.ActorID)
+		// Two rel=self links per actor, activity+json FIRST: resolvers that
+		// take the first match must land on the AP document, and Lemmy
+		// accepts either type.
+		response.Links = append(response.Links,
+			ap.WebFingerLink{Rel: "self", Type: ap.ContentTypeActivityJSON, Href: actor.ActorID, Properties: properties},
+			ap.WebFingerLink{Rel: "self", Type: ap.ContentTypeLDJSON, Href: actor.ActorID, Properties: properties},
+		)
+	}
+	writeJSON(w, jrdContentType, response)
 }
 
-// lookupResource resolves a WebFinger resource to an actor on host. Both
-// spellings are accepted — acct:local@host and the actor URL itself (v1
-// precedent: ingest/inbox.go's service-actor webfinger accepts both) — and
+// lookupResource resolves a WebFinger resource to the actors it names on
+// host. Both spellings are accepted — acct:local@host and the actor URL itself
+// (v1 precedent: ingest/inbox.go's service-actor webfinger accepts both) — and
 // each is bound to the routed Host, which is what stops this origin from
-// answering for accounts hosted elsewhere.
-func (s *Service) lookupResource(ctx context.Context, resource, host string) (*store.APActor, error) {
+// answering for accounts hosted elsewhere. The acct form returns every actor
+// of the name, Person first; the URL form returns its one actor. Every actor
+// returned has passed the served-actor gate; a miss is NotFound.
+func (s *Service) lookupResource(ctx context.Context, resource, host string) ([]*store.APActor, error) {
 	if !strings.Contains(resource, "://") {
 		local, acctHost, err := ap.ParseHandle(resource)
 		if err != nil {
@@ -552,11 +778,38 @@ func (s *Service) lookupResource(ctx context.Context, resource, host string) (*s
 		if normalizeHost(acctHost) != host {
 			return nil, errors.NewNotFoundError("ap_actor", resource)
 		}
-		actor, err := s.actors.GetByOriginLocalPart(ctx, host, strings.ToLower(local))
+		listed, err := s.actors.ListByOriginLocalPart(ctx, host, strings.ToLower(local))
 		if err != nil {
 			return nil, err
 		}
-		return s.servedActorOrError(actor, host)
+		if len(listed) == 0 {
+			return nil, errors.NewNotFoundError("ap_actor", resource)
+		}
+		actors := make([]*store.APActor, 0, len(listed))
+		for i := range listed {
+			// Left out rather than refused: the name answers exactly as it
+			// would with no service Person row, so another actor of the name
+			// still resolves.
+			if s.servicePersonWithheld(&listed[i]) {
+				continue
+			}
+			withheld, err := s.groupWithheld(ctx, &listed[i])
+			if err != nil {
+				return nil, err
+			}
+			if withheld {
+				continue
+			}
+			actor, err := s.servedActorOrError(&listed[i], host)
+			if err != nil {
+				return nil, err
+			}
+			actors = append(actors, actor)
+		}
+		if len(actors) == 0 {
+			return nil, errors.NewNotFoundError("ap_actor", resource)
+		}
+		return actors, nil
 	}
 
 	parsed, err := url.Parse(resource)
@@ -578,7 +831,18 @@ func (s *Service) lookupResource(ctx context.Context, resource, host string) (*s
 	// another origin does not resolve here. servedActor is what enforces that,
 	// together with the actor_id check WebFinger needs most — its href is the
 	// value every remote resolver caches.
-	return s.servedActorOrError(actor, host)
+	withheld, err := s.groupWithheld(ctx, actor)
+	if err != nil {
+		return nil, err
+	}
+	if withheld {
+		return nil, errors.NewNotFoundError("ap_actor", resource)
+	}
+	served, err := s.servedActorOrError(actor, host)
+	if err != nil {
+		return nil, err
+	}
+	return []*store.APActor{served}, nil
 }
 
 // servedActorOrError runs the served-actor gate and hands back the actor, so
@@ -631,7 +895,11 @@ func (s *Service) logUnusableActor(actor *store.APActor, err error) {
 // re-fetches. Three handlers publishing one field cannot each carry their own
 // idea of when that field is trustworthy.
 //
-// Two conditions, both fail-closed:
+// Three conditions, all fail-closed:
+//
+//   - SWITCH. The service moderation Person is not served while the native
+//     community federation switch is off (servicePersonWithheld). A miss, so
+//     NotFound.
 //
 //   - HOST BINDING. The DID is global but the actor is not: serving a
 //     vanity-origin actor under another Host would publish a document whose id
@@ -646,7 +914,7 @@ func (s *Service) logUnusableActor(actor *store.APActor, err error) {
 //     fetched it. This is not a miss and must not be cached as one: it surfaces
 //     as a plain error, which the callers log and answer 500 for.
 func (s *Service) servedActor(actor *store.APActor, host string) (string, error) {
-	if actor.NormalizedOrigin != host {
+	if actor.NormalizedOrigin != host || s.servicePersonWithheld(actor) {
 		return "", errors.NewNotFoundError("ap_actor", actor.DID)
 	}
 	origin, err := actorOrigin(actor)
@@ -654,6 +922,15 @@ func (s *Service) servedActor(actor *store.APActor, host string) (string, error)
 		return "", err
 	}
 	return origin, nil
+}
+
+// servicePersonWithheld reports whether actor is the service moderation Person
+// while the native community federation switch is off. Switching off stops
+// serving it — WebFinger, the actor document and its outbox answer as for an
+// unknown actor — but keeps its row and sealed key, so switching on again
+// serves the same actor and key.
+func (s *Service) servicePersonWithheld(actor *store.APActor) bool {
+	return !s.nativeCommunityFederation && actor.DID == ModerationPersonDID
 }
 
 // actorOrigin recovers the scheme+host an actor was minted under from its

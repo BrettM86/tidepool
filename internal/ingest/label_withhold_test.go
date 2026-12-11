@@ -74,6 +74,19 @@ func (c *labelCommitter) attempt(t *testing.T, subject, val string, negate bool)
 	if negate {
 		l.Negated = &negate
 	}
+	return c.attemptLabel(t, l)
+}
+
+// commitExp commits a standing val on subject that lapses at exp.
+func (c *labelCommitter) commitExp(t *testing.T, subject, val, exp string) {
+	t.Helper()
+	require.NoError(t, c.attemptLabel(t, labeling.Label{URI: subject, Val: val, ExpiresAt: &exp}),
+		"commit label seq %d", c.seq+1)
+}
+
+// attemptLabel commits l at the next seq, advancing the seq on success.
+func (c *labelCommitter) attemptLabel(t *testing.T, l labeling.Label) error {
+	t.Helper()
 	if err := c.store.Commit(context.Background(), labels.Cursor{Epoch: 0, Seq: c.seq + 1}, c.sign(l)); err != nil {
 		return err
 	}

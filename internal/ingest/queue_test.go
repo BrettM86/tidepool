@@ -6,6 +6,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"tidepool/internal/ap"
+	"tidepool/internal/covesreports"
 	"tidepool/internal/errors"
 	"tidepool/internal/identity"
 	"tidepool/internal/store"
@@ -709,4 +711,49 @@ func TestQueueThrottleAtTheCapParksInsteadOfPoisoning(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, stored.ProcessedAt, "the event lands on the claim after the park")
 	assert.Nil(t, stored.FailedAt)
+}
+
+// TestQueueParkHonoursCovesRetryAfter: an event parked on Coves's 429s
+// waits at least the Retry-After Coves asked for when that is longer than
+// the park delay, and the park delay otherwise.
+func TestQueueParkHonoursCovesRetryAfter(t *testing.T) {
+	tests := []struct {
+		name       string
+		retryAfter time.Duration
+		min, max   time.Duration
+	}{
+		{name: "Retry-After longer than the park", retryAfter: 10 * time.Minute,
+			min: 10 * time.Minute, max: 10*time.Minute + 30*time.Second},
+		{name: "Retry-After shorter than the park", retryAfter: time.Second,
+			min: 2 * time.Minute, max: 2*time.Minute + 30*time.Second},
+		// Suggestion 6 (final review r5): an overflowing Retry-After
+		// (covesreports clamps it to the longest Duration) parks the Flag,
+		// and the Group's direct ordering key behind it, for an hour at
+		// most, as a peer's Retry-After holds an outbound delivery.
+		{name: "Retry-After past the cap", retryAfter: math.MaxInt64,
+			min: time.Hour, max: time.Hour},
+		{name: "Retry-After a day", retryAfter: 24 * time.Hour,
+			min: time.Hour, max: time.Hour},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+			events := &parkRecordingEvents{attempts: 1}
+			limited := fmt.Errorf("ingest: file report: %w", &covesreports.RateLimitedError{RetryAfter: test.retryAfter})
+			q, err := NewQueue(QueueOptions{
+				Events:    events,
+				Processor: &claimScriptedProcessor{results: []error{limited}},
+				Logger:    slog.New(slog.DiscardHandler),
+			})
+			require.NoError(t, err)
+			q.now = func() time.Time { return now }
+
+			q.processNext(context.Background())
+
+			require.Len(t, events.nextAttempts, 1, "the event is parked")
+			delay := events.nextAttempts[0].Sub(now)
+			assert.GreaterOrEqual(t, delay, test.min)
+			assert.LessOrEqual(t, delay, test.max)
+		})
+	}
 }

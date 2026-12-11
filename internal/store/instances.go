@@ -41,7 +41,8 @@ type InstanceDiscovery interface {
 	// Get returns host's row, or a NotFound error when there is none.
 	Get(ctx context.Context, host string) (*Instance, error)
 	// RecordSoftware stores a successful discovery: name, platform (both
-	// non-empty), version ("" when unknown) and fetchedAt.
+	// non-empty), version ("" when unknown) and fetchedAt, which is also the
+	// host's latest nodeinfo response (recorded; it decides nothing).
 	RecordSoftware(ctx context.Context, host, name, platform, version string, fetchedAt time.Time) error
 	// RecordFetchFailure stores a failed discovery: fetchedAt advances and
 	// any stored name, platform and version are kept; a platform never recorded
@@ -118,11 +119,12 @@ func (r *postgresInstances) RecordSoftware(ctx context.Context, host, name, plat
 		return errors.NewValidationError("fetched_at", "must be set")
 	}
 	_, err := r.db.ExecContext(ctx, `
-		INSERT INTO instances (host, software_name, platform, software_version, fetched_at)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO instances (host, software_name, platform, software_version, fetched_at, last_nodeinfo_response_at)
+		VALUES ($1, $2, $3, $4, $5, $5)
 		ON CONFLICT (host) DO UPDATE
 		SET software_name = EXCLUDED.software_name, platform = EXCLUDED.platform,
-			software_version = EXCLUDED.software_version, fetched_at = EXCLUDED.fetched_at`,
+			software_version = EXCLUDED.software_version, fetched_at = EXCLUDED.fetched_at,
+			last_nodeinfo_response_at = GREATEST(instances.last_nodeinfo_response_at, EXCLUDED.last_nodeinfo_response_at)`,
 		host, name, platform, version, fetchedAt)
 	if err != nil {
 		return fmt.Errorf("record instance software for %q: %w", host, err)

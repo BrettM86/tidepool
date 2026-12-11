@@ -7,6 +7,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2509,6 +2510,16 @@ func TestWaitForHost_SharesTheFetchTokenPool(t *testing.T) {
 		err := client.WaitForHost(ctx, "https://x.example/api/v3/community?id=1")
 		assert.ErrorIs(t, err, ErrRateLimitWait)
 	})
+}
+
+// A delta-seconds Retry-After too large for a time.Duration is the longest
+// wait, not a wrapped (short or negative) one.
+func TestParseRetryAfter_HugeDeltaSaturates(t *testing.T) {
+	now := time.Now()
+	for _, value := range []string{"9223372036854775807", "9300000000", "18446744073709551616"} {
+		assert.Equal(t, time.Duration(math.MaxInt64), parseRetryAfter(value, now), value)
+	}
+	assert.Equal(t, 120*time.Second, parseRetryAfter("120", now))
 }
 
 // TestFetchObject_OverrideWaitsDoNotCutASentAttempt: on an overridden host

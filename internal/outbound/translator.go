@@ -23,12 +23,19 @@ const contextActivityStreams = apobject.ContextActivityStreams
 type TranslatedActivity struct {
 	// ActivityID is the deterministic id the intent carries (consume.ActivityID).
 	ActivityID string
-	// Kind is the AP activity type: Create, Update, Delete, Like, Dislike, Undo.
+	// Kind is the AP activity type: Create, Update, Delete, Like, Dislike, Undo,
+	// or Announce for a Group-signed Announce.
 	Kind string
 	// Payload is the canonical wire activity JSON.
 	Payload []byte
 	// ParentATURI is the causal dependency copied onto the activity row.
 	ParentATURI string
+	// InnerKind is the wrapped activity's type on a Group-signed Announce.
+	InnerKind string
+	// ObjectATURI is, on a Group-signed Announce of a Create/Update, the
+	// at-uri of the post it publishes, so GET /ap/activity stops serving the
+	// Announce once that subject is deleted or held; empty otherwise.
+	ObjectATURI string
 }
 
 // Translator renders a consume.Intent into an AP activity. It owns the wire
@@ -76,72 +83,147 @@ func (t *Translator) Translate(actorID string, intent consume.Intent) (*Translat
 // comment renders a native comment as Create/Update{Note} (create/update) or a
 // bare Delete (delete).
 func (t *Translator) comment(actorID string, intent consume.CommentIntent) (*TranslatedActivity, error) {
-	if intent.CommunityAPID == "" {
-		return nil, errors.NewValidationError("communityApId", "must not be empty")
-	}
-	snap, err := apobject.ParseSnapshot(intent.Snapshot)
+	kind, parentATURI, activity, err := t.commentActivity(actorID, intent)
 	if err != nil {
 		return nil, err
 	}
+	return t.finish(intent.ID, kind, parentATURI, activity)
+}
+
+// commentActivity builds a native comment's Create/Update{Note} or bare
+// Delete and returns its type and the comment's causal parent with it.
+func (t *Translator) commentActivity(actorID string, intent consume.CommentIntent) (kind, parentATURI string, activity map[string]any, err error) {
+	if intent.CommunityAPID == "" {
+		return "", "", nil, errors.NewValidationError("communityApId", "must not be empty")
+	}
+	snap, err := apobject.ParseSnapshot(intent.Snapshot)
+	if err != nil {
+		return "", "", nil, err
+	}
 	atURI, _ := snap["atUri"].(string)
 	if atURI == "" {
-		return nil, errors.NewValidationError("snapshot.atUri", "must not be empty")
+		return "", "", nil, errors.NewValidationError("snapshot.atUri", "must not be empty")
 	}
 	objectURL := t.objectURL(atURI)
-	parentATURI, _ := snap["parentAtUri"].(string)
+	parentATURI, _ = snap["parentAtUri"].(string)
 
 	if intent.Op == "delete" {
-		return t.finish(intent.ID, "Delete", parentATURI,
-			t.deleteActivity(intent.ID, actorID, intent.CommunityAPID, objectURL))
+		return "Delete", parentATURI, t.deleteActivity(intent.ID, actorID, intent.CommunityAPID, objectURL), nil
 	}
 
 	record, _ := snap["record"].(map[string]any)
 	if err := apobject.CheckCommentRecordLimits(record); err != nil {
-		return nil, err
+		return "", "", nil, err
 	}
 	note := apobject.BuildNote(actorID, intent.CommunityAPID, intent.ParentAPID, objectURL, t.mediaSource(atURI), record)
-	kind := "Create"
+	kind = "Create"
 	if intent.Op == "update" {
 		kind = "Update"
 		apobject.SetUpdated(note, snap)
 	}
-	return t.finish(intent.ID, kind, parentATURI,
-		t.wrapActivity(kind, intent.ID, actorID, intent.CommunityAPID, note))
+	return kind, parentATURI, t.wrapActivity(kind, intent.ID, actorID, intent.CommunityAPID, note), nil
+}
+
+// groupFollowersSuffix is appended to a Group's actor id to name its
+// followers collection (the Group document's `followers`).
+const groupFollowersSuffix = "/followers"
+
+// GroupAnnounce wraps the inner activity of a post intent (Create/Update{Page}
+// or Delete), a comment intent (Create/Update{Note} or Delete) or a vote
+// intent (Like/Dislike, or the Undo embedding the original one), with actor =
+// authorActorID (the author, commenter or voter persona), in an Announce from
+// groupActorID. The inner activity is the one Translate renders for that
+// persona, so the Page or Note stays attributed to it and names the Group
+// (intent.CommunityAPID) in its addressing and `audience`; the Group signs
+// only the outer Announce, addressed like Lemmy's own community Announce: the
+// Group and Public in `to`, its followers in `cc`. InnerKind is the inner
+// activity's type.
+func (t *Translator) GroupAnnounce(groupActorID, authorActorID, announceID string, intent consume.Intent) (*TranslatedActivity, error) {
+	if groupActorID == "" {
+		return nil, errors.NewValidationError("groupActorID", "must not be empty")
+	}
+	if authorActorID == "" {
+		return nil, errors.NewValidationError("authorActorID", "must not be empty")
+	}
+	if announceID == "" {
+		return nil, errors.NewValidationError("announceID", "must not be empty")
+	}
+	var innerKind string
+	var inner map[string]any
+	var err error
+	switch typed := intent.(type) {
+	case consume.PostIntent:
+		innerKind, inner, err = t.postActivity(authorActorID, typed)
+	case consume.CommentIntent:
+		innerKind, _, inner, err = t.commentActivity(authorActorID, typed)
+	case consume.VoteIntent:
+		innerKind, inner, err = t.voteActivity(authorActorID, typed)
+	default:
+		return nil, errors.NewValidationError("intent", fmt.Sprintf("no Group Announce for %T", intent))
+	}
+	if err != nil {
+		return nil, err
+	}
+	// The embedded activity inherits the Announce's context.
+	delete(inner, "@context")
+	announced, err := t.finish(announceID, "Announce", "", map[string]any{
+		"@context": contextActivityStreams,
+		"id":       announceID,
+		"type":     "Announce",
+		"actor":    groupActorID,
+		"to":       []string{groupActorID, ap.PublicAudience},
+		"cc":       []string{groupActorID + groupFollowersSuffix},
+		"object":   inner,
+	})
+	if err != nil {
+		return nil, err
+	}
+	announced.InnerKind = innerKind
+	announced.ObjectATURI = linkedObjectATURI(innerKind, intent)
+	return announced, nil
 }
 
 // post renders a native post as Create/Update{Page} or a bare Delete.
 func (t *Translator) post(actorID string, intent consume.PostIntent) (*TranslatedActivity, error) {
-	if intent.CommunityAPID == "" {
-		return nil, errors.NewValidationError("communityApId", "must not be empty")
-	}
-	snap, err := apobject.ParseSnapshot(intent.Snapshot)
+	kind, activity, err := t.postActivity(actorID, intent)
 	if err != nil {
 		return nil, err
 	}
+	// A post has no causal parent, so the activity row carries none.
+	return t.finish(intent.ID, kind, "", activity)
+}
+
+// postActivity builds a native post's Create/Update{Page} or bare Delete and
+// returns its type with it.
+func (t *Translator) postActivity(actorID string, intent consume.PostIntent) (string, map[string]any, error) {
+	if intent.CommunityAPID == "" {
+		return "", nil, errors.NewValidationError("communityApId", "must not be empty")
+	}
+	snap, err := apobject.ParseSnapshot(intent.Snapshot)
+	if err != nil {
+		return "", nil, err
+	}
 	atURI, _ := snap["atUri"].(string)
 	if atURI == "" {
-		return nil, errors.NewValidationError("snapshot.atUri", "must not be empty")
+		return "", nil, errors.NewValidationError("snapshot.atUri", "must not be empty")
 	}
 	objectURL := t.objectURL(atURI)
 
 	if intent.Op == "delete" {
-		// A post has no causal parent, so the activity row carries none.
-		return t.finish(intent.ID, "Delete", "",
-			t.deleteActivity(intent.ID, actorID, intent.CommunityAPID, objectURL))
+		return "Delete", t.deleteActivity(intent.ID, actorID, intent.CommunityAPID, objectURL), nil
 	}
 
 	record, _ := snap["record"].(map[string]any)
 	page, err := apobject.BuildPage(actorID, intent.CommunityAPID, objectURL, t.mediaSource(atURI), record)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	kind := "Create"
 	if intent.Op == "update" {
 		kind = "Update"
 		apobject.SetUpdated(page, snap)
 	}
-	return t.finish(intent.ID, kind, "",
-		t.wrapActivity(kind, intent.ID, actorID, intent.CommunityAPID, page))
+	return kind, t.wrapActivity(kind, intent.ID, actorID, intent.CommunityAPID, page), nil
 }
 
 // vote renders a Like/Dislike (create) or the Undo of one (undo). An Undo
@@ -149,21 +231,31 @@ func (t *Translator) post(actorID string, intent consume.PostIntent) (*Translate
 // object fails Lemmy's parse, so the inner {type, id, actor, object} is spelled
 // out.
 func (t *Translator) vote(actorID string, intent consume.VoteIntent) (*TranslatedActivity, error) {
+	kind, activity, err := t.voteActivity(actorID, intent)
+	if err != nil {
+		return nil, err
+	}
+	return t.finish(intent.ID, kind, "", activity)
+}
+
+// voteActivity builds a vote's Like/Dislike or the Undo of one and returns
+// its type with it.
+func (t *Translator) voteActivity(actorID string, intent consume.VoteIntent) (string, map[string]any, error) {
 	if intent.CommunityAPID == "" {
-		return nil, errors.NewValidationError("communityApId", "must not be empty")
+		return "", nil, errors.NewValidationError("communityApId", "must not be empty")
 	}
 	if intent.SubjectAPID == "" {
-		return nil, errors.NewValidationError("subjectApId", "must not be empty")
+		return "", nil, errors.NewValidationError("subjectApId", "must not be empty")
 	}
 	voteType, err := voteActivityType(intent.Direction)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	community := intent.CommunityAPID
 
 	if intent.Op == "undo" {
 		if intent.InnerActivityID == "" {
-			return nil, errors.NewValidationError("innerActivityId", "an Undo must name the activity it withdraws")
+			return "", nil, errors.NewValidationError("innerActivityId", "an Undo must name the activity it withdraws")
 		}
 		activity := map[string]any{
 			"@context": contextActivityStreams,
@@ -181,7 +273,7 @@ func (t *Translator) vote(actorID string, intent consume.VoteIntent) (*Translate
 				"audience": community,
 			},
 		}
-		return t.finish(intent.ID, "Undo", "", activity)
+		return "Undo", activity, nil
 	}
 
 	activity := map[string]any{
@@ -194,7 +286,7 @@ func (t *Translator) vote(actorID string, intent consume.VoteIntent) (*Translate
 		"cc":       []string{community},
 		"audience": community,
 	}
-	return t.finish(intent.ID, voteType, "", activity)
+	return voteType, activity, nil
 }
 
 // wrapActivity wraps a rendered object (Note/Page) in the outer Create/Update

@@ -637,3 +637,97 @@ func rawAcceptedAt(t *testing.T, database *sql.DB, atURI string) *time.Time {
 	}
 	return &accepted.Time
 }
+
+// A Group-signed delivery's ordering key is the (Group, inbox) pair and its
+// community is kill_switch_community, so the operator's community-scoped
+// cancel and redrive (POST /admin/outbound/cancel and /redrive with
+// {"community": "<Group actor id>"}) must match the Group rows by that column.
+const (
+	delGroupActorID = "https://coves.social/ap/actor/did:plc:delgroup00000000000000000"
+	delGroupInbox   = "https://lemmy.test/inbox"
+)
+
+// seedGroupDelivery inserts a Group-signed Accept and its delivery, shaped as
+// outbound.EnqueueGroupDelivery writes them.
+func seedGroupDelivery(t *testing.T, database *sql.DB, activityID string) {
+	t.Helper()
+	ctx := context.Background()
+	seedActivity(t, NewOutboundActivities(database), OutboundActivity{
+		ActivityID: activityID,
+		ActorDID:   "did:plc:delgroup00000000000000000",
+		Kind:       "Accept",
+		Payload:    []byte(`{"type":"Accept","object":{"type":"Follow","actor":"https://lemmy.test/u/alice"}}`),
+	})
+	_, err := NewOutboundDeliveries(database).Enqueue(ctx, OutboundDelivery{
+		ActivityID:          activityID,
+		TargetInbox:         delGroupInbox,
+		OrderingKey:         delGroupActorID + " " + delGroupInbox,
+		KillSwitchCommunity: delGroupActorID,
+	})
+	require.NoError(t, err)
+}
+
+func TestOutboundDeliveries_CancelForCommunityCoversGroupRows(t *testing.T) {
+	database := deliveryTestDB(t)
+	repo := NewOutboundDeliveries(database)
+	ctx := context.Background()
+	seedGroupDelivery(t, database, delActivityID)
+
+	// A community delivery whose ordering key is a different community.
+	other := testActivity()
+	other.ActivityID = delOtherActivityID
+	seedActivity(t, NewOutboundActivities(database), other)
+	_, err := repo.Enqueue(ctx, OutboundDelivery{
+		ActivityID: delOtherActivityID, TargetInbox: delTargetInbox, OrderingKey: delOrderingKey,
+	})
+	require.NoError(t, err)
+
+	cancelled, err := repo.CancelForCommunity(ctx, delGroupActorID)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, cancelled, "the Group's pending delivery is cancelled by its actor id")
+
+	got, err := repo.Get(ctx, delActivityID, delGroupInbox)
+	require.NoError(t, err)
+	assert.Equal(t, DeliveryStateCancelled, got.State)
+	got, err = repo.Get(ctx, delOtherActivityID, delTargetInbox)
+	require.NoError(t, err)
+	assert.Equal(t, DeliveryStatePending, got.State, "another community's delivery is untouched")
+}
+
+func TestOutboundDeliveries_RedrivePoisonedByCommunityCoversGroupRows(t *testing.T) {
+	database := deliveryTestDB(t)
+	repo := NewOutboundDeliveries(database)
+	ctx := context.Background()
+	seedGroupDelivery(t, database, delActivityID)
+	_, err := database.ExecContext(ctx,
+		`UPDATE outbound_deliveries SET state = 'poisoned' WHERE activity_id = $1`, delActivityID)
+	require.NoError(t, err)
+
+	redriven, superseded, err := repo.RedrivePoisoned(ctx, "", delOrderingKey)
+	require.NoError(t, err)
+	assert.Zero(t, redriven, "another community's redrive leaves the Group row poisoned")
+	assert.Zero(t, superseded)
+
+	redriven, superseded, err = repo.RedrivePoisoned(ctx, "", delGroupActorID)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, redriven, "the Group's poisoned delivery is redriven by its actor id")
+	assert.Zero(t, superseded)
+	got, err := repo.Get(ctx, delActivityID, delGroupInbox)
+	require.NoError(t, err)
+	assert.Equal(t, DeliveryStatePending, got.State)
+}
+
+// The Group-row discriminator is tied to the ordering key: a row with
+// kill_switch_community set must be ordered on "<that id> <inbox>".
+func TestOutboundDeliveries_GroupRowOrderingKeyMustStartWithItsGroup(t *testing.T) {
+	database := deliveryTestDB(t)
+	ctx := context.Background()
+	seedActivity(t, NewOutboundActivities(database), testActivity())
+	_, err := NewOutboundDeliveries(database).Enqueue(ctx, OutboundDelivery{
+		ActivityID:          delActivityID,
+		TargetInbox:         delTargetInbox,
+		OrderingKey:         delOrderingKey,
+		KillSwitchCommunity: delGroupActorID,
+	})
+	require.Error(t, err, "a community ordering key with a Group discriminator is refused")
+}

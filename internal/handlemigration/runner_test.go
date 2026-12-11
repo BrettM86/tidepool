@@ -437,7 +437,7 @@ func TestFinalizeHandleRename_RollsBackCallbackAndEvent(t *testing.T) {
 	require.Equal(t, actor.ID, newOwner)
 	beforeEvents := h.identityHandles(t, did)
 	callbackError := errors.New("reject transaction after identity append")
-	renamed, err := h.actors.FinalizeHandleRename(t.Context(), did, newHandle,
+	renamed, err := h.actors.FinalizeHandleRename(t.Context(), did, newHandle, repo.LockCommitsTx,
 		func(ctx context.Context, tx *sql.Tx, renamed *store.BridgedActor) error {
 			if renamed == nil {
 				return errors.New("finalize callback received nil actor")

@@ -252,6 +252,21 @@ func (r *Refresher) refreshOne(ctx context.Context, d dueRow) (committed bool, e
 		return false, nil
 	}
 
+	hostedGroup, err := isHostedGroupSubject(ctx, r.db, mapping.ATURI)
+	if err != nil {
+		r.logger.Error("stats refresh: hosted Group subject check failed", "subject", d.subject, "error", err)
+		return false, fmt.Errorf("stats refresh: %w", err) // transient: leave dirty
+	}
+	if hostedGroup {
+		// A remote author's post or comment in a hosted Group: Coves polls
+		// its counts (getVoteAggregates), and stamping would rewrite the
+		// record to a CID no stored activity maps and repin an acceptance
+		// into a community repo Tidepool holds no key for. Permanent: advance.
+		r.logger.Debug("stats refresh: skip, hosted Group subject; advancing watermark", "subject", d.subject, "at_uri", mapping.ATURI)
+		r.advance(ctx, d.subject, d.updatedAt)
+		return false, nil
+	}
+
 	committed, err = r.emitter.EmitBridgedStats(ctx, mapping, d.upvotes, d.downvotes, d.updatedAt)
 	switch {
 	case err == nil:

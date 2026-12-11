@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"database/sql"
 
 	"tidepool/internal/ap"
 )
@@ -23,10 +24,28 @@ type VoteAggregator interface {
 	// drops a vote that arrives with "".
 	ApplyVote(ctx context.Context, vote *ap.Object, communityIRI string) error
 
+	// ApplyDirectVote records one Like or Dislike the Coves inbox received
+	// directly, signed by its voter (vote.Actor is that signer), that the
+	// direct-delivery gate admitted for the hosted Group groupActorID. The
+	// aggregator stores it as verified by its signature, with no fetch.
+	// counted, when not nil, runs inside the transaction that writes the
+	// vote's vote_events row, and only when one is written; its error rolls
+	// the vote back.
+	ApplyDirectVote(ctx context.Context, vote *ap.Object, groupActorID string,
+		counted func(ctx context.Context, tx *sql.Tx) error) error
+
 	// RetractVote undoes a previously applied vote (Undo{Like|Dislike});
 	// vote is the inner activity being undone. communityIRI is the
 	// announcing community's AP id; ingest never passes "" (bare undos of
 	// votes are dropped before they reach the aggregator), and the
 	// aggregator drops a retraction that arrives with "".
 	RetractVote(ctx context.Context, vote *ap.Object, communityIRI string) error
+
+	// RetractDirectVote undoes a vote applied by ApplyDirectVote, for an
+	// Undo the direct-delivery gate admitted for the hosted Group
+	// groupActorID; vote.Actor is the Undo's signer. retracted, when not
+	// nil, runs inside the transaction that marks a vote_events row undone,
+	// and only when one is; its error rolls the retraction back.
+	RetractDirectVote(ctx context.Context, vote *ap.Object, groupActorID string,
+		retracted func(ctx context.Context, tx *sql.Tx) error) error
 }

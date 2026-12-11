@@ -198,6 +198,31 @@ func (v *recordingVotes) RetractVote(ctx context.Context, vote *ap.Object, commu
 	return nil
 }
 
+func (v *recordingVotes) ApplyDirectVote(ctx context.Context, vote *ap.Object, groupActorID string,
+	counted func(context.Context, *sql.Tx) error) error {
+	v.mu.Lock()
+	v.applied = append(v.applied, vote.Type+" "+refID(vote.Object))
+	v.appliedIn = append(v.appliedIn, groupActorID)
+	delegate := v.delegate
+	v.mu.Unlock()
+	if delegate != nil {
+		return delegate.ApplyDirectVote(ctx, vote, groupActorID, counted)
+	}
+	return nil
+}
+
+func (v *recordingVotes) RetractDirectVote(ctx context.Context, vote *ap.Object, groupActorID string,
+	retracted func(context.Context, *sql.Tx) error) error {
+	v.mu.Lock()
+	v.retracted = append(v.retracted, vote.Type+" "+refID(vote.Object))
+	delegate := v.delegate
+	v.mu.Unlock()
+	if delegate != nil {
+		return delegate.RetractDirectVote(ctx, vote, groupActorID, retracted)
+	}
+	return nil
+}
+
 type harness struct {
 	t *testing.T
 
@@ -260,6 +285,9 @@ type harness struct {
 	// onInbox, when set, runs inside every POST to a captured shared inbox
 	// with its body, outside mu and before the answer.
 	onInbox func(body []byte)
+	// handlerExtras, when set, adjusts the HandlerOptions rebuildDispatch
+	// builds (the hosted-Group follow wiring sets its fields through it).
+	handlerExtras func(*HandlerOptions)
 }
 
 // serviceRSAKey is generated once: the bridge service actor's key is not
@@ -515,23 +543,50 @@ func newHarnessWithRepoOptions(t *testing.T, repoOptions []repo.Option, options 
 	})
 	require.NoError(t, err)
 
-	h.inbox, err = NewInbox(InboxOptions{
-		Verifier: ap.NewVerifier(h.client),
-		Events:   events,
-		Queue:    h.queue,
-		Service:  h.service,
-		Fetcher:  h.client,
-	})
+	h.inbox, err = NewInbox(h.inboxOptions())
 	require.NoError(t, err)
 
 	h.admin, err = NewAdmin(h.adminOptions())
 	require.NoError(t, err)
 
+	h.rebuildRouter()
+	return h
+}
+
+// inboxOptions is the harness's Inbox wiring, shared by newHarness and by
+// rebuildInbox.
+func (h *harness) inboxOptions() InboxOptions {
+	return InboxOptions{
+		Verifier:     ap.NewVerifier(h.client),
+		Events:       h.events,
+		Queue:        h.queue,
+		Service:      h.service,
+		Fetcher:      h.client,
+		BlockedHosts: store.NewBlockedHosts(h.db),
+		HostContacts: store.NewHostContacts(h.db),
+	}
+}
+
+// rebuildInbox rebuilds the Inbox over the harness wiring with extras
+// applied, and the router over it. Call it before any delivery.
+func (h *harness) rebuildInbox(extras func(*InboxOptions)) {
+	h.t.Helper()
+	options := h.inboxOptions()
+	if extras != nil {
+		extras(&options)
+	}
+	inbox, err := NewInbox(options)
+	require.NoError(h.t, err)
+	h.inbox = inbox
+	h.rebuildRouter()
+}
+
+// rebuildRouter mounts the current Inbox and Admin on a fresh router.
+func (h *harness) rebuildRouter() {
 	router := chi.NewRouter()
 	h.inbox.Routes(router)
 	h.admin.Routes(router)
 	h.router = router
-	return h
 }
 
 // useConcreteLinkPreviews rebuilds the materializer with the real
@@ -554,7 +609,7 @@ func (h *harness) useConcreteLinkPreviews() {
 func (h *harness) rebuildDispatch(materializer *materialize.Materializer, fetcher Fetcher, queueOptions QueueOptions) {
 	h.t.Helper()
 	h.mat = materializer
-	handler, err := NewHandler(HandlerOptions{
+	handlerOptions := HandlerOptions{
 		Materializer:   h.mat,
 		Fetcher:        fetcher,
 		Objects:        h.objects,
@@ -568,7 +623,11 @@ func (h *harness) rebuildDispatch(materializer *materialize.Materializer, fetche
 		Echo:           h.classifier,
 		ServiceActorID: h.service.ID,
 		Logger:         slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-	})
+	}
+	if h.handlerExtras != nil {
+		h.handlerExtras(&handlerOptions)
+	}
+	handler, err := NewHandler(handlerOptions)
 	require.NoError(h.t, err)
 	h.handler = handler
 	queueOptions.Events = h.events
@@ -587,15 +646,17 @@ func (h *harness) rebuildDispatch(materializer *materialize.Materializer, fetche
 // handler, and backfill recorder.
 func (h *harness) adminOptions() AdminOptions {
 	return AdminOptions{
-		Token:        testAdminToken,
-		Client:       h.client,
-		Materializer: h.mat,
-		Communities:  h.communities,
-		Actors:       h.actors,
-		Service:      h.service,
-		Backfill:     h.backfills,
-		Sweeper:      h.handler,
-		BanReplayer:  NewBanReplayer(h.handler, h.events),
+		Token:          testAdminToken,
+		BlockedHosts:   store.NewBlockedHosts(h.db),
+		GroupFollowers: store.NewGroupFollowers(h.db),
+		Client:         h.client,
+		Materializer:   h.mat,
+		Communities:    h.communities,
+		Actors:         h.actors,
+		Service:        h.service,
+		Backfill:       h.backfills,
+		Sweeper:        h.handler,
+		BanReplayer:    NewBanReplayer(h.handler, h.events),
 		// The outbound stores production wires (the operator purge and the
 		// task-15 queue endpoints read them).
 		Deliveries:    store.NewOutboundDeliveries(h.db),
@@ -842,10 +903,23 @@ func (h *harness) deliverTo(path string, actor *remoteActor, activity map[string
 
 // deliverToUserInbox posts to the Coves user origin's /ap/inbox — the inbox
 // every persona advertises — through the exported handler the user origin
-// mounts (the harness router serves only the bridge host's paths).
+// mounts (the harness router serves only the bridge host's paths). The
+// request is addressed to the user origin's host (groupFollowOrigin), as
+// production routes it.
 func (h *harness) deliverToUserInbox(actor *remoteActor, activity map[string]any) int {
 	h.t.Helper()
-	return h.deliverThrough(h.inbox.InboxHandler(), "/ap/inbox", actor, activity)
+	code, err := deliverSignedAt(h.inbox.InboxHandler(), groupFollowOrigin, "/ap/inbox", actor, activity)
+	require.NoError(h.t, err)
+	return code
+}
+
+// deliverRawToUserInbox is deliverToUserInbox for a body the caller wrote by
+// hand: body is signed and POSTed exactly as given.
+func (h *harness) deliverRawToUserInbox(actor *remoteActor, body []byte) int {
+	h.t.Helper()
+	code, err := deliverRawSignedAt(h.inbox.InboxHandler(), groupFollowOrigin, "/ap/inbox", actor, body)
+	require.NoError(h.t, err)
+	return code
 }
 
 func (h *harness) deliverThrough(handler http.Handler, path string, actor *remoteActor, activity map[string]any) int {
@@ -859,11 +933,23 @@ func (h *harness) deliverThrough(handler http.Handler, path string, actor *remot
 // off the test goroutine (a fake peer's httptest handler), which must not call
 // require.
 func deliverSigned(handler http.Handler, path string, actor *remoteActor, activity map[string]any) (int, error) {
+	return deliverSignedAt(handler, "https://"+bridgeHost, path, actor, activity)
+}
+
+// deliverSignedAt is deliverSigned with the request addressed to origin
+// (scheme and host) instead of the bridge host.
+func deliverSignedAt(handler http.Handler, origin, path string, actor *remoteActor, activity map[string]any) (int, error) {
 	body, err := json.Marshal(activity)
 	if err != nil {
 		return 0, err
 	}
-	req := httptest.NewRequest(http.MethodPost, "https://"+bridgeHost+path, bytes.NewReader(body))
+	return deliverRawSignedAt(handler, origin, path, actor, body)
+}
+
+// deliverRawSignedAt signs body as actor and POSTs those exact bytes to
+// origin+path.
+func deliverRawSignedAt(handler http.Handler, origin, path string, actor *remoteActor, body []byte) (int, error) {
+	req := httptest.NewRequest(http.MethodPost, origin+path, bytes.NewReader(body))
 	req.Header.Set("Content-Type", ap.ContentTypeActivityJSON)
 	if err := actor.signer().SignRequest(req, body); err != nil {
 		return 0, err

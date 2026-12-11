@@ -5,9 +5,12 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 
 	"tidepool/internal/consume"
 	"tidepool/internal/errors"
+	"tidepool/internal/groupcache"
 	"tidepool/internal/store"
 )
 
@@ -66,7 +69,15 @@ type Purger struct {
 	prefs       store.FederationPrefs
 	actors      store.APActors
 	communities store.Communities
-	logger      *slog.Logger
+	hosted      store.HostedCommunities
+	followers   store.GroupFollowers
+	states      *store.AnnounceStates
+	// groupCache is WithGroupCache's cache; nil means no-op.
+	groupCache groupcache.Invalidator
+	logger     *slog.Logger
+	// nativeCommunityFederation is the native community federation switch
+	// (WithNativeCommunityFederation); off by default.
+	nativeCommunityFederation bool
 }
 
 // NewPurger builds the destructive tier. The stores are defaulted from db, as
@@ -81,6 +92,9 @@ func NewPurger(db *sql.DB, userOrigin string, enqueuer *Enqueuer) *Purger {
 		prefs:       store.NewFederationPrefs(db),
 		actors:      store.NewAPActors(db),
 		communities: store.NewCommunities(db),
+		hosted:      store.NewHostedCommunities(db),
+		followers:   store.NewGroupFollowers(db),
+		states:      store.NewAnnounceStates(db),
 		logger:      slog.Default(),
 	}
 }
@@ -91,6 +105,22 @@ func (p *Purger) WithLogger(logger *slog.Logger) *Purger {
 	if logger != nil {
 		p.logger = logger
 	}
+	return p
+}
+
+// WithNativeCommunityFederation returns the purger with the native community
+// federation switch set. While it is off a hosted Group does not federate, so
+// the purge owes a Group vote's Undo to the resume replay instead of
+// announcing it (the worker would cancel the Announce).
+func (p *Purger) WithNativeCommunityFederation(on bool) *Purger {
+	p.nativeCommunityFederation = on
+	return p
+}
+
+// WithGroupCache returns the purger with the Group cache it invalidates after
+// an author purge commits (nil means no-op).
+func (p *Purger) WithGroupCache(cache groupcache.Invalidator) *Purger {
+	p.groupCache = cache
 	return p
 }
 
@@ -129,6 +159,10 @@ func (p *Purger) DeleteRemoteContent(ctx context.Context, did string) error {
 	if err != nil {
 		return err
 	}
+	groupVotes, liveVotes, err := p.groupVotes(ctx, did, liveVotes)
+	if err != nil {
+		return err
+	}
 	retractable, unaddressable, err := p.addressableVotes(ctx, did, liveVotes)
 	if err != nil {
 		return err
@@ -139,6 +173,13 @@ func (p *Purger) DeleteRemoteContent(ctx context.Context, did string) error {
 		return fmt.Errorf("purge %s: begin: %w", did, err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// First, so each Group's row is locked before any delivery row is
+	// written in this transaction (lock order: hosted_communities row, then
+	// delivery rows).
+	if err := p.undoGroupVotes(ctx, tx, did, groupVotes); err != nil {
+		return err
+	}
 
 	if err := p.enqueuer.EnqueueFanOut(ctx, tx, did, "", consume.PersonDeleteIntent{
 		ActorDID: did,
@@ -180,13 +221,27 @@ func (p *Purger) DeleteRemoteContent(ctx context.Context, did string) error {
 		return fmt.Errorf("tombstone actor %s: %w", did, err)
 	}
 
+	// A Group's outbox leaves out a tombstoned author's posts and its
+	// moderators collection a tombstoned moderator, so every Group showing
+	// the actor is invalidated once the tombstone commits.
+	var showingGroups []string
+	if p.groupCache != nil {
+		showingGroups, err = p.states.GroupsShowingActorTx(ctx, tx, did)
+		if err != nil {
+			return fmt.Errorf("purge %s: %w", did, err)
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("purge %s: commit: %w", did, err)
+	}
+	for _, groupDID := range showingGroups {
+		p.groupCache.Invalidate(groupDID)
 	}
 	p.logger.Info("destructive opt-out applied; the withdrawal is irreversible",
 		slog.String("did", did),
 		slog.Int("inboxes", len(targets)),
-		slog.Int("votes_retracted", len(retractable)),
+		slog.Int("votes_retracted", len(retractable)+len(groupVotes)),
 		slog.Int("votes_unaddressable", len(unaddressable)))
 	return nil
 }
@@ -324,4 +379,126 @@ func (p *Purger) addressableVotes(ctx context.Context, did string, votes []store
 		})
 	}
 	return out, unaddressable, nil
+}
+
+// Group vote activity id operations, shared with the hosted-community
+// fan-out (internal/fanout), which derives a Group-announced vote's inner
+// Like/Dislike and Undo ids under them, apart from the direct path's.
+const (
+	GroupVoteOperationCast = "group vote"
+	GroupVoteOperationUndo = "group undo"
+)
+
+// GroupVoteAnnounceID is the id of a hosted Group's Announce of the vote at
+// voteURI's activity op ("create" or "undo") at seq.
+func GroupVoteAnnounceID(userOrigin, voteURI, op string, seq int) string {
+	return consume.ActivityID(userOrigin, voteURI, "group announce "+op, seq)
+}
+
+// groupVote is a standing vote a hosted Group announced, with what its
+// Undo needs: the Group and the voter's persona actor id. Both are read
+// before the transaction opens.
+type groupVote struct {
+	vote         store.OutboundVote
+	group        *store.HostedCommunity
+	voterActorID string
+}
+
+// groupVotes splits off the standing votes in hosted Groups (their rows'
+// community is a minted Group), returned first, from the rest. A Group that
+// is no longer served (deleted) leaves its votes with the rest, which then
+// retract them locally only: their community has no bridged row.
+func (p *Purger) groupVotes(ctx context.Context, did string, votes []store.OutboundVote) ([]groupVote, []store.OutboundVote, error) {
+	var grouped []groupVote
+	rest := make([]store.OutboundVote, 0, len(votes))
+	voterActorID := ""
+	for _, vote := range votes {
+		minted, err := p.hosted.IsMintedGroup(ctx, vote.CommunityDID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !minted {
+			rest = append(rest, vote)
+			continue
+		}
+		group, err := p.hosted.GetServable(ctx, vote.CommunityDID, true)
+		if errors.IsNotFound(err) {
+			rest = append(rest, vote)
+			continue
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("read hosted Group %s for vote %s: %w", vote.CommunityDID, vote.VoteATURI, err)
+		}
+		if voterActorID == "" {
+			actor, err := p.actors.GetByDID(ctx, did)
+			if err != nil {
+				return nil, nil, fmt.Errorf("read persona of %s for its Group votes: %w", did, err)
+			}
+			voterActorID = actor.ActorID
+		}
+		grouped = append(grouped, groupVote{vote: vote, group: group, voterActorID: voterActorID})
+	}
+	// The purge locks each Group's row in this order: one order for every
+	// purge, so two never wait on each other's Groups.
+	slices.SortStableFunc(grouped, func(a, b groupVote) int { return strings.Compare(a.group.DID, b.group.DID) })
+	return grouped, rest, nil
+}
+
+// undoGroupVotes retracts the voter's standing votes in hosted Groups and
+// marks them undone, as undoLiveVotes does for the direct path. Each Undo is
+// the Group's Announce of the voter's Undo to the Group's followers while
+// the Group federates; while it does not, the Undo is owed to the resume
+// replay (store.UnsentUndoOwed). A vote already retracting keeps the Undo
+// its retraction queued or owes, and is only marked undone.
+func (p *Purger) undoGroupVotes(ctx context.Context, tx *sql.Tx, did string, votes []groupVote) error {
+	for _, gv := range votes {
+		federation, err := p.hosted.GetFederationStateForUpdateTx(ctx, tx, gv.group.DID)
+		if err != nil {
+			return fmt.Errorf("lock hosted Group %s for vote %s: %w", gv.group.DID, gv.vote.VoteATURI, err)
+		}
+		vote := gv.vote
+		vote.DeliveredState = store.DeliveredStateUndone
+		if vote.RetractionActivityID != "" {
+			if _, err := p.votes.UpsertTx(ctx, tx, vote); err != nil {
+				return fmt.Errorf("retract vote %s: %w", vote.VoteATURI, err)
+			}
+			continue
+		}
+		vote.RetractionActivityID = consume.ActivityID(p.userOrigin, vote.VoteATURI, GroupVoteOperationUndo, vote.ActivitySeq+1)
+		// A Group vote row from before a restart with the switch off still
+		// stands: with the switch off the Group does not federate.
+		federates := federation.Federates(p.nativeCommunityFederation)
+		if !federates {
+			vote.UnsentTransition = store.UnsentUndoOwed
+		}
+		bumped, err := p.votes.UpsertTx(ctx, tx, vote)
+		if err != nil {
+			return fmt.Errorf("retract vote %s: %w", vote.VoteATURI, err)
+		}
+		if !federates {
+			continue
+		}
+		activity, err := p.enqueuer.translator.GroupAnnounce(gv.group.ActorID, gv.voterActorID,
+			GroupVoteAnnounceID(p.userOrigin, vote.VoteATURI, consume.OperationUndo, bumped.ActivitySeq),
+			consume.VoteIntent{
+				Op:              consume.OperationUndo,
+				VoteATURI:       vote.VoteATURI,
+				SubjectAPID:     vote.SubjectAPID,
+				Direction:       vote.Direction,
+				ID:              vote.RetractionActivityID,
+				InnerActivityID: vote.CurrentActivityID,
+				CommunityAPID:   gv.group.ActorID,
+			})
+		if err != nil {
+			return fmt.Errorf("translate the Group's Undo of vote %s: %w", vote.VoteATURI, err)
+		}
+		inboxes, err := p.followers.AcceptedInboxesTx(ctx, tx, gv.group.DID)
+		if err != nil {
+			return err
+		}
+		if err := p.enqueuer.EnqueueGroupAnnounce(ctx, tx, gv.group.DID, gv.group.ActorID, did, activity, inboxes); err != nil {
+			return err
+		}
+	}
+	return nil
 }

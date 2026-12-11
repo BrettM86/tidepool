@@ -58,6 +58,8 @@ type MediaGate struct {
 
 // MediaGateInput is one delivery as the gate sees it.
 type MediaGateInput struct {
+	// Kind is the activity's kind as its author's rules read it
+	// (OutboundActivity.AuthorKind): a Group's Announce of a Create is a Create.
 	Kind       string
 	Payload    []byte
 	MediaReady bool
@@ -201,21 +203,40 @@ func classifyMediaFailure(status int, err error) MediaFailureClass {
 	}
 }
 
+// imageCarrier is the part of an AP object that carries Tidepool's images.
+type imageCarrier struct {
+	Content    string `json:"content"`
+	Attachment []struct {
+		URL string `json:"url"`
+	} `json:"attachment"`
+}
+
 // payloadImageURLs returns the distinct image URLs under prefix in a stored
 // activity's object, sorted: content <img src> and attachment[].url, the two
-// places Tidepool itself writes images. source.content is not read: it holds
-// author text verbatim, code facets included, so image syntax there need not
-// be an image. A payload that does not decode carries none.
+// places Tidepool itself writes images. A Group's Announce carries the object
+// one level down, as its inner activity's object. source.content is not read:
+// it holds author text verbatim, code facets included, so image syntax there
+// need not be an image. A payload that does not decode carries none.
 func payloadImageURLs(payload []byte, prefix string) []string {
 	var activity struct {
-		Object struct {
-			Content    string `json:"content"`
-			Attachment []struct {
-				URL string `json:"url"`
-			} `json:"attachment"`
-		} `json:"object"`
+		Type   string          `json:"type"`
+		Object json.RawMessage `json:"object"`
 	}
 	if err := json.Unmarshal(payload, &activity); err != nil {
+		return nil
+	}
+	objectJSON := activity.Object
+	if activity.Type == "Announce" {
+		var inner struct {
+			Object json.RawMessage `json:"object"`
+		}
+		if err := json.Unmarshal(objectJSON, &inner); err != nil {
+			return nil
+		}
+		objectJSON = inner.Object
+	}
+	var object imageCarrier
+	if err := json.Unmarshal(objectJSON, &object); err != nil {
 		return nil
 	}
 	found := make(map[string]struct{})
@@ -224,10 +245,10 @@ func payloadImageURLs(payload []byte, prefix string) []string {
 			found[candidate] = struct{}{}
 		}
 	}
-	for _, src := range htmlImageSources(activity.Object.Content) {
+	for _, src := range htmlImageSources(object.Content) {
 		add(src)
 	}
-	for _, attachment := range activity.Object.Attachment {
+	for _, attachment := range object.Attachment {
 		add(attachment.URL)
 	}
 	urls := make([]string, 0, len(found))

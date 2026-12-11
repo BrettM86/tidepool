@@ -94,6 +94,10 @@ func TestComposeCovesAppView_HandleWellKnownHostsCoverStackHandles(t *testing.T)
 		// lane's 8-character persona): PDS_SERVICE_HANDLE_DOMAINS gains
 		// .coves-users.test, and the reference PDS answers for them too.
 		".coves-users.test": "localhost:3001",
+		// Hosted community accounts c-<name>.coves-appview.test: Coves's
+		// community.create provisions them under its instance domain, which
+		// PDS_SERVICE_HANDLE_DOMAINS gains too.
+		".coves-appview.test": "localhost:3001",
 	}
 
 	composePath := filepath.Join("..", "..", "docker-compose.e2e.yml")
@@ -241,4 +245,88 @@ func composeCommandText(t *testing.T, serviceName string, node yaml.Node) string
 		t.Fatalf("service %q: entrypoint/command has a bare $ that Compose interpolates (write $$ for the shell):\n%s", serviceName, text)
 	}
 	return out.String()
+}
+
+// TestComposeCovesAppView_ServerAccountUnderInstanceDID checks the server
+// account wiring. coves-server-account creates the account on the reference
+// PDS under the AppView's INSTANCE_DID and writes its did:web document to the
+// server-did-document volume, which handle-tls serves; coves-appview starts
+// after it and logs in with the same handle and password, unless no document
+// was written (a Coves without cmd/provision-server-account).
+func TestComposeCovesAppView_ServerAccountUnderInstanceDID(t *testing.T) {
+	compose := loadE2ECompose(t)
+	service := func(name string) composeService {
+		t.Helper()
+		s, ok := compose.Services[name]
+		if !ok {
+			t.Fatalf("docker-compose.e2e.yml has no service %q", name)
+		}
+		return s
+	}
+	provisioner := service("coves-server-account")
+	appView := service("coves-appview")
+	pds := service("pds")
+	handleTLS := service("handle-tls")
+
+	if got, want := provisioner.Environment["SERVER_DID"], appView.Environment["INSTANCE_DID"]; got == "" || got != want {
+		t.Errorf("coves-server-account SERVER_DID = %q, coves-appview INSTANCE_DID = %q; want the same non-empty DID", got, want)
+	}
+	for _, name := range []string{"SERVER_HANDLE", "SERVER_REPO_PASSWORD", "LABEL_SIGNING_KEY", "APPVIEW_PUBLIC_URL"} {
+		if got, want := provisioner.Environment[name], appView.Environment[name]; got == "" || got != want {
+			t.Errorf("%s: coves-server-account has %q, coves-appview has %q; want the same non-empty value", name, got, want)
+		}
+	}
+	if got, want := provisioner.Environment["PDS_ADMIN_PASSWORD"], pds.Environment["PDS_ADMIN_PASSWORD"]; got == "" || got != want {
+		t.Errorf("coves-server-account PDS_ADMIN_PASSWORD does not match the pds service's")
+	}
+
+	// PDS_URL is also the document's #atproto_pds, which the relay accepts
+	// only as http://localhost:3001 in its own namespace.
+	if got := provisioner.Environment["PDS_URL"]; got != "http://localhost:3001" {
+		t.Errorf("coves-server-account PDS_URL = %q, want http://localhost:3001", got)
+	}
+	if provisioner.NetworkMode != "service:relay" {
+		t.Errorf("coves-server-account network_mode = %q, want service:relay", provisioner.NetworkMode)
+	}
+
+	handle := provisioner.Environment["SERVER_HANDLE"]
+	underServiceDomain := false
+	for _, domain := range strings.Split(pds.Environment["PDS_SERVICE_HANDLE_DOMAINS"], ",") {
+		if domain != "" && strings.HasSuffix(handle, domain) {
+			underServiceDomain = true
+		}
+	}
+	if !underServiceDomain {
+		t.Errorf("SERVER_HANDLE %q is under none of the PDS_SERVICE_HANDLE_DOMAINS %q", handle, pds.Environment["PDS_SERVICE_HANDLE_DOMAINS"])
+	}
+
+	dependency, ok := composeDependencies(t, "coves-appview", appView.DependsOn)["coves-server-account"]
+	if !ok || dependency.Condition != "service_completed_successfully" {
+		t.Errorf("coves-appview must depend on coves-server-account with condition service_completed_successfully")
+	}
+
+	if _, ok := compose.Volumes["server-did-document"]; !ok {
+		t.Errorf("docker-compose.e2e.yml declares no top-level volume %q", "server-did-document")
+	}
+	for _, mount := range []struct {
+		name    string
+		volumes []string
+		want    string
+	}{
+		{"coves-server-account", provisioner.Volumes, "server-did-document:/server-did"},
+		{"coves-appview", appView.Volumes, "server-did-document:/server-did:ro"},
+		{"handle-tls", handleTLS.Volumes, "server-did-document:/srv/server-did:ro"},
+	} {
+		if !slices.Contains(mount.volumes, mount.want) {
+			t.Errorf("%s volumes %q lack %q", mount.name, mount.volumes, mount.want)
+		}
+	}
+	if got := provisioner.Environment["SERVER_DID_DOCUMENT_PATH"]; got != "/server-did/did.json" {
+		t.Errorf("coves-server-account SERVER_DID_DOCUMENT_PATH = %q, want /server-did/did.json", got)
+	}
+
+	appViewScript := composeCommandText(t, "coves-appview", appView.Command)
+	if want := "[ -s /server-did/did.json ] || unset SERVER_HANDLE SERVER_REPO_PASSWORD"; !strings.Contains(appViewScript, want) {
+		t.Errorf("coves-appview's command lacks %q:\n%s", want, appViewScript)
+	}
 }

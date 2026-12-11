@@ -138,8 +138,54 @@ func (m *Materializer) ensureKnownActorDoc(ctx context.Context, stored *store.Br
 	case store.ConsentStateNoBridge:
 		// Re-check on the profile TTL: removing the marker upstream restores
 		// bridging, so nobridge is sticky only until the next stale check.
+		// An opt-out is stamped only once its post-flip scrub and the
+		// opted-out hook succeeded, so a fresh row needs neither again.
 		if !force && m.profileFresh(stored) {
-			return nil, nil, skip(stored.APActorID, "actor opted out (#nobridge/#nobot)")
+			return nil, nil, skipOptedOut(stored.APActorID)
+		}
+		// Stale: consent is read again first, since stored may predate a
+		// concurrent restore whose records the scrub must not take.
+		current, err := m.actors.GetByAPActorID(ctx, stored.APActorID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("materialize: re-read consent of %s: %w", stored.APActorID, err)
+		}
+		if current.ConsentState != store.ConsentStateNoBridge {
+			return m.ensureKnownActorDoc(ctx, current, actorRef, force, allowEmbedded)
+		}
+		// Scrub again (idempotent; with nothing live it is one listing and
+		// one vote delete) and run the opted-out hook: an opt-out whose
+		// post-flip scrub or hook failed after the flip committed is retried
+		// here, so a record from a direct Create that read the old state does
+		// not survive it.
+		//
+		// Consent is checked again under the account lock after the listing
+		// (final review r9 S2): a restore that committed since the re-read
+		// above, and the records written after it, stop the scrub. A record
+		// listed while consent still reads NoBridge predates any restore, or
+		// belongs to a later opt-out, and is scrubbed.
+		mappings, err := m.listActorRecords(ctx, stored.DID)
+		if err != nil {
+			return nil, nil, err
+		}
+		consent, err := m.actors.ConsentStateUnderAccountLock(ctx, stored.APActorID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("materialize: re-check consent of %s: %w", stored.APActorID, err)
+		}
+		if consent != store.ConsentStateNoBridge {
+			current, err := m.actors.GetByAPActorID(ctx, stored.APActorID)
+			if err != nil {
+				return nil, nil, fmt.Errorf("materialize: re-read consent of %s: %w", stored.APActorID, err)
+			}
+			return m.ensureKnownActorDoc(ctx, current, actorRef, force, allowEmbedded)
+		}
+		if _, err := m.scrubListedRecords(ctx, mappings); err != nil {
+			return nil, nil, err
+		}
+		if err := m.scrubActorVotes(ctx, stored.APActorID); err != nil {
+			return nil, nil, err
+		}
+		if err := m.optedOut(ctx, stored.APActorID); err != nil {
+			return nil, nil, err
 		}
 		doc, err := m.knownActorDoc(ctx, stored, actorRef, allowEmbedded)
 		if err != nil {
@@ -151,7 +197,7 @@ func (m *Materializer) ensureKnownActorDoc(ctx context.Context, stored *store.Br
 			if err := m.actors.MarkProfileSynced(ctx, stored.APActorID, m.now(), storablePreferredUsername(doc)); err != nil {
 				return nil, nil, fmt.Errorf("materialize: mark nobridge re-check for %s: %w", stored.APActorID, err)
 			}
-			return nil, nil, skip(stored.APActorID, "actor opted out (#nobridge/#nobot)")
+			return nil, nil, skipOptedOut(stored.APActorID)
 		}
 		if err := m.actors.SetConsentState(ctx, stored.APActorID, store.ConsentStateOK); err != nil {
 			return nil, nil, fmt.Errorf("materialize: restore consent for %s: %w", stored.APActorID, err)
@@ -173,7 +219,13 @@ func (m *Materializer) ensureKnownActorDoc(ctx context.Context, stored *store.Br
 			// any feed.vote records) before recording the consent flip, so
 			// nothing of theirs keeps being served — same ordering discipline
 			// as DeleteActor and SuppressActor, but reversible (NoBridge, not
-			// the terminal Deleted).
+			// the terminal Deleted). The row is marked stale first and
+			// stamped only once the post-flip scrub and the opted-out hook
+			// succeeded: one that fails is retried by the NoBridge branch at
+			// the actor's next activity, forced or not.
+			if err := m.actors.MarkProfileSynced(ctx, stored.APActorID, time.Time{}, ""); err != nil {
+				return nil, nil, fmt.Errorf("materialize: mark opt-out of %s unfinished: %w", stored.APActorID, err)
+			}
 			if _, err := m.scrubActorRecords(ctx, stored.DID); err != nil {
 				return nil, nil, err
 			}
@@ -183,13 +235,26 @@ func (m *Materializer) ensureKnownActorDoc(ctx context.Context, stored *store.Br
 			if err := m.actors.SetConsentState(ctx, stored.APActorID, store.ConsentStateNoBridge); err != nil {
 				return nil, nil, fmt.Errorf("materialize: record nobridge for %s: %w", stored.APActorID, err)
 			}
-			// Again after the flip: a vote may have become a record meanwhile.
+			m.followsEnded(ctx, stored.APActorID)
+			// Again after the flip: a vote may have become a record
+			// meanwhile, and a direct Create that read the old state commits
+			// before the flip (which takes the account lock it holds).
+			if _, err := m.scrubActorRecords(ctx, stored.DID); err != nil {
+				return nil, nil, err
+			}
 			if err := m.scrubActorVotes(ctx, stored.APActorID); err != nil {
 				return nil, nil, err
 			}
+			if err := m.optedOut(ctx, stored.APActorID); err != nil {
+				return nil, nil, err
+			}
+			// Stamps without a profile commit, as the NoBridge re-check does.
+			if err := m.actors.MarkProfileSynced(ctx, stored.APActorID, m.now(), storablePreferredUsername(doc)); err != nil {
+				return nil, nil, fmt.Errorf("materialize: mark opt-out of %s done: %w", stored.APActorID, err)
+			}
 			m.logger.Info("actor added nobridge marker; existing content scrubbed and new materialization stopped",
 				"ap_actor_id", stored.APActorID)
-			return nil, nil, skip(stored.APActorID, "actor opted out (#nobridge/#nobot)")
+			return nil, nil, skipOptedOut(stored.APActorID)
 		}
 		return m.rematerializeProfileWithDocument(ctx, stored, doc)
 	default:
@@ -222,7 +287,7 @@ func (m *Materializer) bridgeNewActor(ctx context.Context, actorRef *ap.Object, 
 		// Never mint for an opted-out actor: no DID, no row, content dropped.
 		m.logger.Info("actor opted out (#nobridge/#nobot); not bridging",
 			"ap_actor_id", doc.ID, "actor_type", string(actorType))
-		return nil, nil, skip(doc.ID, "actor opted out (#nobridge/#nobot)")
+		return nil, nil, skipOptedOut(doc.ID)
 	}
 	if doc.PreferredUsername == "" {
 		return nil, nil, skip(doc.ID, "actor has no preferredUsername (cannot derive a handle)")
@@ -376,7 +441,7 @@ func (m *Materializer) mintAndUpsert(ctx context.Context, doc *ap.Object, actorT
 					return err
 				}
 				if hasNobridgeMarker(fresh) {
-					return skip(doc.ID, "actor opted out (#nobridge/#nobot)")
+					return skipOptedOut(doc.ID)
 				}
 				return nil
 			},
@@ -550,11 +615,12 @@ const actorRowRemovalTimeout = 10 * time.Second
 // has already happened, and a cancelled delivery must not leave the row.
 // The delete commits with a deleted #account for did, so the #identity the
 // mint published is not left as a live DID->handle binding once the row and
-// its handle claim are gone.
+// its handle claim are gone. The commit lock is taken before the row is
+// deleted, the order a direct Create and SetConsentState keep with it.
 func (m *Materializer) removeActorRow(ctx context.Context, apActorID, did string) error {
 	removeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), actorRowRemovalTimeout)
 	defer cancel()
-	return m.actors.DeleteActorRow(removeCtx, apActorID, did, func(ctx context.Context, tx *sql.Tx) error {
+	return m.actors.DeleteActorRow(removeCtx, apActorID, did, repo.LockCommitsTx, func(ctx context.Context, tx *sql.Tx) error {
 		_, err := repo.AppendAccountEventTx(ctx, tx, did, false, repo.AccountStatusDeleted)
 		return err
 	})
@@ -1014,6 +1080,13 @@ func (m *Materializer) knownActorDoc(ctx context.Context, stored *store.BridgedA
 // the refresh TTL.
 func (m *Materializer) profileFresh(actor *store.BridgedActor) bool {
 	return actor.ProfileSyncedAt != nil && m.now().Sub(*actor.ProfileSyncedAt) < m.profileTTL
+}
+
+// HasNobridgeMarker reports whether the actor document withholds bridging
+// consent (#nobridge/#nobot), by the same reading the materializer applies
+// before it mints.
+func HasNobridgeMarker(doc *ap.Object) bool {
+	return doc != nil && hasNobridgeMarker(doc)
 }
 
 // hasNobridgeMarker reports whether the actor opted out of bridging via

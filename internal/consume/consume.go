@@ -56,6 +56,12 @@ const (
 	CollectionPostV2     = "social.coves.community.postv2"
 	CollectionComment    = "social.coves.community.comment"
 	CollectionVote       = "social.coves.feed.vote"
+
+	CollectionCommunityProfile   = "social.coves.community.profile"
+	CollectionCommunityModerator = "social.coves.community.moderator"
+	CollectionAcceptance         = "social.coves.community.acceptance"
+	CollectionModerationBan      = "social.coves.moderation.ban"
+	CollectionRemoval            = "social.coves.community.removal"
 )
 
 // WantedCollections is the wantedCollections filter this consumer subscribes
@@ -68,6 +74,11 @@ func WantedCollections() []string {
 		CollectionPostV2,
 		CollectionComment,
 		CollectionVote,
+		CollectionCommunityProfile,
+		CollectionCommunityModerator,
+		CollectionAcceptance,
+		CollectionModerationBan,
+		CollectionRemoval,
 	}
 }
 

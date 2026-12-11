@@ -112,16 +112,13 @@ git history, not here.
 
 ## Relay and Jetstream
 
-- A new self-hosted BigSky refuses non-admin `requestCrawl` calls because its
-  daily new-PDS limit defaults to zero. Raise it with the admin
-  `setPerDayLimit` call, as `relay-bootstrap` does in the e2e stack.
-- The pinned BigSky image ignores `BGS_CRAWL_INSECURE_WS`, `BGS_PORT` and
-  `LOG_LEVEL`. Use the `--crawl-insecure-ws` argument and `BSKYLOG_LOG_LEVEL`.
-  Set `ATP_PLC_HOST` and `RESOLVE_ADDRESS` when the public PLC directory and the
-  `1.1.1.1` resolver are wrong for the deployment. Check `--help` when bumping
-  the image.
-- The pinned BigSky image has no arm64 build. Apple Silicon runs it under amd64
-  emulation.
+- The e2e stack runs production's relay (indigo `cmd/relay`) with an e2e-only
+  patch, `e2e/relay/e2e-host-checks.patch`, that lets its host checks reach
+  private compose addresses and accept the single-label name `tidepool`.
+  Bumping the production relay pin needs the same bump in
+  `e2e/relay/Dockerfile`, and the patch must still apply.
+- `cmd/relay` reads `RELAY_PLC_HOST` (default: the public PLC directory). Any
+  relay outside production must set it.
 - Jetstream replays its whole retained store when given a cursor between its
   newest stored event and the current time. Consumers must be idempotent and
   must not use a wall-clock cursor as a dedupe boundary.
@@ -423,11 +420,9 @@ The sweep reports divergence and never repairs it.
   collection the bridge may write passes even when it appears in the native
   repo. Give each repo class (bridged authors, bridged communities, native PDS)
   its own allowlist and rev tracking.
-- Recreating the `relay` service alone breaks it: its disk persister keeps file
-  refs in `relay-postgres` while the files live in the container layer, so
-  bigsky exits with `open /data/persister/evts-0: no such file or directory`.
-  Any edit to the `relay` service triggers this; run `make e2e-down` first. A
-  named volume for `/data` would remove the trap.
+- Recreating the `relay` service alone resets its sqlite state and event log,
+  while `pds` and `coves-appview` share its network namespace and Jetstream
+  holds a cursor into the old log. Run `make e2e-down` first.
 - Jetstream exits when its upstream disconnects, and compose's
   `restart: unless-stopped` brings it back. Remove the workaround if Jetstream
   learns to reconnect.

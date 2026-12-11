@@ -482,6 +482,9 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, targ
 			if len(images) >= 8 {
 				break // lexicon maxLength
 			}
+			if target.imageAttempts > 0 && i >= target.imageAttempts {
+				break
+			}
 			image, err := m.fetchEmbedImage(ctx, target, attachment.Href)
 			if errors.IsBlobStoreUnavailable(err) {
 				return nil, err
@@ -614,7 +617,11 @@ func (m *Materializer) unfurlThumb(ctx context.Context, target mediaTarget, uri 
 	}
 	// One deadline covers the resolve and the thumbnail download, so a slow
 	// resolver cannot buy the download a fresh budget.
-	unfurlCtx, cancel := context.WithTimeout(ctx, linkPreviewTimeout)
+	deadline := time.Now().Add(linkPreviewTimeout)
+	if !target.fetchDeadline.IsZero() && target.fetchDeadline.Before(deadline) {
+		deadline = target.fetchDeadline
+	}
+	unfurlCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	thumbURL, err := m.linkPreviews.ThumbnailURL(unfurlCtx, uri)
 	if err != nil {

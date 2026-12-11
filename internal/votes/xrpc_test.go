@@ -301,3 +301,25 @@ func TestGetVoteAggregatesRateLimitKeysOnTrustedProxyHeader(t *testing.T) {
 	assert.Equal(t, http.StatusOK, viaProxy("203.0.113.6"),
 		"a second client behind the same proxy gets its own bucket")
 }
+
+// Two vote_aggregates rows for one at-uri (two AP ids that map to the same
+// subject) are answered as one entry holding their sum, never whichever row
+// the scan returned last.
+func TestGetVoteAggregatesSumsRowsSharingAnATURI(t *testing.T) {
+	database := testDB(t)
+	uri := testATURI("3jzfcijpj2z4a")
+	_, err := database.ExecContext(context.Background(), `
+		INSERT INTO vote_aggregates (subject_ap_id, subject_at_uri, upvotes, downvotes, updated_at)
+		VALUES ('https://lemmy.test/post/1', $1, 40, 2, '2026-12-01T00:00:00Z'),
+		       ('https://coves.test/ap/object/x', $1, 1, 0, '2026-12-02T00:00:00Z')`, uri)
+	require.NoError(t, err)
+
+	rec := get(t, newXRPCRouter(t, database, 1000, 1000), "uris="+url.QueryEscape(uri))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var out xrpcResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	require.Len(t, out.Aggregates, 1)
+	assert.Equal(t, 41, out.Aggregates[0].Upvotes)
+	assert.Equal(t, 2, out.Aggregates[0].Downvotes)
+	assert.Equal(t, "2026-12-02T00:00:00.000Z", out.Aggregates[0].UpdatedAt, "the latest update of the rows")
+}

@@ -78,6 +78,9 @@ func (t *Takedowns) AddSourceTx(ctx context.Context, tx *sql.Tx, atURI string, s
 	if err != nil {
 		return err
 	}
+	if hosted, err := hostedGroupSubjectTx(ctx, tx, atURI, object); err != nil || hosted {
+		return err
+	}
 	transition, err := t.takedowns.AddSourceTx(ctx, tx, atURI, src)
 	if err != nil {
 		return err
@@ -170,7 +173,12 @@ func enqueueOwedTakedownDeleteTx(ctx context.Context, tx *sql.Tx, w takedownDele
 }
 
 // RemoveSourceTx removes src from atURI's takedown source set in tx and, when
-// the set becomes empty, restores the object.
+// the set becomes empty, restores the object. A hosted Group subject's set is
+// cleared too: AddSourceTx records nothing for one, but a label that arrived
+// before the subject was known as hosted (no outbound object, no announce
+// state yet) was recorded, and left behind it would hold the subject's
+// deliveries on HeldReasonObject. Only a source AddSourceTx recorded is
+// removed, and the Undo is enqueued only for a Delete it sent.
 func (t *Takedowns) RemoveSourceTx(ctx context.Context, tx *sql.Tx, atURI string, src store.TakedownSource) error {
 	object, err := t.lockObject(ctx, tx, atURI)
 	if err != nil {
@@ -217,6 +225,26 @@ func (t *Takedowns) undoDeleteTx(ctx context.Context, tx *sql.Tx, atURI string, 
 		return err
 	}
 	return t.enqueuer.enqueueTranslatedTx(ctx, tx, actor.DID, object.CommunityAPID, undo)
+}
+
+// hostedGroupSubjectTx reports whether atURI is a subject of a hosted Group:
+// its outbound object, when it has one, is bound to a hosted community;
+// otherwise a Group has an announce state for it. Such a subject reaches peers only through the
+// Group's Announce, so the bridged-community takedown (a bare author Delete to
+// the community's inbox) never applies to it; its label stays stored for the
+// hosted-Group takedown path.
+func hostedGroupSubjectTx(ctx context.Context, tx *sql.Tx, atURI string, object *store.OutboundObject) (bool, error) {
+	query, arg := `SELECT EXISTS (SELECT 1 FROM group_announce_states WHERE subject_uri = $1)`, atURI
+	if object != nil {
+		// A delivered object's binding decides: postv2's community is
+		// immutable, so a state row a later event wrote cannot move it.
+		query, arg = `SELECT EXISTS (SELECT 1 FROM hosted_communities WHERE did = $1)`, object.CommunityDID
+	}
+	var hosted bool
+	if err := tx.QueryRowContext(ctx, query, arg).Scan(&hosted); err != nil {
+		return false, fmt.Errorf("read whether %s is a hosted Group subject: %w", atURI, err)
+	}
+	return hosted, nil
 }
 
 // lockObject locks atURI's outbound object in tx; nil when it has none yet.
@@ -409,7 +437,8 @@ func (a takedownLabelApplier) applyCommunity(ctx context.Context, tx *sql.Tx, l 
 // at delivery, so nothing is written while it stands; its negation or lapse
 // releases the replies held on any of the person's records
 // (store.ReleaseAccountHeldTx, which takes every subject it reads in one
-// sorted call). A bridged community DID, or a DID that is neither, is left
+// sorted call), and the person's own work held on the label
+// (store.ReleaseBridgedPauseHeldTx). A bridged community DID, or a DID that is neither, is left
 // alone; withholding the person's blobs is the materializer applier's work.
 func (a takedownLabelApplier) applyBridgedAccount(ctx context.Context, tx *sql.Tx, did string) error {
 	var actorType string
@@ -429,6 +458,12 @@ func (a takedownLabelApplier) applyBridgedAccount(ctx context.Context, tx *sql.T
 	}
 	if _, err := store.ReleaseAccountHeldTx(ctx, tx, did); err != nil {
 		return fmt.Errorf("release replies held on the bridged account %s: %w", did, err)
+	}
+	// The person's own work a hosted Group re-announces (a remote vote by a
+	// voter with a Tidepool repo) was held on the label as a persona's is on
+	// its takedown pause.
+	if _, err := store.ReleaseBridgedPauseHeldTx(ctx, tx, did); err != nil {
+		return fmt.Errorf("release work held on the bridged account %s: %w", did, err)
 	}
 	return nil
 }

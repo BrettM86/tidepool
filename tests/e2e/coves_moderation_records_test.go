@@ -272,6 +272,7 @@ func covesErrorName(body []byte) string {
 // this test reads.
 type covesCommentView struct {
 	URI            string          `json:"uri"`
+	CID            string          `json:"cid"`
 	IsDeleted      bool            `json:"isDeleted"`
 	DeletionReason *string         `json:"deletionReason"`
 	Record         json.RawMessage `json:"record"`
@@ -292,21 +293,51 @@ type covesThreadViewComment struct {
 	Replies []covesThreadViewComment `json:"replies"`
 }
 
-func findCovesComment(threads []covesThreadViewComment, uri string) (covesCommentView, bool) {
+// findCovesCommentWhere returns the first comment in the threads (replies
+// included) that match accepts.
+func findCovesCommentWhere(threads []covesThreadViewComment, match func(covesCommentView) bool) (covesCommentView, bool) {
 	for _, thread := range threads {
-		if thread.Comment.URI == uri {
+		if match(thread.Comment) {
 			return thread.Comment, true
 		}
-		if view, ok := findCovesComment(thread.Replies, uri); ok {
+		if view, ok := findCovesCommentWhere(thread.Replies, match); ok {
 			return view, true
 		}
 	}
 	return covesCommentView{}, false
 }
 
+// covesCommentContent is the content of a comment view's record.
+func covesCommentContent(view covesCommentView) string {
+	var record struct {
+		Content string `json:"content"`
+	}
+	_ = json.Unmarshal(view.Record, &record)
+	return record.Content
+}
+
 // awaitCovesComment polls the AppView's getComments for postURI until the
 // comment commentURI is listed and satisfies ready, and returns its view.
 func (h *harness) awaitCovesComment(t *testing.T, postURI, commentURI, desc string, ready func(covesCommentView) bool) covesCommentView {
+	t.Helper()
+	return h.awaitCovesCommentWhere(t, postURI, commentURI, desc,
+		func(view covesCommentView) bool { return view.URI == commentURI }, ready)
+}
+
+// awaitCovesCommentByContent polls the AppView's getComments for postURI
+// until a comment whose record content is exactly content is listed, and
+// returns its view (uri and cid included).
+func (h *harness) awaitCovesCommentByContent(t *testing.T, postURI, content string) covesCommentView {
+	t.Helper()
+	return h.awaitCovesCommentWhere(t, postURI, fmt.Sprintf("the comment %q", content), "listed",
+		func(view covesCommentView) bool { return covesCommentContent(view) == content },
+		func(covesCommentView) bool { return true })
+}
+
+// awaitCovesCommentWhere polls the AppView's getComments for postURI until
+// a comment match accepts (named what) is listed and satisfies ready, and
+// returns its view.
+func (h *harness) awaitCovesCommentWhere(t *testing.T, postURI, what, desc string, match, ready func(covesCommentView) bool) covesCommentView {
 	t.Helper()
 	deadline := time.Now().Add(eventTimeout)
 	query := url.Values{"post": {postURI}, "sort": {"new"}, "limit": {"100"}}
@@ -324,7 +355,7 @@ func (h *harness) awaitCovesComment(t *testing.T, postURI, commentURI, desc stri
 			}
 			if err := json.Unmarshal(body, &out); err != nil {
 				last = fmt.Sprintf("decode: %v (%s)", err, truncate(body, 300))
-			} else if view, ok := findCovesComment(out.Comments, commentURI); !ok {
+			} else if view, ok := findCovesCommentWhere(out.Comments, match); !ok {
 				last = "comment not listed: " + truncate(body, 300)
 			} else if ready(view) {
 				return view
@@ -334,7 +365,7 @@ func (h *harness) awaitCovesComment(t *testing.T, postURI, commentURI, desc stri
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("Coves getComments on %s never showed %s for %s within %s (last: %s)",
-				postURI, desc, commentURI, eventTimeout, last)
+				postURI, desc, what, eventTimeout, last)
 		}
 		time.Sleep(time.Second)
 	}

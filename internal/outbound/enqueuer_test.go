@@ -65,15 +65,20 @@ func seedEnqueuerPerson(t *testing.T, conn *sql.DB, did, localPart string) strin
 	return actorID
 }
 
-func newTestEnqueuer(t *testing.T, conn *sql.DB, inboxes InboxResolver) *Enqueuer {
+// newTestEnqueuer builds the production Enqueuer; opts adjust its options.
+func newTestEnqueuer(t *testing.T, conn *sql.DB, inboxes InboxResolver, opts ...func(*EnqueuerOptions)) *Enqueuer {
 	t.Helper()
-	enq, err := NewEnqueuer(EnqueuerOptions{
+	o := EnqueuerOptions{
 		DB:         conn,
 		Translator: NewTranslator(outUserOrigin, ""),
 		Inboxes:    inboxes,
 		Actors:     store.NewAPActors(conn),
 		UserOrigin: outUserOrigin,
-	})
+	}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	enq, err := NewEnqueuer(o)
 	require.NoError(t, err)
 	return enq
 }

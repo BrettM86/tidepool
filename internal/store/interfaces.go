@@ -294,7 +294,11 @@ type BridgedActors interface {
 	// transaction and runs onFinalize last. It refuses a tombstoned actor
 	// (errors.IsTombstoned) and, when pending_handle is not expectedPending,
 	// returns an error satisfying errors.IsAlreadyExists without a change.
-	FinalizeHandleRename(ctx context.Context, did, expectedPending string, onFinalize func(ctx context.Context, tx *sql.Tx, renamed *BridgedActor) error) (*BridgedActor, error)
+	// lockCommits, when not nil, runs first, before the actor row is locked:
+	// a caller whose onFinalize appends a repo event passes
+	// repo.LockCommitsTx, so the global commit lock is taken before the
+	// row (the lock order: commit lock, account lock, bridged_actors row).
+	FinalizeHandleRename(ctx context.Context, did, expectedPending string, lockCommits func(ctx context.Context, tx *sql.Tx) error, onFinalize func(ctx context.Context, tx *sql.Tx, renamed *BridgedActor) error) (*BridgedActor, error)
 
 	// IsForwardRenameCandidate reports whether the actor still needs a
 	// forward rename.
@@ -320,13 +324,20 @@ type BridgedActors interface {
 	// onPLCReverted runs last in the transaction, and only when
 	// MarkPendingRevertSubmitted was recorded during this pending handle,
 	// that is when a PLC update back to the handle may have landed.
-	AbandonPendingHandle(ctx context.Context, did, expectedPending string, onPLCReverted func(ctx context.Context, tx *sql.Tx, actor *BridgedActor) error) (*BridgedActor, error)
+	// lockCommits runs first, as in FinalizeHandleRename.
+	AbandonPendingHandle(ctx context.Context, did, expectedPending string, lockCommits func(ctx context.Context, tx *sql.Tx) error, onPLCReverted func(ctx context.Context, tx *sql.Tx, actor *BridgedActor) error) (*BridgedActor, error)
 
 	// SetConsentState transitions the actor's consent state. Deleted is
 	// terminal: transitioning away from ConsentStateDeleted returns an
 	// error satisfying errors.IsValidation (re-tombstoning an already
-	// deleted actor stays a no-op success).
+	// deleted actor stays a no-op success). Withdrawing consent (ok to
+	// nobridge) or deleting the actor also ends its follows of hosted Groups
+	// (GroupFollowers.Delete semantics).
 	SetConsentState(ctx context.Context, apActorID string, state ConsentState) error
+	// ConsentStateUnderAccountLock reads the actor's consent state under its
+	// account lock (the lock SetConsentState and a direct Create take), so
+	// the read orders after any consent flip in flight.
+	ConsentStateUnderAccountLock(ctx context.Context, apActorID string) (ConsentState, error)
 
 	// MarkProfileSynced records when the actor's profile record was last
 	// (re)materialized, and the fetched document's exact preferredUsername in
@@ -338,9 +349,11 @@ type BridgedActors interface {
 	// was refused right after it inserted the row. It is not how an actor is
 	// deleted (that is a ConsentStateDeleted tombstone, which keeps the row).
 	// A missing row, or one carrying another DID, is an error satisfying
-	// errors.IsNotFound. onDelete, when non-nil, runs only after a row was
-	// deleted, in the delete's transaction; its error rolls the delete back.
-	DeleteActorRow(ctx context.Context, apActorID, did string, onDelete func(ctx context.Context, tx *sql.Tx) error) error
+	// errors.IsNotFound. lockCommits, when non-nil, runs first, before the
+	// row is deleted, as in FinalizeHandleRename. onDelete, when non-nil,
+	// runs only after a row was deleted, in the delete's transaction; its
+	// error rolls the delete back.
+	DeleteActorRow(ctx context.Context, apActorID, did string, lockCommits, onDelete func(ctx context.Context, tx *sql.Tx) error) error
 
 	// ListInstanceLabels returns distinct second-label instances under zoneRoot,
 	// including labels whose actors are all deleted (HasLiveActor=false).
@@ -353,7 +366,7 @@ type BridgedActors interface {
 
 // APActors persists the ActivityPub identities Coves users get on the user
 // origin (task 13): one Person actor per DID, its sealed RSA key, and the
-// webfinger lookup key (normalized_origin, local_part).
+// webfinger lookup key (normalized_origin, kind, local_part).
 //
 // The local part is FROZEN at creation: a handle change updates the profile
 // cache only, never the local part, so a minted @alice@coves.social keeps
@@ -363,7 +376,7 @@ type APActors interface {
 	// actor is always enabled and unpaused (default-on federation,
 	// decision 11): the lifecycle fields on the argument are ignored, and
 	// disabling goes through SetEnabled. Uniqueness violations — did,
-	// actor_id, or (normalized_origin, local_part) — return an error
+	// actor_id, or (normalized_origin, kind, local_part) — return an error
 	// satisfying errors.IsAlreadyExists, mapped from the constraint name
 	// rather than pre-checked (a pre-check races).
 	Create(ctx context.Context, actor APActor) (*APActor, error)
@@ -372,11 +385,16 @@ type APActors interface {
 	// satisfying errors.IsNotFound.
 	GetByDID(ctx context.Context, did string) (*APActor, error)
 
-	// GetByOriginLocalPart returns the actor for a (normalized origin,
-	// local part) pair — the webfinger lookup, scoped to the routed Host so
-	// vanity origins hosting the same local part stay distinct. A miss is
-	// an error satisfying errors.IsNotFound.
+	// GetByOriginLocalPart returns the Person actor for a (normalized
+	// origin, local part) pair, scoped to the routed Host so vanity origins
+	// hosting the same local part stay distinct. A Group of the same name is
+	// not returned. A miss is an error satisfying errors.IsNotFound.
 	GetByOriginLocalPart(ctx context.Context, normalizedOrigin, localPart string) (*APActor, error)
+
+	// ListByOriginLocalPart returns every actor of any kind holding a
+	// (normalized origin, local part) pair — the webfinger lookup — Person
+	// first, then Group. A miss is an empty slice, not an error.
+	ListByOriginLocalPart(ctx context.Context, normalizedOrigin, localPart string) ([]APActor, error)
 
 	// SetEnabled toggles federation for an actor: disabling stamps
 	// disabled_at, re-enabling clears it and re-stamps enabled_at. A
@@ -1041,7 +1059,9 @@ type Tombstones interface {
 // deliveries fan out from (task 15, decision 15). One activity id maps to one
 // payload byte-string that GET /ap/activity/{hash} serves and a redelivery
 // re-sends verbatim; a peer dedupes on the stable id. The payload never
-// changes once written — an edit is a NEW activity, not a rewrite.
+// changes once written — an edit is a NEW activity, not a rewrite — except a
+// moderation Announce rewritten once at claim for the service moderation
+// Person (ReassignModerationActivityTx).
 type OutboundActivities interface {
 	// Insert idempotently writes one activity. It returns inserted=true when a
 	// new row was written and inserted=false (no error) when the activity id
@@ -1105,6 +1125,13 @@ type OutboundDeliveries interface {
 	// Mark*/Release methods require it so a worker whose lease expired and was
 	// re-claimed by another cannot clobber the newer attempt's outcome.
 	ClaimNext(ctx context.Context, lease time.Duration) (*OutboundDelivery, error)
+	// ClaimNextAt is ClaimNext on the caller's clock: a delivery is due when
+	// its next_attempt_at is not after now, a lease is lapsed when its
+	// claimed_until is not after now, and the new lease runs from now. It
+	// also refuses a head while a lower-seq delivery on its ordering key is
+	// held on its dropped host (HeldReasonHost). ClaimNext is ClaimNextAt at
+	// time.Now. The worker claims through it with its injected clock.
+	ClaimNextAt(ctx context.Context, now time.Time, lease time.Duration) (*OutboundDelivery, error)
 
 	// MarkDelivered stamps the delivery delivered (delivered_at set, lease
 	// cleared), recording lastStatusCode. claimToken must equal the claim's
@@ -1139,6 +1166,12 @@ type OutboundDeliveries interface {
 	// un-counting a newer claim's attempt. Same (exists, applied) split.
 	ReleaseParked(ctx context.Context, activityID, targetInbox, errorClass, excerpt string, lastStatusCode int, nextAttempt, claimToken time.Time) (exists, applied bool, err error)
 
+	// ReleaseRateLimited is ReleaseParked for a Group delivery the peer
+	// answered 429: attempt-neutral, with the same fence, and it adds one to
+	// the delivery's RateLimitedStreak, which the worker's 429 backoff grows
+	// on. Release resets the streak.
+	ReleaseRateLimited(ctx context.Context, activityID, targetInbox, errorClass, excerpt string, lastStatusCode int, nextAttempt, claimToken time.Time) (exists, applied bool, err error)
+
 	// MarkPoisoned permanently fails the delivery (state=poisoned, lease
 	// cleared, error class/status/excerpt stored). Poisoned rows are skipped by
 	// ClaimNext and stop blocking their ordering key. The outcome joins the
@@ -1162,6 +1195,13 @@ type OutboundDeliveries interface {
 	// actor's create/update work is parked, never poisoned). Terminal
 	// deliveries are untouched. Returns how many rows were cancelled.
 	//
+	// The moderation Announces the actor acts as a moderator (inner author,
+	// ModerationInnerKinds) stay pending: they are the community's decision,
+	// never cancelled by an operator's stop. RebuildPendingModerationForActor
+	// moves them to the service Person (or, with none,
+	// MarkPendingModerationAwaitingServicePerson holds them for it). A Group's own moderation Announces
+	// are cancelled by a cancel of the Group's DID.
+	//
 	// It is scoped to the ACTOR across every community they have work in,
 	// because that is the scope of the decision: an opt-out cancelled per
 	// community would leave the user federating everywhere else they ever
@@ -1171,6 +1211,32 @@ type OutboundDeliveries interface {
 	// CancelForActorTx is CancelForActor on an existing transaction. A nil tx is
 	// an error satisfying errors.IsValidation.
 	CancelForActorTx(ctx context.Context, tx *sql.Tx, actorDID string) (int64, error)
+
+	// RebuildPendingModerationForActor rewrites, in one transaction, each
+	// moderation Announce the actor acts (inner author, ModerationInnerKinds)
+	// that still has a pending delivery to rebuild(payload), with no inner
+	// author (ReassignModerationActivityTx): the service Person acts it
+	// instead. rebuild is outbound.GroupModerationAnnounceAs for the service
+	// Person; an error from it rolls every rewrite back. Returns how many
+	// activities were rewritten.
+	RebuildPendingModerationForActor(ctx context.Context, actorDID string,
+		rebuild func(payload []byte) ([]byte, error)) (int64, error)
+
+	// MarkPendingModerationAwaitingServicePerson sets the reroute_reason of
+	// each pending delivery of a moderation Announce the actor acts (inner
+	// author, ModerationInnerKinds) to DeliveryAwaitingServicePerson, for an
+	// actor cancel made while no service moderation Person exists, claimed
+	// rows included: the worker then sends it only as the service Person's,
+	// parking it until that Person exists. Returns how many deliveries were
+	// marked.
+	MarkPendingModerationAwaitingServicePerson(ctx context.Context, actorDID string) (int64, error)
+
+	// RerouteReasonClaimed reads the reroute_reason of a pending delivery
+	// still held under claimToken, so a worker that claimed it before an
+	// actor cancel marked it sees the mark before its POST. held is false
+	// when the claim was lost or the row is terminal.
+	RerouteReasonClaimed(ctx context.Context, activityID, targetInbox string,
+		claimToken time.Time) (reason string, held bool, err error)
 
 	// CancelOutwardForActorTx is the CONSENT withdrawal, and the one an opt-out
 	// uses: it cancels everything that PUBLISHES for the actor and leaves their
@@ -1189,19 +1255,27 @@ type OutboundDeliveries interface {
 
 	// CancelForCommunity moves every PENDING delivery on an ordering key (a
 	// community AP id) to cancelled — a community deleted or unfollowed out
-	// from under pending work. Returns how many rows were cancelled.
+	// from under pending work. A Group-signed row matches on its
+	// KillSwitchCommunity (the Group's actor id) instead. Returns how many
+	// rows were cancelled.
 	CancelForCommunity(ctx context.Context, orderingKey string) (int64, error)
+	// CancelPendingOnOrderingKey cancels, labelled class, every pending
+	// unclaimed delivery on one ordering key (a Group delivery's (Group,
+	// inbox) line), sparing rows held for settlement. It returns how many.
+	CancelPendingOnOrderingKey(ctx context.Context, orderingKey, class string) (int64, error)
 
 	// Get returns the delivery for an (activity, inbox) pair. A miss is an
 	// error satisfying errors.IsNotFound.
 	Get(ctx context.Context, activityID, targetInbox string) (*OutboundDelivery, error)
 
 	// DistinctInboxesForActor lists every inbox this actor's content has been
-	// delivered to, one row per inbox, each carrying an ordering key from the
-	// history. It is the address book the destructive tier fans a Delete{Person}
+	// delivered to, one row per inbox, each carrying an ordering key. It is the address book the destructive tier fans a Delete{Person}
 	// out over — the delivery history is the only record of which instances hold
 	// a user's content — and it is deliberately blind to delivery STATE (see the
-	// implementation for why, and for the instances it cannot reach).
+	// implementation for why, and for the instances it cannot reach). It also
+	// lists the current follower inboxes of every hosted Group that announced
+	// the actor's content, since those instances can hold it from the Group's
+	// outbox without a delivery.
 	DistinctInboxesForActor(ctx context.Context, actorDID string) ([]DeliveryTarget, error)
 
 	// ParentDeliveryDisposition reports what has become of the deliveries of the
@@ -1223,6 +1297,11 @@ type OutboundDeliveries interface {
 	// other pending work — its Delete/Undo retractions above all — untouched.
 	// Same (exists, applied) fencing contract as MarkDelivered.
 	CancelClaimed(ctx context.Context, activityID, targetInbox string, claimToken time.Time) (exists, applied bool, err error)
+	// CancelClaimedWithClassTx is CancelClaimed on the caller's transaction,
+	// recording errorClass (non-empty) as the cancelled row's
+	// last_error_class: why it was cancelled. A nil tx is an error satisfying
+	// errors.IsValidation.
+	CancelClaimedWithClassTx(ctx context.Context, tx *sql.Tx, activityID, targetInbox, errorClass string, claimToken time.Time) (exists, applied bool, err error)
 
 	// CountsByState returns the number of deliveries in each state — the
 	// operator queue-inspect (GET /admin/outbound).
@@ -1230,8 +1309,10 @@ type OutboundDeliveries interface {
 
 	// RedrivePoisoned resets poisoned deliveries back to pending for
 	// redelivery, clearing the lease and rescheduling now. activityID and
-	// orderingKey are optional filters (empty = no filter on that column); the
-	// attempt counter is reset so a redriven delivery gets a fresh budget.
+	// orderingKey are optional filters (empty = no filter on that column;
+	// orderingKey matches a Group-signed row's KillSwitchCommunity); the
+	// attempt counter, and a Group row's counted failures, are reset so a
+	// redriven delivery gets a fresh budget.
 	// Returns how many rows were redriven.
 	//
 	// A poisoned vote Undo whose (actor, post) now holds a live vote row under

@@ -569,3 +569,107 @@ func TestPLCWriteBudget_WaitUnlessPausedWithACancelledContextChargesNothing(t *t
 	require.ErrorIs(t, budget.WaitUnlessPaused(ctx), context.Canceled)
 	require.True(t, budget.Allow(), "a cancelled call must not take the free token")
 }
+
+// heldWaitBudget is a budget of 5 a minute whose clock the test sets and
+// whose waits return only when the test releases them, so a token can come
+// free while a waiter has not woken yet.
+type heldWaitBudget struct {
+	*PLCWriteBudget
+	mutex    sync.Mutex
+	now      time.Time
+	waiting  int
+	released chan struct{}
+}
+
+func newHeldWaitBudget(t *testing.T) *heldWaitBudget {
+	t.Helper()
+	held := &heldWaitBudget{now: clockStart, released: make(chan struct{})}
+	budget, err := NewPLCWriteBudget(PLCWriteBudgetOptions{
+		WritesPerMinute: 5, Logger: slog.New(slog.DiscardHandler),
+		Now: func() time.Time {
+			held.mutex.Lock()
+			defer held.mutex.Unlock()
+			return held.now
+		},
+		Wait: func(ctx context.Context, _ time.Duration) error {
+			held.mutex.Lock()
+			held.waiting++
+			released := held.released
+			held.mutex.Unlock()
+			defer func() {
+				held.mutex.Lock()
+				held.waiting--
+				held.mutex.Unlock()
+			}()
+			select {
+			case <-released:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	})
+	require.NoError(t, err)
+	held.PLCWriteBudget = budget
+	return held
+}
+
+func (h *heldWaitBudget) advance(delay time.Duration) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	h.now = h.now.Add(delay)
+}
+
+func (h *heldWaitBudget) waiters() int {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	return h.waiting
+}
+
+func (h *heldWaitBudget) releaseWaiters() {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	close(h.released)
+	h.released = make(chan struct{})
+}
+
+// A caller that never waits (a follower mint) does not take a token that has
+// come free while a Wait or WaitUnlessPaused caller (an author) is still
+// waiting for it: the waiter takes it when it wakes.
+func TestPLCWriteBudget_AllowIfNoneWaitingLeavesTheTokenToAWaiter(t *testing.T) {
+	waits := map[string]func(b *PLCWriteBudget, ctx context.Context) error{
+		"Wait":             func(b *PLCWriteBudget, ctx context.Context) error { return b.Wait(ctx) },
+		"WaitUnlessPaused": func(b *PLCWriteBudget, ctx context.Context) error { return b.WaitUnlessPaused(ctx) },
+	}
+	for name, wait := range waits {
+		t.Run(name, func(t *testing.T) {
+			budget := newHeldWaitBudget(t)
+			ctx, _ := cancellableContext(t)
+			require.True(t, budget.Allow(), "spend the fresh budget's token")
+			waiter := startCall(name, func() error { return wait(budget.PLCWriteBudget, ctx) })
+			awaitCondition(t, func() bool { return budget.waiters() == 1 }, "the %s caller waits", name)
+
+			budget.advance(12 * time.Second)
+			assert.False(t, budget.Available(), "a token with a waiter is not available")
+			assert.False(t, budget.AllowIfNoneWaiting(), "the token is left to the waiter")
+
+			budget.releaseWaiters()
+			require.NoError(t, waiter.result(t), "the waiter takes the token")
+			assert.False(t, budget.Allow(), "the waiter took the slot's token")
+			budget.advance(12 * time.Second)
+			assert.True(t, budget.Available())
+			assert.True(t, budget.AllowIfNoneWaiting(), "with no waiter the next token is free to take")
+		})
+	}
+	t.Run("a cancelled waiter stops counting", func(t *testing.T) {
+		budget := newHeldWaitBudget(t)
+		ctx, cancel := cancellableContext(t)
+		require.True(t, budget.Allow(), "spend the fresh budget's token")
+		waiter := startCall("Wait", func() error { return budget.Wait(ctx) })
+		awaitCondition(t, func() bool { return budget.waiters() == 1 }, "the Wait caller waits")
+		cancel()
+		require.ErrorIs(t, waiter.result(t), context.Canceled)
+		budget.advance(12 * time.Second)
+		assert.True(t, budget.AllowIfNoneWaiting(), "a cancelled waiter no longer holds the token back")
+	})
+}

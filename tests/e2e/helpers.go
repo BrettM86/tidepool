@@ -4,9 +4,9 @@
 // Lemmy (debug build, plain-HTTP federation) federating with Tidepool, a
 // real did:plc directory backing DID minting, a real reference PDS
 // (ghcr.io/bluesky-social/pds) hosting a natively-registered test account, a
-// real BigSky relay crawling BOTH repo hosts — the bridge and that PDS —
-// with DID resolution against the local PLC and per-commit signature
-// verification, and a real Jetstream decoding the RELAY's firehose — every
+// the relay production runs (indigo cmd/relay, e2e/relay/Dockerfile)
+// crawling BOTH repo hosts — the bridge and that PDS — with DID resolution
+// against the local PLC and per-commit validation, and a real Jetstream decoding the RELAY's firehose — every
 // event the suite consumes has therefore survived relay validation.
 //
 // The reference PDS is the one repo host in the stack this repo did not
@@ -222,6 +222,15 @@ func laneHTTPClient(roots *x509.CertPool, timeout time.Duration) *http.Client {
 		// peer is reached over https, so this is a harness bug.
 		panic(fmt.Sprintf("lane %s has handle-tls roots but no https peer", lanePeerName()))
 	}
+	return peerHTTPClient(roots, timeout, cfg)
+}
+
+// peerHTTPClient is a host-side HTTP client for one https peer behind
+// handle-tls: it trusts roots and sends a request for cfg's loopback address,
+// or for its host on the published port, to the loopback port with cfg's host
+// as TLS server name and Host. Requests for any other address go out as they
+// are.
+func peerHTTPClient(roots *x509.CertPool, timeout time.Duration, cfg httpsPeerAddresses) *http.Client {
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	// No proxy: a proxied request would skip the loopback redirect below.
 	base.Proxy = nil
@@ -298,7 +307,7 @@ const burstTimeout = 3 * time.Minute
 // (internal/sync/crawl.go: 24 attempts × 5s interval, 10s per-attempt cap)
 // because the relay validates the hostname by calling back into the bridge's
 // describeServer — the budget must cover the realistic retry window (attempts
-// fail near-instantly in this stack: connection-refused or bigsky's fast 400)
+// fail near-instantly in this stack: connection-refused or the relay's fast 400)
 // plus the relay's first subscribe. A stack where every attempt hangs to the
 // 10s cap is broken, and failing at this deadline is then the right signal.
 const crawlTimeout = 3 * time.Minute
@@ -350,7 +359,43 @@ const (
 	// Only voters who already have a repo (they authored content) get one;
 	// every other Lemmy vote stays in the aggregate (PLAN.md decision 21).
 	colVote = "social.coves.feed.vote"
+	// colCommunityModerator is a role record (owner or moderator) in a
+	// community's own repo. Tidepool never writes one; Coves writes the
+	// owner's when social.coves.community.create makes a Coves-hosted
+	// community, which the hosted-community scenarios do on the shared stack.
+	colCommunityModerator = "social.coves.community.moderator"
+	// colCommunitySubscription is a subscription record in the subscriber's
+	// repo. Coves writes one when a Coves user subscribes to a community, and
+	// Tidepool writes one in a remote follower's repo when that follower's
+	// Follow of a hosted Group is accepted; Coves counts both.
+	colCommunitySubscription = "social.coves.community.subscription"
 )
+
+// The Coves AppView's server account (coves-server-account in
+// docker-compose.e2e.yml) has the instance DID as its repo. Coves writes its
+// built-in feed generator records there at startup, and a Coves with hosting
+// records (94f5ee2e and later) writes one hosting record per community it
+// creates. Neither collection may come from any other repo.
+const (
+	covesServerDID      = "did:web:coves-appview.test"
+	colFeedGenerator    = "social.coves.feed.generator"
+	colCommunityHosting = "social.coves.community.hosting"
+)
+
+// serverAccountCollections are the collections only covesServerDID may
+// write.
+var serverAccountCollections = map[string]bool{
+	colFeedGenerator:    true,
+	colCommunityHosting: true,
+}
+
+// collectionAllowed reports whether a commit's collection may appear on the
+// firehose from its repo: any expectedCollections entry, or a server
+// account collection from covesServerDID.
+func collectionAllowed(ev *jsEvent) bool {
+	return expectedCollections[ev.Commit.Collection] ||
+		(ev.Did == covesServerDID && serverAccountCollections[ev.Commit.Collection])
+}
 
 // subjectRKey derives an acceptance/removal record key from its subject's
 // at-uri: unpadded lowercase base32 of the SHA-256 digest, a fixed 52
@@ -392,17 +437,22 @@ const pendingSoftCap = 512
 // enforces this on every consumed commit event (vetEvent). Vote records are
 // legal since PLAN.md decision 21 (votes by bridged voters who have a repo);
 // votes by voters without one must never become records, which the vote
-// scenarios assert per subject.
+// scenarios assert per subject. Community role records come from Coves
+// creating a hosted community. Subscription records come from a Coves user
+// subscribing to one, and from the bridge for a hosted Group's remote
+// follower.
 var expectedCollections = map[string]bool{
-	colCommunityProfile: true,
-	colActorProfile:     true,
-	colPost:             true,
-	colPostV2:           true,
-	colAcceptance:       true,
-	colRemoval:          true,
-	colComment:          true,
-	colBan:              true,
-	colVote:             true,
+	colCommunityProfile:      true,
+	colActorProfile:          true,
+	colPost:                  true,
+	colPostV2:                true,
+	colAcceptance:            true,
+	colRemoval:               true,
+	colComment:               true,
+	colBan:                   true,
+	colVote:                  true,
+	colCommunityModerator:    true,
+	colCommunitySubscription: true,
 }
 
 // ── Harness ────────────────────────────────────────────────────────────────
@@ -674,11 +724,12 @@ func (h *harness) setupLemmySite() error {
 		"registration_mode":  "Open",
 		"captcha_enabled":    false,
 		"federation_enabled": true,
-		// coves-users is AP_USER_ORIGIN's host (docker-compose.e2e.yml): the
-		// authority native Coves authors' Person actors are served under.
+		// apUserHost is AP_USER_ORIGIN's host (docker-compose.e2e.yml,
+		// coves-users.test on this lane): the authority native Coves
+		// authors' Person actors and hosted Groups are served under.
 		// lemmy2 is the second Lemmy instance, whose users follow communities
 		// here.
-		"allowed_instances": []string{"tidepool", "coves-users", "lemmy2"},
+		"allowed_instances": []string{"tidepool", apUserHost(), "lemmy2"},
 	}
 	var out json.RawMessage
 	if err := admin.do(http.MethodPut, "/api/v3/site", body, &out); err != nil {
@@ -709,7 +760,7 @@ func (h *harness) lemmy2Admin(t *testing.T) *lemmyClient {
 			"registration_mode":  "Open",
 			"captcha_enabled":    false,
 			"federation_enabled": true,
-			"allowed_instances":  []string{"lemmy", "tidepool", "coves-users"},
+			"allowed_instances":  []string{"lemmy", "tidepool", apUserHost()},
 		}
 		var out json.RawMessage
 		if err := admin.do(http.MethodPut, "/api/v3/site", body, &out); err != nil {
@@ -917,12 +968,13 @@ func (h *harness) getVoteAggregates(t *testing.T, uris ...string) map[string]vot
 //
 // The bridge's OWN com.atproto.sync.* + identity endpoints (tidepool :8092).
 // Repo lifecycle state (active/deactivated) must be asserted here rather
-// than through the relay: bigsky serves no getRepoStatus and FILTERS
-// tombstoned repos out of its listRepos. Since task 11 the bridge emits an
-// #account{active:false, status:"deleted"} frame on Delete(Actor), so the
-// relay-side signal IS observable — as the repo DISAPPEARING from the
-// relay's listRepos (asserted in TestDeleteActor) — while fine-grained
-// status still reads from the bridge.
+// than through the relay: cmd/relay FILTERS inactive repos out of its
+// listRepos (relay/account.go ListAccountsDetailed). Since task 11 the
+// bridge emits an #account{active:false, status:"deleted"} frame on
+// Delete(Actor), so the relay-side signal IS observable — as the repo
+// DISAPPEARING from the relay's listRepos and the relay's getRepoStatus
+// answering active:false status:deleted (asserted in TestDeleteActor) —
+// while the bridge's own sync surface is asserted here.
 
 // xrpcResult is the decoded outcome of one bridge XRPC GET: the HTTP status
 // plus either the success body or the standard XRPC error shape.
@@ -1050,7 +1102,15 @@ func readBridgeFrame(t *testing.T, conn *websocket.Conn, deadline time.Time) *in
 
 func awaitIdentityFrames(t *testing.T, conn *websocket.Conn, handles map[string]string, after map[string]int64) map[string]int64 {
 	t.Helper()
-	seen := make(map[string]int64, len(handles))
+	return identityFrameSeqs(awaitIdentityFrameEvents(t, conn, handles, after))
+}
+
+// awaitIdentityFrameEvents reads the bridge's firehose until each DID in
+// handles has an #identity frame naming its wanted handle at a seq above
+// after, and returns those frames.
+func awaitIdentityFrameEvents(t *testing.T, conn *websocket.Conn, handles map[string]string, after map[string]int64) map[string]*comatproto.SyncSubscribeRepos_Identity {
+	t.Helper()
+	seen := make(map[string]*comatproto.SyncSubscribeRepos_Identity, len(handles))
 	deadline := time.Now().Add(eventTimeout)
 	for len(seen) < len(handles) {
 		frame := readBridgeFrame(t, conn, deadline)
@@ -1062,9 +1122,55 @@ func awaitIdentityFrames(t *testing.T, conn *websocket.Conn, handles map[string]
 		}
 		if identity := frame.RepoIdentity; identity != nil && identity.Handle != nil {
 			if wanted, ok := handles[identity.Did]; ok && wanted == *identity.Handle && identity.Seq > after[identity.Did] {
-				seen[identity.Did] = identity.Seq
+				seen[identity.Did] = identity
 			}
 		}
+	}
+	return seen
+}
+
+func identityFrameSeqs(frames map[string]*comatproto.SyncSubscribeRepos_Identity) map[string]int64 {
+	seqs := make(map[string]int64, len(frames))
+	for did, frame := range frames {
+		seqs[did] = frame.Seq
+	}
+	return seqs
+}
+
+// awaitRelayIdentityFrames reads the relay's firehose until each bridge
+// #identity frame in bridgeFrames has come through, matched by DID and the
+// frame's time, which cmd/relay passes through unchanged. It returns the
+// relay's seq for each. cmd/relay resolves identities with
+// SkipHandleVerification (cmd/relay/main.go), so its identity carries the
+// handle "handle.invalid" and it drops the event's handle as unconfirmed
+// (relay/ingest.go processIdentityEvent): every relayed #identity frame has
+// no handle, and consumers resolve the handle themselves. That is asserted
+// here, because it is what production's relay sends.
+func awaitRelayIdentityFrames(t *testing.T, conn *websocket.Conn, bridgeFrames map[string]*comatproto.SyncSubscribeRepos_Identity) map[string]int64 {
+	t.Helper()
+	seen := make(map[string]int64, len(bridgeFrames))
+	deadline := time.Now().Add(eventTimeout)
+	for len(seen) < len(bridgeFrames) {
+		frame := readBridgeFrame(t, conn, deadline)
+		if frame.Error != nil {
+			t.Fatalf("relay identity firehose error: %s", frame.Error.Error)
+		}
+		if frame.RepoInfo != nil && frame.RepoInfo.Name == "OutdatedCursor" {
+			t.Fatal("relay identity firehose cursor was pruned")
+		}
+		identity := frame.RepoIdentity
+		if identity == nil {
+			continue
+		}
+		bridgeFrame, ok := bridgeFrames[identity.Did]
+		if !ok || identity.Time != bridgeFrame.Time {
+			continue
+		}
+		if identity.Handle != nil {
+			t.Fatalf("relay #identity for %s carries handle %q; cmd/relay drops unverified handles, so the relay under test is not production's",
+				identity.Did, *identity.Handle)
+		}
+		seen[identity.Did] = identity.Seq
 	}
 	return seen
 }
@@ -1298,9 +1404,9 @@ func (h *harness) bridgeGetBlob(t *testing.T, did, cid string) (data []byte, con
 	return raw, resp.Header.Get("Content-Type")
 }
 
-// ── Relay (BigSky) clients ─────────────────────────────────────────────────
+// ── Relay (cmd/relay) clients ──────────────────────────────────────────────
 
-// relayPDS is the slice of bigsky's /admin/pds/list response the suite
+// relayPDS is the slice of cmd/relay's /admin/pds/list response the suite
 // asserts on (an enriched gorm models.PDS; Go field names, no json tags).
 type relayPDS struct {
 	Host                string `json:"Host"`
@@ -1318,7 +1424,8 @@ func (h *harness) relayPDSList() ([]relayPDS, error) {
 	if err != nil {
 		return nil, fmt.Errorf("relay pds/list: build request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+relayAdminKey())
+	// cmd/relay's admin API takes HTTP Basic auth as user "admin".
+	req.SetBasicAuth("admin", relayAdminKey())
 	resp, err := h.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("relay pds/list: %w", err)
@@ -1340,13 +1447,14 @@ func (h *harness) relayPDSList() ([]relayPDS, error) {
 
 // relayListReposPageCap bounds relayListRepos pagination: the e2e relay
 // holds a few dozen repos (≪ one 500-repo page), so hitting the cap — or a
-// cursor that stops advancing — means bigsky's paging is broken, and the
+// cursor that stops advancing — means the relay's paging is broken, and the
 // walk must error out rather than spin until the 20m test timeout.
 const relayListReposPageCap = 100
 
 // relayListRepos walks the relay's public com.atproto.sync.listRepos and
-// returns did → head. Tombstoned/taken-down repos are filtered out by
-// bigsky itself, so absence after a takedown is the observable signal.
+// returns did → head. cmd/relay lists only accounts whose status and
+// upstream status are both active (relay/account.go ListAccountsDetailed),
+// so absence after a tombstone or takedown is the observable signal there.
 // Error-returning for the same poll-loop reason as relayPDSList.
 func (h *harness) relayListRepos() (map[string]string, error) {
 	repos := map[string]string{}
@@ -1420,6 +1528,29 @@ func (h *harness) relayGetLatestCommit(did string) (cid, rev string, err error) 
 	return out.CID, out.Rev, nil
 }
 
+// relayGetRepoStatus reads the relay's com.atproto.sync.getRepoStatus. An
+// error, not a failure, so poll loops can wait out the relay's asynchronous
+// processing of an #account frame.
+func (h *harness) relayGetRepoStatus(did string) (repoStatus, error) {
+	resp, err := h.http.Get(relayURL() + "/xrpc/com.atproto.sync.getRepoStatus?did=" + url.QueryEscape(did))
+	if err != nil {
+		return repoStatus{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return repoStatus{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return repoStatus{}, fmt.Errorf("relay getRepoStatus(%s): status %d: %s", did, resp.StatusCode, truncate(raw, 200))
+	}
+	var out repoStatus
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return repoStatus{}, fmt.Errorf("relay getRepoStatus(%s): decode: %w", did, err)
+	}
+	return out, nil
+}
+
 // ── Jetstream WebSocket listener ───────────────────────────────────────────
 
 // jsEvent is Jetstream's JSON event shape. Commit is a pointer because
@@ -1432,6 +1563,7 @@ type jsEvent struct {
 	Commit   *jsCommit `json:"commit"`
 	Identity *struct {
 		Handle string `json:"handle"`
+		Time   string `json:"time"`
 	} `json:"identity"`
 }
 
@@ -1467,9 +1599,9 @@ type jsListener struct {
 
 	// pending holds events consumed by an await that did not match its
 	// predicate, for rescanning by LATER awaits. Load-bearing since the
-	// relay entered the pipeline: bigsky indexes its inbound firehose with a
-	// parallel scheduler keyed by repo DID (indigo events/schedulers/
-	// parallel, 100 workers), so per-repo event order is preserved but
+	// relay entered the pipeline: cmd/relay indexes its inbound firehose
+	// with a parallel scheduler keyed by repo DID (relay/slurper.go,
+	// ConcurrencyPerHost workers), so per-repo event order is preserved but
 	// CROSS-repo order is not — an author's actor.profile (author repo) and
 	// their post (community repo) may legally swap on the relay's output.
 	// Sequential awaits would otherwise silently discard the reordered
@@ -1481,7 +1613,7 @@ type jsListener struct {
 	// repo DID (revs are TIDs: strictly increasing per repo). The pending
 	// buffer made the suite order-tolerant, but PLAN.md locked decision 3's
 	// per-repo discipline — and the FOLLOWUPS "Relay pipeline" carve-out —
-	// lean on bigsky preserving PER-repo order even while shuffling repos
+	// lean on the relay preserving PER-repo order even while shuffling repos
 	// against each other; vetEvent asserts that property on every consumed
 	// event so a relay/bridge ordering regression cannot hide behind the
 	// listener's own tolerance. Per-listener (like pending): overlapping
@@ -1654,8 +1786,8 @@ func (l *jsListener) vetEvent(ev *jsEvent) {
 	if ev.Kind != kindCommit || ev.Commit == nil {
 		return
 	}
-	if !expectedCollections[ev.Commit.Collection] {
-		l.t.Fatalf("unexpected collection on firehose: %s — only community/actor profiles, posts (both eras), acceptances, removals, ban records, comments, and votes of voters with a repo may ever appear", ev)
+	if !collectionAllowed(ev) {
+		l.t.Fatalf("unexpected collection on firehose: %s — only community/actor profiles, posts (both eras), acceptances, removals, ban records, community role records, comments, subscriptions, votes of voters with a repo, and the Coves server account's feed generator and hosting records may ever appear", ev)
 	}
 	// Per-repo rev order. NON-decreasing, not strictly increasing: one
 	// commit may carry SEVERAL ops (the moderation transitions commit
@@ -1669,7 +1801,7 @@ func (l *jsListener) vetEvent(ev *jsEvent) {
 		path := ev.Commit.Collection + "/" + ev.Commit.RKey
 		switch {
 		case ev.Commit.Rev < prev:
-			l.t.Fatalf("per-repo rev order violated on firehose: %s has rev %q after rev %q — bigsky preserves per-repo commit order, so this is a relay/bridge ordering bug",
+			l.t.Fatalf("per-repo rev order violated on firehose: %s has rev %q after rev %q — the relay preserves per-repo commit order and drops any commit whose rev is not newer than the stored one, so this is a relay/bridge ordering bug",
 				ev, ev.Commit.Rev, prev)
 		case ev.Commit.Rev == prev:
 			if l.revPaths[ev.Did][path] {
@@ -1863,12 +1995,20 @@ func (l *jsListener) await(desc string, pred func(*jsEvent) bool) *jsEvent {
 }
 
 // awaitIdentity keeps commit predicates in await untouched while allowing a
-// caller to consume identity events twice on the same connection.
-func (l *jsListener) awaitIdentity(desc, did, handle string, after int64) *jsEvent {
+// caller to consume identity events twice on the same connection. It
+// matches the identity event Jetstream decoded from the relay's frame for
+// one bridge #identity frame, by DID and that frame's time. The relay drops
+// the handle (see awaitRelayIdentityFrames), so the event must carry none.
+func (l *jsListener) awaitIdentity(desc, did, frameTime string) *jsEvent {
 	l.t.Helper()
 	match := func(ev *jsEvent) bool {
-		return ev.Did == did && ev.Kind == "identity" && ev.Identity != nil &&
-			ev.Identity.Handle == handle && ev.TimeUs > after
+		if ev.Did != did || ev.Kind != "identity" || ev.Identity == nil || ev.Identity.Time != frameTime {
+			return false
+		}
+		if ev.Identity.Handle != "" {
+			l.t.Fatalf("await %s: Jetstream identity event carries handle %q; the relay drops unverified handles", desc, ev.Identity.Handle)
+		}
+		return true
 	}
 	for i, ev := range l.pending {
 		if match(ev) {
@@ -2254,6 +2394,14 @@ func composeProfileActive(profile string) bool {
 	return false
 }
 
+// tidepoolTLSActive reports whether tidepool-tls runs in this lane: its
+// compose profiles are https and piefed (PieFed resolves WebFinger over https
+// only). It joins tidepool's network namespace, so whatever restarts or
+// recreates tidepool must do the same to it.
+func tidepoolTLSActive() bool {
+	return composeProfileActive("https") || composeProfileActive("piefed")
+}
+
 // restartTidepool restarts the bridge container and waits for /healthz —
 // the scenario-7 crash/redeploy simulation.
 func (h *harness) restartTidepool(t *testing.T) {
@@ -2275,10 +2423,11 @@ func (h *harness) restartTidepool(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("restart coves-appview-forwarder: %v\n%s", err, out)
 	}
-	// tidepool-tls (profile https) shares that namespace too: restart it and
-	// wait until https://tidepool answers through it again, or the peer's
-	// deliveries and fetches fail after this returns.
-	if composeProfileActive("https") {
+	// tidepool-tls (profiles https and piefed) shares that namespace too:
+	// restart it and wait until https://tidepool answers through it again, or
+	// the peer's deliveries, fetches and WebFinger lookups fail after this
+	// returns.
+	if tidepoolTLSActive() {
 		cmd = exec.CommandContext(ctx, "docker", "compose", "-f", composeFile(t), "restart", "tidepool-tls")
 		cmd.Env = composeEnv()
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -2465,7 +2614,7 @@ func createPDSAccount(t *testing.T, h *harness, handle, label string) (pds *pdsC
 // .coves-users.test as a second handle domain, and handle-tls and CoreDNS
 // answer its well-known (docker-compose.e2e.yml, e2e/handle-tls/Caddyfile,
 // tests/e2e/dns/test.zone). The local part is label only where
-// AP_USER_ORIGIN's host is coves-users.test (the piefed and pylova lanes).
+// AP_USER_ORIGIN's host is coves-users.test (every lane but lemmy10).
 func newNativeSpaceAccount(t *testing.T, h *harness, label string) (pds *pdsClient, password string) {
 	t.Helper()
 	if !validPDSHandleLabel(label) {

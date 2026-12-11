@@ -153,15 +153,55 @@ const takedownSubjectLockNamespace = 0x7464 // "td"
 //
 //  1. the label cursor row (a label's tx: labels Commit and a lapse);
 //  2. the account advisory lock (LockAccountTx: the account label applier,
-//     the #account handler, and every account-wide source change);
-//  3. the persona's ap_actors row (a pause or consent write updates it; an
-//     account-wide source change takes it FOR NO KEY UPDATE; the worker's
-//     consent and pause holds share-lock it);
-//  4. outbound_objects rows, then outbound_takedowns rows: one object's for a
+//     the #account handler, every account-wide source change, and a hosted
+//     subject's first announce, removedBeforeFirstAnnounceTx);
+//  3. the record label advisory lock (LockRecordLabelTx: a record label, and
+//     a hosted subject's first announce after the account lock);
+//  4. the vote aggregate row (the vote aggregator's per-subject row: a
+//     direct vote's re-announce runs on the aggregator's tx);
+//  5. hosted_communities rows, in DID order (the fan-out's FOR UPDATE, a
+//     direct path's FOR SHARE recheck);
+//  6. group_announce_states rows (a thread's root, parent, then comment);
+//  7. the persona's ap_actors row (a pause or consent write updates it; an
+//     account-wide source change takes it FOR NO KEY UPDATE; the fan-out and
+//     the worker's consent and pause holds share-lock it);
+//  8. outbound_objects rows, then outbound_takedowns rows: one object's for a
 //     record takedown or restore, every object of the actor (each in at-uri
 //     order) for an account-wide source change;
-//  5. this lock, in one sorted call;
-//  6. delivery rows.
+//  9. this lock, in one sorted call;
+//  10. delivery rows: several in one statement, in seq order (a host's drop
+//     and Restore, CancelExpiredHeld, CancelHeldVoteTx,
+//     LockSubjectAnnouncesTx, and a removed Group's owed removal replay,
+//     which takes every subject's rows in one LockSubjectsAnnouncesTx call
+//     before it locks each subject's again);
+//  11. group_followers rows.
+//
+// The host contact lock (LockHostContactTx) is waited for only as the first
+// lock of its own transaction: every transition of a host's delivery state
+// (SettleGroupFailure, RecordDeliverySuccess, Restore, the claim-time
+// HoldClaimedOnDroppedHost and the sweep's HoldPendingOnDroppedHosts) takes
+// it first, then that host's instances row and its delivery rows (step 10,
+// a drop's in seq order). CancelExpiredHeld takes no host lock: it first
+// locks the hosted_communities rows (step 5) of the Groups whose expired
+// host-held Accepts it cancels, and ends those Accepts' unconfirmed follows
+// (step 11) last. The Group fan-out's enqueue-time host decision
+// (ShedFanoutHostsTx) runs late in a tx that may already hold delivery
+// rows, so it takes host contact locks only without waiting and only reads
+// the drop of the hosts it locked: a host whose lock another transaction
+// holds has its deliveries written pending, for the claim-time hold.
+// RecordVerifiedInbound takes no lock.
+//
+// One upgrade: a bare-DID takedown label's transaction share-locks the
+// persona's ap_actors row in the hosted label applier (step 7, with the
+// hosted subjects' locks after it) and then takes it FOR NO KEY UPDATE in
+// the takedowns applier (lockAccountObjectsTx). A transaction that
+// share-locked the same row meanwhile and then waits on one of those hosted
+// subjects' locks or rows would close a cycle. None does: the worker's
+// consent hold takes the subject lock of a persona-sent object, never a
+// hosted Group's subject, and its pause hold only its own claimed row; the
+// fan-out takes a subject's group_announce_states row (step 6) before the
+// ap_actors row. Only two at-uris whose hashtext collides could meet, and
+// Postgres then aborts one side (40P01), which the label consumer retries.
 //
 // The holders and releasers:
 //   - A native takedown (Takedowns.AddSourceTx) takes the object's
@@ -177,11 +217,11 @@ const takedownSubjectLockNamespace = 0x7464 // "td"
 //     bridged record's negation then takes only this lock and the held rows.
 //   - An account-wide source change (Takedowns.Add/RemoveAccountSourceTx,
 //     from the account label applier and the #account handler) takes steps
-//     2 to 5 in lockAccountObjectsTx, with every subject its per-object changes
+//     2, 7, 8 and 9 in lockAccountObjectsTx, with every subject its per-object changes
 //     and the consent release after them read (ConsentHeldSubjectsTx) in its
 //     one call; the per-object changes and the consent release then retake
 //     subjects it already holds. The label applier writes the pause source
-//     (step 3) before it, and the #account handler the status pause source.
+//     (step 7) before it, and the #account handler the status pause source.
 //   - A community-wide source change (Takedowns.Add/RemoveCommunitySourceTx,
 //     from the takedown label applier on a bridged community's DID) takes the
 //     community's outbound_objects rows, then their outbound_takedowns rows,
@@ -213,6 +253,12 @@ const takedownSubjectLockNamespace = 0x7464 // "td"
 //     the #account handler) runs after its tx's ap_actors write (or
 //     share-locks the row), then takes this lock, then the held rows. Each
 //     takes the actor row before this lock.
+//   - The hosted-Group fan-out (fanout applyTx) takes the hosted_communities
+//     row and the subject's group_announce_states row (for a restore, then
+//     the rows of the replies held in its thread), then share-locks the
+//     author's ap_actors row (and the held replies' authors'), then this
+//     lock on the subject (and the held replies, in the same call), before
+//     it enqueues an Announce or writes the state a release reads.
 //   - Holds and releases take every subject in one call (a takedown hold and
 //     an enqueue their object, its parent and the parent's account,
 //     AccountSubjectOf; a consent hold its object; the consent release its

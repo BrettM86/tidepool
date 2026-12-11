@@ -2,6 +2,7 @@ package consume
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -9,6 +10,7 @@ import (
 
 	"tidepool/internal/errors"
 	"tidepool/internal/store"
+	"tidepool/internal/testutil"
 )
 
 // Task 14 cycle E: the social.coves.bridge.federation handler — the opt-out.
@@ -326,4 +328,52 @@ func TestFederationHandler_HigherRevSupersedesTheStoredPreference(t *testing.T) 
 
 	enabled, _ := actorEnabled(t, database, dispatchNativeDID)
 	assert.True(t, enabled)
+}
+
+// recordingInvalidator records the Groups invalidated.
+type recordingInvalidator struct {
+	mu     sync.Mutex
+	groups []string
+}
+
+func (r *recordingInvalidator) Invalidate(groupDID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.groups = append(r.groups, groupDID)
+}
+
+func (r *recordingInvalidator) take() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	groups := r.groups
+	r.groups = nil
+	return groups
+}
+
+// I1 (chunk 19): the moderators collection drops a disabled persona, so an
+// opt-out, and the re-enable after it, invalidate the cached Groups whose
+// roster holds the DID.
+func TestFederationHandler_OptOutAndReEnableInvalidateModeratedGroups(t *testing.T) {
+	database := dispatchTestDB(t)
+	testutil.TruncateIfExists(t, database, "hosted_community_roles", "hosted_communities")
+	seedAPActor(t, database, dispatchNativeDID, "alice")
+	const groupDID = "did:plc:federationmodgroup000001"
+	_, err := database.ExecContext(context.Background(), `
+		INSERT INTO hosted_communities (did, actor_id, name, visibility)
+		VALUES ($1, 'https://coves.test/ap/actor/' || $1, 'g', 'public')`, groupDID)
+	require.NoError(t, err)
+	_, err = database.ExecContext(context.Background(), `
+		INSERT INTO hosted_community_roles (community_did, member_did, role, record_uri, record_created_at)
+		VALUES ($1, $2, 'moderator', 'at://r/1', now())`, groupDID, dispatchNativeDID)
+	require.NoError(t, err)
+	invalidator := &recordingInvalidator{}
+	fixture := newDispatchFixture(t, database, func(opts *Options) { opts.GroupCache = invalidator })
+
+	require.NoError(t, fixture.handle(t,
+		federationFrameNoDeleteRemote(dispatchNativeDID, dispatchRev, false)))
+	assert.Equal(t, []string{groupDID}, invalidator.take(), "the opt-out invalidates the moderated Group")
+
+	require.NoError(t, fixture.handle(t,
+		federationFrameNoDeleteRemote(dispatchNativeDID, dispatchRevHigher, true)))
+	assert.Equal(t, []string{groupDID}, invalidator.take(), "the re-enable invalidates the moderated Group")
 }

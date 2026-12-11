@@ -107,7 +107,7 @@ func TestBridgedActors_AbandonPendingHandleAtomic(t *testing.T) {
 				}
 				return nil
 			}
-			abandoned, err := actors.AbandonPendingHandle(ctx, testDID, tc.expected, callback)
+			abandoned, err := actors.AbandonPendingHandle(ctx, testDID, tc.expected, nil, callback)
 			if tc.commits {
 				require.NoError(t, err)
 				require.Equal(t, tc.marked, called, "the callback runs only after a recorded revert submission")
@@ -184,7 +184,7 @@ func TestBridgedActors_FinalizeHandleRenameRefusesStaleExpectation(t *testing.T)
 	before := readPendingRenameRow(t, db, testDID)
 
 	called := false
-	renamed, err := actors.FinalizeHandleRename(ctx, testDID, "other.example.com.ap.tidepool.test",
+	renamed, err := actors.FinalizeHandleRename(ctx, testDID, "other.example.com.ap.tidepool.test", nil,
 		func(context.Context, *sql.Tx, *BridgedActor) error {
 			called = true
 			return nil
@@ -255,7 +255,7 @@ func TestBridgedActors_NewPendingHandleOrFinalizeClearsRevertMarker(t *testing.T
 	require.NoError(t, actors.SetPendingHandle(ctx, testDID, pending))
 	require.False(t, revertSubmitted(t, db, testDID), "a new attempt starts without a revert marker")
 	require.NoError(t, actors.MarkPendingRevertSubmitted(ctx, testDID, pending))
-	_, err = actors.FinalizeHandleRename(ctx, testDID, pending, nil)
+	_, err = actors.FinalizeHandleRename(ctx, testDID, pending, nil, nil)
 	require.NoError(t, err)
 	require.False(t, revertSubmitted(t, db, testDID), "finalize clears the revert marker")
 }

@@ -10,22 +10,23 @@ import (
 	"tidepool/internal/errors"
 )
 
-// APActor is a Coves user's ActivityPub identity on a user origin: a Person
-// actor keyed by the user's DID, whose RSA signing key is sealed under
-// BRIDGE_KEK (task 13).
+// APActor is an ActivityPub identity on a user origin: a Coves user's Person
+// actor keyed by the user's DID (or the service moderation Person), whose RSA
+// signing key is sealed under BRIDGE_KEK (task 13).
 type APActor struct {
 	// DID is the Coves user's atproto DID; it is the row's primary key.
 	DID string
-	// Kind is person or group. Group is RESERVED for Scope B: no code path
-	// mints one yet, but the CHECK constraint admits it.
+	// Kind is person or group. Local parts are unique per kind (migration
+	// 085), so a Person and a Group may share a name on one origin.
 	Kind ActorType
 	// ActorID is the FULL actor URL, origin included (decision 10: every
 	// derived URL — webfinger href, keyId, signing identity — comes from
 	// this stored value, never from AP_USER_ORIGIN at read time).
 	ActorID string
 	// NormalizedOrigin and LocalPart are the webfinger lookup key
-	// (lowercased). They are UNIQUE TOGETHER, not globally: vanity origins
-	// must be able to host the same local part.
+	// (lowercased). They are UNIQUE TOGETHER with Kind, not globally: vanity
+	// origins must be able to host the same local part, and a Person and a
+	// Group may share one.
 	NormalizedOrigin string
 	LocalPart        string
 	// RSAKeySealed is the AP signing key sealed by identity.Custodian's RSA
@@ -142,7 +143,7 @@ func (r *postgresAPActors) Create(ctx context.Context, actor APActor) (*APActor,
 				return nil, errors.NewConflictError("ap_actor", "did", actor.DID)
 			case "ap_actors_actor_id_key":
 				return nil, errors.NewConflictError("ap_actor", "actor_id", actor.ActorID)
-			case "ap_actors_origin_local_part_key":
+			case "ap_actors_origin_kind_local_part_key":
 				return nil, errors.NewConflictError("ap_actor", "local_part", actor.LocalPart)
 			}
 		}
@@ -166,9 +167,10 @@ func (r *postgresAPActors) GetByDID(ctx context.Context, did string) (*APActor, 
 func (r *postgresAPActors) GetByOriginLocalPart(ctx context.Context, normalizedOrigin, localPart string) (*APActor, error) {
 	// Both halves of the key are in the WHERE: the lookup is scoped to the
 	// routed Host, so alice@vanity.example never answers for
-	// alice@coves.social.
+	// alice@coves.social. kind = 'person' completes the unique key: a Group
+	// of the same name is a different actor.
 	query := `SELECT` + apActorColumns + `
-		FROM ap_actors WHERE normalized_origin = $1 AND local_part = $2`
+		FROM ap_actors WHERE normalized_origin = $1 AND local_part = $2 AND kind = 'person'`
 	actor, err := scanAPActor(r.db.QueryRowContext(ctx, query, normalizedOrigin, localPart))
 	if err != nil {
 		if stderrors.Is(err, sql.ErrNoRows) {
@@ -177,6 +179,31 @@ func (r *postgresAPActors) GetByOriginLocalPart(ctx context.Context, normalizedO
 		return nil, fmt.Errorf("get ap_actor by origin/local_part %q@%q: %w", localPart, normalizedOrigin, err)
 	}
 	return actor, nil
+}
+
+func (r *postgresAPActors) ListByOriginLocalPart(ctx context.Context, normalizedOrigin, localPart string) ([]APActor, error) {
+	// The order is stated, not left to the alphabet ('group' sorts before
+	// 'person'): WebFinger lists the Person first.
+	query := `SELECT` + apActorColumns + `
+		FROM ap_actors WHERE normalized_origin = $1 AND local_part = $2
+		ORDER BY CASE kind WHEN 'person' THEN 0 ELSE 1 END, did`
+	rows, err := r.db.QueryContext(ctx, query, normalizedOrigin, localPart)
+	if err != nil {
+		return nil, fmt.Errorf("list ap_actors by origin/local_part %q@%q: %w", localPart, normalizedOrigin, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var actors []APActor
+	for rows.Next() {
+		actor, err := scanAPActor(rows)
+		if err != nil {
+			return nil, fmt.Errorf("list ap_actors by origin/local_part %q@%q: scan: %w", localPart, normalizedOrigin, err)
+		}
+		actors = append(actors, *actor)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list ap_actors by origin/local_part %q@%q: %w", localPart, normalizedOrigin, err)
+	}
+	return actors, nil
 }
 
 func (r *postgresAPActors) SetEnabled(ctx context.Context, did string, enabled bool) error {

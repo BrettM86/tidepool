@@ -324,8 +324,8 @@ type cancelAfterAbandonActors struct {
 	cancel context.CancelFunc
 }
 
-func (a *cancelAfterAbandonActors) AbandonPendingHandle(ctx context.Context, did, expectedPending string, onPLCReverted func(context.Context, *sql.Tx, *store.BridgedActor) error) (*store.BridgedActor, error) {
-	actor, err := a.BridgedActors.AbandonPendingHandle(ctx, did, expectedPending, onPLCReverted)
+func (a *cancelAfterAbandonActors) AbandonPendingHandle(ctx context.Context, did, expectedPending string, lockCommits func(context.Context, *sql.Tx) error, onPLCReverted func(context.Context, *sql.Tx, *store.BridgedActor) error) (*store.BridgedActor, error) {
+	actor, err := a.BridgedActors.AbandonPendingHandle(ctx, did, expectedPending, lockCommits, onPLCReverted)
 	if did == a.did {
 		a.cancel()
 	}

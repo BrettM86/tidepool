@@ -1,4 +1,4 @@
-# tidepool-tls (docker-compose.e2e.yml, profile https). Runs in tidepool's
+# tidepool-tls (docker-compose.e2e.yml, profiles https and piefed). Runs in tidepool's
 # network namespace and terminates TLS for the bridge's names, proxying to the
 # bridge on 127.0.0.1:80.
 {

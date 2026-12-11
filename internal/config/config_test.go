@@ -31,11 +31,11 @@ func clearConfigEnv(t *testing.T) {
 		"ADMIN_TOKEN", "BACKFILL_MAX_POSTS", "MINT_RATE_PER_MINUTE",
 		"MINT_BURST", "PLC_WRITES_PER_MINUTE", "PLC_UPDATES_PER_MINUTE", "INGEST_WORKERS", "INGEST_PARK_DELAY", "BRIDGE_SCHEME",
 		"ALLOW_PRIVATE_FETCH", "ALLOW_DEV_REQUEST_CRAWL", "RELAY_HOSTS",
-		"AP_USER_ORIGIN", "AP_HOST_FALLTHROUGH_DEV",
+		"AP_USER_ORIGIN", "AP_HOST_FALLTHROUGH_DEV", "NATIVE_COMMUNITY_FEDERATION_ENABLED",
 		"CONSUMER_ENABLED", "JETSTREAM_URL", "COVES_MEDIA_BASE_URL",
 		"OUTBOUND_WORKERS", "OUTBOUND_DRY_RUN", "OUTBOUND_DISABLED",
 		"OUTBOUND_DISABLED_HOSTS", "OUTBOUND_DISABLED_COMMUNITIES",
-		"OUTBOUND_DISABLED_ACTORS",
+		"OUTBOUND_DISABLED_ACTORS", "OUTBOUND_HOST_CONCURRENCY", "OUTBOUND_HOST_RATE",
 		"BRIDGED_VOTE_RECORDS", "BRIDGED_VOTE_RECORDS_DRY_RUN", "BRIDGED_VOTE_RECORDS_INTERVAL",
 		"BRIDGED_VOTE_RECORDS_BATCH",
 		"BRIDGED_VOTE_VERIFY_HOST_RPS", "BRIDGED_VOTE_VERIFY_GLOBAL_RPS", "BRIDGED_VOTE_VERIFY_WINDOW",
@@ -43,6 +43,8 @@ func clearConfigEnv(t *testing.T) {
 		"BLOB_STORE", "BLOB_S3_ENDPOINT", "BLOB_S3_REGION", "BLOB_S3_BUCKET",
 		"BLOB_S3_ACCESS_KEY_ID", "BLOB_S3_SECRET_ACCESS_KEY",
 		"TRUSTED_PROXY_CIDRS", "MAX_MEDIA_DOWNLOAD_BYTES", "SYNC_MAX_SUBSCRIBERS_PER_IP",
+		"COVES_APPVIEW_URL", "COVES_INSTANCE_DID", "HOSTED_COMMUNITY_SUBSCRIBER_REFRESH_INTERVAL",
+		"PER_HOST_IDENTITY_MINTS_PER_HOUR", "FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL",
 	} {
 		t.Setenv(name, "")
 	}
@@ -498,6 +500,55 @@ func TestLoad_ProductionWithAllValues(t *testing.T) {
 	assert.Equal(t, 4, cfg.IngestWorkers)
 }
 
+// B6 (chunk 13): the per-host follower and reporter mint cap defaults to 20 an
+// hour and the follower subscription sweep to a minute; each takes an env
+// override, and a zero, negative or unparseable value fails Load naming the
+// variable.
+func TestLoad_FollowerSubscriptionKnobs(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		env          map[string]string
+		wantMints    int
+		wantInterval time.Duration
+		wantErrorVar string
+	}{
+		{name: "unset takes the defaults", env: map[string]string{},
+			wantMints: 20, wantInterval: time.Minute},
+		{name: "mint cap override", env: map[string]string{"PER_HOST_IDENTITY_MINTS_PER_HOUR": "7"},
+			wantMints: 7, wantInterval: time.Minute},
+		{name: "sweep interval override", env: map[string]string{"FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL": "5s"},
+			wantMints: 20, wantInterval: 5 * time.Second},
+		{name: "zero mint cap", env: map[string]string{"PER_HOST_IDENTITY_MINTS_PER_HOUR": "0"},
+			wantErrorVar: "PER_HOST_IDENTITY_MINTS_PER_HOUR"},
+		{name: "negative mint cap", env: map[string]string{"PER_HOST_IDENTITY_MINTS_PER_HOUR": "-3"},
+			wantErrorVar: "PER_HOST_IDENTITY_MINTS_PER_HOUR"},
+		{name: "garbage mint cap", env: map[string]string{"PER_HOST_IDENTITY_MINTS_PER_HOUR": "lots"},
+			wantErrorVar: "PER_HOST_IDENTITY_MINTS_PER_HOUR"},
+		{name: "zero sweep interval", env: map[string]string{"FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL": "0s"},
+			wantErrorVar: "FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL"},
+		{name: "negative sweep interval", env: map[string]string{"FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL": "-1m"},
+			wantErrorVar: "FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL"},
+		{name: "garbage sweep interval", env: map[string]string{"FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL": "soon"},
+			wantErrorVar: "FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearConfigEnv(t)
+			for name, value := range tc.env {
+				t.Setenv(name, value)
+			}
+			cfg, err := Load(discardLogger())
+			if tc.wantErrorVar != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErrorVar)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMints, cfg.PerHostIdentityMintsPerHour)
+			assert.Equal(t, tc.wantInterval, cfg.FollowerSubscriptionSweepInterval)
+		})
+	}
+}
+
 func TestLoad_IngestParkDelay(t *testing.T) {
 	setProductionEnv(t)
 	cfg, err := Load(discardLogger())
@@ -725,6 +776,77 @@ func TestLoad_APHostFallthroughDev(t *testing.T) {
 	t.Setenv("AP_HOST_FALLTHROUGH_DEV", "maybe")
 	_, err = Load(discardLogger())
 	require.Error(t, err, "a default-ON flag disabled by a typo would be invisible")
+}
+
+// TestLoad_NativeCommunityFederationEnabled: the native-community federation
+// switch is default OFF and turns on with "true".
+func TestLoad_NativeCommunityFederationEnabled(t *testing.T) {
+	clearConfigEnv(t)
+	require.NoError(t, os.Unsetenv("NATIVE_COMMUNITY_FEDERATION_ENABLED"))
+
+	cfg, err := Load(discardLogger())
+	require.NoError(t, err)
+	assert.False(t, cfg.NativeCommunityFederationEnabled, "unset must leave the switch off")
+
+	t.Setenv("NATIVE_COMMUNITY_FEDERATION_ENABLED", "true")
+	t.Setenv("COVES_APPVIEW_URL", "http://127.0.0.1:8081")
+	t.Setenv("COVES_INSTANCE_DID", "did:web:coves.social")
+	setFederationPrerequisites(t)
+	cfg, err = Load(discardLogger())
+	require.NoError(t, err)
+	assert.True(t, cfg.NativeCommunityFederationEnabled, "NATIVE_COMMUNITY_FEDERATION_ENABLED=true must turn the switch on")
+}
+
+// setFederationPrerequisites turns on what the native community federation
+// switch needs to run: the consumer (with its Jetstream and media origin)
+// and a delivery worker.
+func setFederationPrerequisites(t *testing.T) {
+	t.Helper()
+	t.Setenv("CONSUMER_ENABLED", "true")
+	t.Setenv("JETSTREAM_URL", "ws://localhost:6008/subscribe")
+	t.Setenv("COVES_MEDIA_BASE_URL", "https://media.coves.example")
+	t.Setenv("OUTBOUND_WORKERS", "1")
+}
+
+// TestLoad_NativeCommunityFederationStartsWithoutConsumerOrWorkers: with the
+// switch on, OUTBOUND_WORKERS=0 and CONSUMER_ENABLED=false are the documented
+// emergency stops, so Load starts with a boot warning naming the stop instead
+// of refusing: workers at 0 leave deliveries queued, and with the consumer off
+// the inbox parks Follows of hosted Groups (ingest HoldGroupFollows).
+func TestLoad_NativeCommunityFederationStartsWithoutConsumerOrWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		consumer bool
+		workers  string
+		wantWarn string
+	}{
+		{name: "no consumer", workers: "1", wantWarn: "CONSUMER_ENABLED"},
+		{name: "consumer, no workers", consumer: true, workers: "0", wantWarn: "OUTBOUND_WORKERS"},
+		{name: "consumer and workers", consumer: true, workers: "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearConfigEnv(t)
+			t.Setenv("NATIVE_COMMUNITY_FEDERATION_ENABLED", "true")
+			t.Setenv("COVES_APPVIEW_URL", "http://127.0.0.1:8081")
+			t.Setenv("COVES_INSTANCE_DID", "did:web:coves.social")
+			if tc.consumer {
+				setFederationPrerequisites(t)
+			}
+			t.Setenv("OUTBOUND_WORKERS", tc.workers)
+
+			var logs bytes.Buffer
+			cfg, err := Load(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+			require.NoError(t, err, "an emergency stop must not stop the bridge from booting")
+			assert.True(t, cfg.NativeCommunityFederationEnabled)
+			if tc.wantWarn == "" {
+				assert.NotContains(t, logs.String(), "NATIVE_COMMUNITY_FEDERATION_ENABLED")
+				return
+			}
+			assert.Contains(t, logs.String(), "level=WARN")
+			assert.Contains(t, logs.String(), "NATIVE_COMMUNITY_FEDERATION_ENABLED")
+			assert.Contains(t, logs.String(), tc.wantWarn)
+		})
+	}
 }
 
 func TestLoad_APHostFallthroughRefusedInProduction(t *testing.T) {
@@ -1397,6 +1519,117 @@ func TestLoad_TrustedProxyCIDRs(t *testing.T) {
 				return
 			}
 			assert.Equal(t, tt.want, cfg.TrustedProxyCIDRs)
+		})
+	}
+}
+
+// TestLoad_HostedCommunityFederationSettings: the subscriber refresh interval
+// defaults to five minutes and takes a duration override; with the native
+// community federation switch on, Load refuses to start without the Coves
+// AppView URL or the Coves instance DID, and with it off neither is needed.
+func TestLoad_HostedCommunityFederationSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		env          map[string]string
+		wantErr      bool
+		wantInterval time.Duration
+		wantAppView  string
+		wantDID      string
+	}{
+		{
+			name:         "switch off, nothing set: default interval",
+			env:          map[string]string{},
+			wantInterval: 5 * time.Minute,
+		},
+		{
+			name:         "interval override",
+			env:          map[string]string{"HOSTED_COMMUNITY_SUBSCRIBER_REFRESH_INTERVAL": "3s"},
+			wantInterval: 3 * time.Second,
+		},
+		{
+			name: "switch on without the AppView URL",
+			env: map[string]string{
+				"NATIVE_COMMUNITY_FEDERATION_ENABLED": "true",
+				"COVES_INSTANCE_DID":                  "did:web:coves.social",
+			},
+			wantErr: true,
+		},
+		{
+			name: "switch on without the instance DID",
+			env: map[string]string{
+				"NATIVE_COMMUNITY_FEDERATION_ENABLED": "true",
+				"COVES_APPVIEW_URL":                   "http://127.0.0.1:8081",
+			},
+			wantErr: true,
+		},
+		{
+			name: "switch on with both",
+			env: map[string]string{
+				"NATIVE_COMMUNITY_FEDERATION_ENABLED": "true",
+				"COVES_APPVIEW_URL":                   "http://127.0.0.1:8081",
+				"COVES_INSTANCE_DID":                  "did:web:coves.social",
+			},
+			wantInterval: 5 * time.Minute,
+			wantAppView:  "http://127.0.0.1:8081",
+			wantDID:      "did:web:coves.social",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearConfigEnv(t)
+			require.NoError(t, os.Unsetenv("HOSTED_COMMUNITY_SUBSCRIBER_REFRESH_INTERVAL"))
+			setFederationPrerequisites(t)
+			for name, value := range tc.env {
+				t.Setenv(name, value)
+			}
+
+			cfg, err := Load(discardLogger())
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantInterval, cfg.HostedCommunitySubscriberRefreshInterval)
+			assert.Equal(t, tc.wantAppView, cfg.CovesAppViewURL)
+			assert.Equal(t, tc.wantDID, cfg.CovesInstanceDID)
+		})
+	}
+}
+
+// TestLoad_CovesAppViewURLMustBeHTTPSOutsideDevelopment: rosters and profile
+// fields are read from the AppView, so outside development plaintext http
+// would let an on-path attacker rewrite them. Development keeps http for the
+// e2e stack's http://relay:8081.
+func TestLoad_CovesAppViewURLMustBeHTTPSOutsideDevelopment(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		production  bool
+		appView     string
+		wantErr     bool
+		wantAppView string
+	}{
+		{name: "production http refused", production: true, appView: "http://appview.coves.example", wantErr: true},
+		{name: "production https accepted", production: true, appView: "https://appview.coves.example", wantAppView: "https://appview.coves.example"},
+		{name: "development http accepted", appView: "http://relay:8081", wantAppView: "http://relay:8081"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.production {
+				setProductionEnv(t)
+			} else {
+				clearConfigEnv(t)
+			}
+			t.Setenv("NATIVE_COMMUNITY_FEDERATION_ENABLED", "true")
+			t.Setenv("COVES_APPVIEW_URL", tc.appView)
+			t.Setenv("COVES_INSTANCE_DID", "did:web:coves.social")
+			setFederationPrerequisites(t)
+
+			cfg, err := Load(discardLogger())
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "COVES_APPVIEW_URL")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantAppView, cfg.CovesAppViewURL)
 		})
 	}
 }

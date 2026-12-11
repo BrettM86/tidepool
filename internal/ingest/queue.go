@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"tidepool/internal/ap"
+	"tidepool/internal/covesreports"
 	"tidepool/internal/errors"
 	"tidepool/internal/identity"
 	"tidepool/internal/materialize"
@@ -23,7 +24,11 @@ const (
 	defaultMaxRetryDelay  = time.Hour
 	defaultLease          = 2 * time.Minute
 	defaultParkDelay      = 2 * time.Minute
-	defaultPollInterval   = time.Second
+	// maxCovesRetryAfterPark bounds how long Coves's Retry-After parks a
+	// throttled event (a Flag rides its Group's direct ordering key), as
+	// outbound's maxRetryAfter bounds a peer's.
+	maxCovesRetryAfterPark = time.Hour
+	defaultPollInterval    = time.Second
 	// bookkeepingTimeout bounds the outcome-recording writes, which run on a
 	// context detached from the worker's (see processNext) so a completed
 	// event is durably acked even as the pool is shutting down.
@@ -36,7 +41,8 @@ const (
 
 // Processor consumes one claimed inbox event. *Handler implements it.
 // Return contract: nil or IsSkip → processed; IsValidation → poisoned;
-// ErrMintRateExceeded, *identity.PLCRateLimitedError or a byte-store failure
+// ErrMintRateExceeded, ErrGroupFollowsHeld, *identity.PLCRateLimitedError or
+// a byte-store failure
 // (errors.IsBlobStoreUnavailable) → parked for a fixed delay and retried at
 // no attempt cost, for as long as the throttling or outage lasts.
 // With a Deferrer, anything else that is host-gone is deferred out of the
@@ -281,8 +287,13 @@ func (q *Queue) processNext(ctx context.Context) bool {
 		// Throttling says nothing about the event, so it waits without
 		// spending an attempt. This case sits above the attempt cap so a
 		// throttled event that used its attempts on real failures is not
-		// poisoned for being throttled.
+		// poisoned for being throttled. Coves's 429s park at least as long
+		// as Coves asked, up to maxCovesRetryAfterPark.
 		delay := q.parkWait()
+		var reportsLimited *covesreports.RateLimitedError
+		if stderrors.As(err, &reportsLimited) {
+			delay = max(delay, min(reportsLimited.RetryAfter, maxCovesRetryAfterPark))
+		}
 		q.logger.Info("inbox event throttled; parking",
 			"activity_id", event.ActivityID, "type", event.Type,
 			"attempt", event.Attempts, "retry_in", delay, "error", err)
@@ -440,18 +451,22 @@ func claimToken(event *store.InboxEvent) time.Time {
 }
 
 // isThrottled reports whether err is a refusal by the PLC write budget, a
-// group mint's person displacement refused rather than waiting
-// (identity.ErrPLCWritesPaused), a PLC 429, a byte-store failure
-// (errors.IsBlobStoreUnavailable), or our own per-host request limiter
-// refusing a fetch (ap.ErrRateLimitWait): none of them says anything about
-// the work, which waits for as long as they last.
+// Follow of a hosted Group held while no delivery worker runs
+// (ErrGroupFollowsHeld), a group mint's person displacement refused rather
+// than waiting (identity.ErrPLCWritesPaused), a PLC 429, Coves's 429s
+// outlasting a report's in-process retries (*covesreports.RateLimitedError),
+// a byte-store failure (errors.IsBlobStoreUnavailable), or our own per-host
+// request limiter refusing a fetch (ap.ErrRateLimitWait): none of them says
+// anything about the work, which waits for as long as they last.
 // It matches *identity.PLCRateLimitedError and not the wider
 // identity.ErrPLCTransient that type unwraps to: other transient PLC failures
 // still spend attempts.
 func isThrottled(err error) bool {
 	var rateLimited *identity.PLCRateLimitedError
-	return stderrors.Is(err, ErrMintRateExceeded) || stderrors.Is(err, identity.ErrPLCWritesPaused) ||
-		stderrors.As(err, &rateLimited) || errors.IsBlobStoreUnavailable(err) ||
+	var reportsLimited *covesreports.RateLimitedError
+	return stderrors.Is(err, ErrMintRateExceeded) || stderrors.Is(err, ErrGroupFollowsHeld) ||
+		stderrors.Is(err, identity.ErrPLCWritesPaused) || stderrors.As(err, &rateLimited) ||
+		stderrors.As(err, &reportsLimited) || errors.IsBlobStoreUnavailable(err) ||
 		stderrors.Is(err, ap.ErrRateLimitWait)
 }
 

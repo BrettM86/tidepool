@@ -504,11 +504,13 @@ func (r *Runner) recordError(ctx context.Context, did string, code store.HandleM
 }
 
 // finalize commits a PLC-accepted rename even if ctx is cancelled, so a
-// restart cannot leave PLC ahead of the database.
+// restart cannot leave PLC ahead of the database. The commit lock is taken
+// before the actor row (repo.LockCommitsTx first), the order a direct Create
+// and SetConsentState keep with it.
 func (r *Runner) finalize(ctx context.Context, did, target string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeTimeout)
 	defer cancel()
-	_, err := r.actors.FinalizeHandleRename(ctx, did, target,
+	_, err := r.actors.FinalizeHandleRename(ctx, did, target, repo.LockCommitsTx,
 		func(ctx context.Context, tx *sql.Tx, renamed *store.BridgedActor) error {
 			_, err := repo.AppendIdentityEventTx(ctx, tx, did, renamed.Handle)
 			return err
@@ -611,11 +613,12 @@ func (r *Runner) restorePrevious(ctx context.Context, did, previous string) erro
 // abandon clears a mid-forward pending handle even if ctx is cancelled, so a
 // restart cannot leave PLC reverted while N still resolves. The store appends
 // #identity only if a revert POST was recorded for this pending handle, so a
-// PLC head that never listed N emits nothing.
+// PLC head that never listed N emits nothing. The commit lock is taken before
+// the actor row, as in finalize.
 func (r *Runner) abandon(ctx context.Context, did, pending string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeTimeout)
 	defer cancel()
-	_, err := r.actors.AbandonPendingHandle(ctx, did, pending,
+	_, err := r.actors.AbandonPendingHandle(ctx, did, pending, repo.LockCommitsTx,
 		func(ctx context.Context, tx *sql.Tx, actor *store.BridgedActor) error {
 			_, err := repo.AppendIdentityEventTx(ctx, tx, did, actor.Handle)
 			return err

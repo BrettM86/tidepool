@@ -269,19 +269,14 @@ func TestWebFinger(t *testing.T) {
 
 	// Two self links, activity+json FIRST: implementations that take the
 	// first match must land on the AP document, and Lemmy's own resolver
-	// looks for either type.
-	var selfLinks []ap.WebFingerLink
-	for _, link := range jrd.Links {
-		if link.Rel == "self" {
-			selfLinks = append(selfLinks, link)
-		}
-	}
-	require.Len(t, selfLinks, 2, "expected two rel=self links, got %+v", jrd.Links)
-	assert.Equal(t, ap.ContentTypeActivityJSON, selfLinks[0].Type)
-	assert.Equal(t, contentTypeLDJSON, selfLinks[1].Type)
-	for i, link := range selfLinks {
-		assert.Equal(t, actor.ActorID, link.Href, "self link %d must href the actor URL", i)
-	}
+	// looks for either type. Each carries the actor's AS2 type so a resolver
+	// can tell a Person from a Group sharing the name.
+	assert.Equal(t, []ap.WebFingerLink{
+		{Rel: "self", Type: ap.ContentTypeActivityJSON, Href: actor.ActorID,
+			Properties: map[string]any{"https://www.w3.org/ns/activitystreams#type": "Person"}},
+		{Rel: "self", Type: contentTypeLDJSON, Href: actor.ActorID,
+			Properties: map[string]any{"https://www.w3.org/ns/activitystreams#type": "Person"}},
+	}, selfLinks(jrd))
 
 	// The actor URL itself is an accepted resource (v1 precedent:
 	// ingest/inbox.go's service-actor webfinger accepts both spellings) and
@@ -290,6 +285,86 @@ func TestWebFinger(t *testing.T) {
 	require.Equal(t, http.StatusOK, byURL.Code, "body=%s", byURL.Body.String())
 	assert.JSONEq(t, rec.Body.String(), byURL.Body.String(),
 		"resolving by actor URL must answer exactly as resolving by acct")
+}
+
+// selfLinks returns a JRD's rel=self links in order.
+func selfLinks(jrd ap.WebFingerResponse) []ap.WebFingerLink {
+	var links []ap.WebFingerLink
+	for _, link := range jrd.Links {
+		if link.Rel == "self" {
+			links = append(links, link)
+		}
+	}
+	return links
+}
+
+// webfingerJRD resolves acct on the user origin and decodes the 200 answer.
+func webfingerJRD(t *testing.T, svc *Service, acct string) ap.WebFingerResponse {
+	t.Helper()
+	rec := serveOnUserOrigin(svc, http.MethodGet, webfingerTarget(acct), nil)
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+	var jrd ap.WebFingerResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &jrd), "body=%s", rec.Body.String())
+	return jrd
+}
+
+// TestWebFinger_PersonAndGroupShareName: a Person and a Group named tech on
+// one origin both answer acct:tech@coves.social, Person first, each link
+// typed. The Group is inserted first so row order cannot produce the order.
+func TestWebFinger_PersonAndGroupShareName(t *testing.T) {
+	database := personasTestDB(t)
+	svc, _ := newFederationService(t, database, true)
+	group := insertFederatingTestGroup(t, database, "tech")
+	person := mintTestActor(t, svc, "tech.coves.social")
+
+	jrd := webfingerJRD(t, svc, "acct:tech@coves.social")
+	assert.Equal(t, []ap.WebFingerLink{
+		{Rel: "self", Type: ap.ContentTypeActivityJSON, Href: person.ActorID,
+			Properties: map[string]any{"https://www.w3.org/ns/activitystreams#type": "Person"}},
+		{Rel: "self", Type: contentTypeLDJSON, Href: person.ActorID,
+			Properties: map[string]any{"https://www.w3.org/ns/activitystreams#type": "Person"}},
+		{Rel: "self", Type: ap.ContentTypeActivityJSON, Href: group.ActorID,
+			Properties: map[string]any{"https://www.w3.org/ns/activitystreams#type": "Group"}},
+		{Rel: "self", Type: contentTypeLDJSON, Href: group.ActorID,
+			Properties: map[string]any{"https://www.w3.org/ns/activitystreams#type": "Group"}},
+	}, selfLinks(jrd))
+	assert.Equal(t, []string{person.ActorID, group.ActorID}, jrd.Aliases)
+	assert.Equal(t, "tech", person.LocalPart, "the Person holds the bare name beside the Group")
+}
+
+// TestWebFinger_DisabledPersonLeavesGroup: disabling the Person removes only
+// its links; the enabled Group with the same name still resolves.
+func TestWebFinger_DisabledPersonLeavesGroup(t *testing.T) {
+	database := personasTestDB(t)
+	svc, _ := newFederationService(t, database, true)
+	group := insertFederatingTestGroup(t, database, "tech")
+	person := mintTestActor(t, svc, "tech.coves.social")
+	require.NoError(t, store.NewAPActors(database).SetEnabled(t.Context(), person.DID, false))
+
+	jrd := webfingerJRD(t, svc, "acct:tech@coves.social")
+	assert.Equal(t, []ap.WebFingerLink{
+		{Rel: "self", Type: ap.ContentTypeActivityJSON, Href: group.ActorID,
+			Properties: map[string]any{"https://www.w3.org/ns/activitystreams#type": "Group"}},
+		{Rel: "self", Type: contentTypeLDJSON, Href: group.ActorID,
+			Properties: map[string]any{"https://www.w3.org/ns/activitystreams#type": "Group"}},
+	}, selfLinks(jrd))
+	assert.Equal(t, "tech", person.LocalPart, "the disabled Person must share the Group's name for this to mean anything")
+}
+
+// TestWebFinger_GroupOnlyName: a name only a Group holds answers with the
+// Group's two links, typed Group.
+func TestWebFinger_GroupOnlyName(t *testing.T) {
+	database := personasTestDB(t)
+	svc, _ := newFederationService(t, database, true)
+	group := insertFederatingTestGroup(t, database, "tech")
+
+	jrd := webfingerJRD(t, svc, "acct:tech@coves.social")
+	assert.Equal(t, []ap.WebFingerLink{
+		{Rel: "self", Type: ap.ContentTypeActivityJSON, Href: group.ActorID,
+			Properties: map[string]any{"https://www.w3.org/ns/activitystreams#type": "Group"}},
+		{Rel: "self", Type: contentTypeLDJSON, Href: group.ActorID,
+			Properties: map[string]any{"https://www.w3.org/ns/activitystreams#type": "Group"}},
+	}, selfLinks(jrd))
 }
 
 // TestWebFinger_HostBinding: the resource's authority must be the routed

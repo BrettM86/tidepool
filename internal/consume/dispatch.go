@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 
 	"tidepool/internal/errors"
+	"tidepool/internal/groupcache"
 	"tidepool/internal/materialize"
 	"tidepool/internal/repo"
 	"tidepool/internal/store"
@@ -187,10 +189,76 @@ type AccountTerminator interface {
 	TerminateAccount(ctx context.Context, did string) error
 }
 
+// CommunityRecordHandler receives community.profile and community.moderator
+// commits (*hostedcommunities.Reconciler satisfies it). It decides itself
+// which repos are hosted communities; the dispatcher forwards every such
+// commit under the rev gate. A delete carries a nil record.
+type CommunityRecordHandler interface {
+	HandleCommunityRecord(ctx context.Context, repoDID, collection, rkey, operation string, record map[string]any) error
+}
+
+// CommunityAccountHandler is told of an #account frame for a hosted
+// community's repo (*hostedcommunities.AccountChecks satisfies it). A
+// community repo's status is the hosted community reconcile's: a takedown
+// is moderation and keeps the Group, and a deletion its PDS proves deletes
+// it (Delete{Group}). The Person account lifecycle never runs on a Group.
+// CommunityAccountChanged queues the community's check durably; its error
+// fails the frame, which is then not acknowledged. Production wires
+// *hostedcommunities.AccountChecks whatever the native community federation
+// switch, so a check queued while the switch is off is drained once it is on.
+type CommunityAccountHandler interface {
+	CommunityAccountChanged(ctx context.Context, did string) error
+}
+
+// HostedPostHandler receives acceptance commits in hosted community repos and
+// native author posts whose community is not bridged (*fanout.Service
+// satisfies it).
+type HostedPostHandler interface {
+	HandleAcceptance(ctx context.Context, communityDID, rkey, operation string, record map[string]any) error
+	HandleAuthorPost(ctx context.Context, authorDID, rkey, operation, cid string, record map[string]any) error
+	HandleComment(ctx context.Context, authorDID, rkey, operation, cid string, record map[string]any) error
+	HandleVote(ctx context.Context, voterDID, rkey, operation, cid string, record map[string]any) error
+}
+
+// CommunityBanHandler receives social.coves.moderation.ban commits in
+// community repos (*hostedcommunities.Reconciler satisfies it). A delete
+// carries no CID and a nil record.
+type CommunityBanHandler interface {
+	HandleBanRecord(ctx context.Context, repoDID, rkey, operation, cid string, record map[string]any) error
+}
+
+// CommunityRemovalHandler receives social.coves.community.removal commits in
+// community repos (*fanout.Service satisfies it). A delete carries no CID and
+// a nil record.
+type CommunityRemovalHandler interface {
+	HandleRemovalRecord(ctx context.Context, repoDID, rkey, operation, cid string, record map[string]any) error
+}
+
 // Options configures a Dispatcher.
 type Options struct {
 	// DB is the bridge database.
 	DB *sql.DB
+	// CommunityRecords handles community.profile and community.moderator
+	// commits. Optional: nil leaves those collections unhandled, skipped
+	// before the rev gate.
+	CommunityRecords CommunityRecordHandler
+	// HostedPosts handles acceptance commits and native posts in hosted
+	// communities. Optional. Production wires it whatever the native
+	// community federation switch: with the switch off it records author
+	// deletes and skips the rest unclaimed.
+	HostedPosts HostedPostHandler
+	// CommunityBans handles social.coves.moderation.ban commits in hosted
+	// community repos. Optional: nil when native community federation is off.
+	CommunityBans CommunityBanHandler
+	// CommunityAccounts takes the #account frames of hosted community repos
+	// (DIDs whose ap_actors row is a Group). Optional: nil drops them with a
+	// warning; production always wires it.
+	CommunityAccounts CommunityAccountHandler
+	// CommunityRemovals handles social.coves.community.removal commits in
+	// hosted community repos. Optional. Production wires it whatever the
+	// native community federation switch, which records removals unsent
+	// while off.
+	CommunityRemovals CommunityRemovalHandler
 	// Actors is the lazy-mint seam (task 13's personas service).
 	Actors ActorMinter
 	// Enqueuer is the task 15 outbound seam.
@@ -250,6 +318,14 @@ type Options struct {
 	// outbound objects (*outbound.Takedowns satisfies it). Optional: nil
 	// changes no object source.
 	AccountTakedowns AccountTakedowns
+	// HostedAccountStatus moves the account-status takedown source of a
+	// DID's subjects in hosted Groups (*fanout.Service satisfies it).
+	// Optional: nil changes no hosted-Group source.
+	HostedAccountStatus HostedAccountStatus
+	// GroupCache is invalidated for every Group showing a DID once a
+	// federation record changing the DID's persona commits (the moderators
+	// collection leaves out a disabled persona). Optional: nil is a no-op.
+	GroupCache groupcache.Invalidator
 }
 
 // AccountStatusReader reads a DID's repo status from its PDS. An error means
@@ -265,23 +341,41 @@ type AccountTakedowns interface {
 	RemoveAccountSourceTx(ctx context.Context, tx *sql.Tx, actorDID string, src store.TakedownSource) error
 }
 
+// HostedAccountStatus adds (takendown) or clears the account-status takedown
+// source on every hosted-Group subject of did, in the caller's transaction.
+type HostedAccountStatus interface {
+	AccountStatusTx(ctx context.Context, tx *sql.Tx, did string, takendown bool) error
+}
+
 // Dispatcher is the EventHandler this consumer runs: it routes one Jetstream
 // event to the right per-collection handler, filters Tidepool-hosted repos,
 // and is idempotent under full replay.
 type Dispatcher struct {
-	db            *sql.DB
-	actors        ActorMinter
-	enqueuer      OutboundEnqueuer
-	engine        AcceptanceEngine
-	remoteDeleter RemoteContentDeleter
-	terminator    AccountTerminator
-	resolver      DIDResolver
+	db       *sql.DB
+	actors   ActorMinter
+	enqueuer OutboundEnqueuer
+	engine   AcceptanceEngine
+	// communityRecords is Options.CommunityRecords.
+	communityRecords CommunityRecordHandler
+	// hostedPosts is Options.HostedPosts.
+	hostedPosts HostedPostHandler
+	// communityBans is Options.CommunityBans.
+	communityBans CommunityBanHandler
+	// communityAccounts is Options.CommunityAccounts.
+	communityAccounts CommunityAccountHandler
+	// communityRemovals is Options.CommunityRemovals.
+	communityRemovals CommunityRemovalHandler
+	remoteDeleter     RemoteContentDeleter
+	terminator        AccountTerminator
+	resolver          DIDResolver
 	// accountStatus and accountTakedowns are Options.AccountStatus and
 	// Options.AccountTakedowns.
 	accountStatus    AccountStatusReader
 	accountTakedowns AccountTakedowns
-	prefs            store.FederationPrefs
-	apActors         store.APActors
+	// hostedAccountStatus is Options.HostedAccountStatus.
+	hostedAccountStatus HostedAccountStatus
+	prefs               store.FederationPrefs
+	apActors            store.APActors
 	// objects is the outbound state; objectMappings and communities are the
 	// bridge's own record of what it already federated, which is where a
 	// comment's thread and target community are resolved FROM.
@@ -301,6 +395,10 @@ type Dispatcher struct {
 	hosted        *hostedRepos
 	gate          *RevGate
 	userOrigin    string
+	// groupCache is Options.GroupCache; groupsShowing finds the Groups it
+	// invalidates.
+	groupCache    groupcache.Invalidator
+	groupsShowing *store.AnnounceStates
 	logger        *slog.Logger
 }
 
@@ -353,30 +451,38 @@ func NewDispatcher(opts Options) (*Dispatcher, error) {
 		logger.Warn("no acceptance engine wired: community.postv2 events will be skipped until task 16 lands")
 	}
 	return &Dispatcher{
-		db:               opts.DB,
-		actors:           opts.Actors,
-		enqueuer:         opts.Enqueuer,
-		engine:           opts.Engine,
-		remoteDeleter:    opts.RemoteDeleter,
-		terminator:       opts.Terminator,
-		resolver:         opts.Resolver,
-		accountStatus:    opts.AccountStatus,
-		accountTakedowns: opts.AccountTakedowns,
-		prefs:            store.NewFederationPrefs(opts.DB),
-		apActors:         store.NewAPActors(opts.DB),
-		objectMappings:   orDefault[store.APObjects](opts.ObjectMappings, store.NewAPObjects(opts.DB)),
-		objects:          orDefault[store.OutboundObjects](opts.Objects, store.NewOutboundObjects(opts.DB)),
-		votes:            orDefault[store.OutboundVotes](opts.Votes, store.NewOutboundVotes(opts.DB)),
-		communities:      orDefault[store.Communities](opts.Communities, store.NewCommunities(opts.DB)),
-		moderation:       orDefault[store.ObjectModeration](opts.Moderation, store.NewObjectModeration(opts.DB)),
-		bans:             orDefault[store.CommunityBans](opts.Bans, store.NewCommunityBans(opts.DB)),
-		deliveries:       orDefault[store.OutboundDeliveries](opts.Deliveries, store.NewOutboundDeliveries(opts.DB)),
-		records:          opts.Records,
-		parentRecords:    orDefault[materialize.RecordGetter](opts.Records, repo.NewRecordReader(opts.DB)),
-		hosted:           newHostedRepos(opts.DB),
-		gate:             NewRevGate(opts.DB),
-		userOrigin:       opts.UserOrigin,
-		logger:           logger,
+		db:                  opts.DB,
+		actors:              opts.Actors,
+		enqueuer:            opts.Enqueuer,
+		engine:              opts.Engine,
+		communityRecords:    opts.CommunityRecords,
+		hostedPosts:         opts.HostedPosts,
+		communityBans:       opts.CommunityBans,
+		communityAccounts:   opts.CommunityAccounts,
+		communityRemovals:   opts.CommunityRemovals,
+		remoteDeleter:       opts.RemoteDeleter,
+		terminator:          opts.Terminator,
+		resolver:            opts.Resolver,
+		accountStatus:       opts.AccountStatus,
+		accountTakedowns:    opts.AccountTakedowns,
+		hostedAccountStatus: opts.HostedAccountStatus,
+		prefs:               store.NewFederationPrefs(opts.DB),
+		apActors:            store.NewAPActors(opts.DB),
+		objectMappings:      orDefault[store.APObjects](opts.ObjectMappings, store.NewAPObjects(opts.DB)),
+		objects:             orDefault[store.OutboundObjects](opts.Objects, store.NewOutboundObjects(opts.DB)),
+		votes:               orDefault[store.OutboundVotes](opts.Votes, store.NewOutboundVotes(opts.DB)),
+		communities:         orDefault[store.Communities](opts.Communities, store.NewCommunities(opts.DB)),
+		moderation:          orDefault[store.ObjectModeration](opts.Moderation, store.NewObjectModeration(opts.DB)),
+		bans:                orDefault[store.CommunityBans](opts.Bans, store.NewCommunityBans(opts.DB)),
+		deliveries:          orDefault[store.OutboundDeliveries](opts.Deliveries, store.NewOutboundDeliveries(opts.DB)),
+		records:             opts.Records,
+		parentRecords:       orDefault[materialize.RecordGetter](opts.Records, repo.NewRecordReader(opts.DB)),
+		hosted:              newHostedRepos(opts.DB),
+		gate:                NewRevGate(opts.DB),
+		userOrigin:          opts.UserOrigin,
+		groupCache:          opts.GroupCache,
+		groupsShowing:       store.NewAnnounceStates(opts.DB),
+		logger:              logger,
 	}, nil
 }
 
@@ -438,6 +544,79 @@ func (d *Dispatcher) commitHandlerFor(collection string) commitHandler {
 		return d.handleProfile
 	case CollectionVote:
 		return d.handleVote
+	case CollectionCommunityProfile, CollectionCommunityModerator:
+		// With no handler wired (the switch off) the collections stay
+		// unhandled and are skipped before the gate, so a cursor rewind
+		// that replays them is not rejected by a gate row claimed here.
+		// Nothing replays them on its own: the cursor moves past them, and
+		// the start reconcile brings profiles and rosters up to date.
+		if d.communityRecords == nil {
+			return nil
+		}
+		return d.handleCommunityRecord
+	case CollectionAcceptance:
+		// Skipped before the gate with no handler wired. An event skipped
+		// here is not replayed later: the cursor moves past it, and only an
+		// operator's cursor rewind brings it back (which a claimed gate row
+		// would then reject). The switch does not unwire it: with the switch
+		// off the handler skips acceptances unclaimed itself.
+		if d.hostedPosts == nil {
+			return nil
+		}
+		return d.handleAcceptance
+	case CollectionModerationBan:
+		// Skipped before the gate with no handler (the switch off), as
+		// acceptances are; the reconciler's ban listing at start brings the
+		// mirror up to date (loadBans).
+		if d.communityBans == nil {
+			return nil
+		}
+		return d.handleBanRecord
+	case CollectionRemoval:
+		// Skipped before the gate with no handler wired, as acceptances are;
+		// a skipped removal is lost. Production wires the handler whatever
+		// the switch, and with the switch off it records the removal for
+		// the owed-transition retry once the switch is back on.
+		if d.communityRemovals == nil {
+			return nil
+		}
+		return d.handleRemovalRecord
+	}
+	return nil
+}
+
+// handleRemovalRecord forwards a social.coves.community.removal commit to
+// the fan-out, which decides whether the repo is a hosted Group.
+func (d *Dispatcher) handleRemovalRecord(ctx context.Context, _ *sql.Tx, did string, commit *CommitEvent) error {
+	if err := d.communityRemovals.HandleRemovalRecord(ctx, did, commit.RKey, commit.Operation, commit.CID, commit.Record); err != nil {
+		return fmt.Errorf("removal record %s in %s: %w", commit.RKey, did, err)
+	}
+	return nil
+}
+
+// handleBanRecord forwards a social.coves.moderation.ban commit to the ban
+// mirror, which decides whether the repo is a hosted community.
+func (d *Dispatcher) handleBanRecord(ctx context.Context, _ *sql.Tx, did string, commit *CommitEvent) error {
+	if err := d.communityBans.HandleBanRecord(ctx, did, commit.RKey, commit.Operation, commit.CID, commit.Record); err != nil {
+		return fmt.Errorf("ban record %s in %s: %w", commit.RKey, did, err)
+	}
+	return nil
+}
+
+// handleAcceptance forwards an acceptance commit in a community repo to the
+// hosted-post fan-out, which decides whether the repo is a hosted Group.
+func (d *Dispatcher) handleAcceptance(ctx context.Context, _ *sql.Tx, did string, commit *CommitEvent) error {
+	if err := d.hostedPosts.HandleAcceptance(ctx, did, commit.RKey, commit.Operation, commit.Record); err != nil {
+		return fmt.Errorf("acceptance %s in %s: %w", commit.RKey, did, err)
+	}
+	return nil
+}
+
+// handleCommunityRecord forwards a community.profile or community.moderator
+// commit to the configured handler.
+func (d *Dispatcher) handleCommunityRecord(ctx context.Context, _ *sql.Tx, did string, commit *CommitEvent) error {
+	if err := d.communityRecords.HandleCommunityRecord(ctx, did, commit.Collection, commit.RKey, commit.Operation, commit.Record); err != nil {
+		return fmt.Errorf("community record %s/%s in %s: %w", commit.Collection, commit.RKey, did, err)
 	}
 	return nil
 }
@@ -510,9 +689,34 @@ func (d *Dispatcher) handleCommit(ctx context.Context, event *JetstreamEvent) er
 		return nil
 	}
 
-	return applyGatedTx(ctx, d.gate, ConsumerNative, event.DID, commit, func(tx *sql.Tx) error {
+	if err := applyGatedTx(ctx, d.gate, ConsumerNative, event.DID, commit, func(tx *sql.Tx) error {
 		return handler(ctx, tx, event.DID, commit)
-	})
+	}); err != nil {
+		return err
+	}
+	if commit.Collection == CollectionFederation {
+		d.invalidateGroupsShowing(ctx, event.DID)
+	}
+	return nil
+}
+
+// invalidateGroupsShowing drops the cached entries of the Groups whose
+// served documents show did, after a committed change to did's persona. A
+// failed read is logged: the change is committed, and the entries expire
+// with the cache's TTL.
+func (d *Dispatcher) invalidateGroupsShowing(ctx context.Context, did string) {
+	if d.groupCache == nil {
+		return
+	}
+	groups, err := d.groupsShowing.GroupsShowingActor(ctx, did)
+	if err != nil {
+		d.logger.Warn("Group cache not invalidated after a federation record; entries expire with the cache TTL",
+			slog.String("did", did), slog.String("error", err.Error()))
+		return
+	}
+	for _, groupDID := range groups {
+		d.groupCache.Invalidate(groupDID)
+	}
 }
 
 // validateCommitEnvelope rejects a structurally malformed commit as PERMANENT,
@@ -578,6 +782,18 @@ func (d *Dispatcher) handlePostV2(ctx context.Context, _ *sql.Tx, did string, co
 	// only way an opted-out author takes down what is already federated, so it
 	// must reach the engine even from a user who has since opted out. The
 	// engine already knows which posts it accepted and can no-op the rest.
+	if commit.Operation == operationDelete && d.hostedPosts != nil {
+		// A post in a hosted community is retracted by the fan-out; any
+		// other delete is the engine's.
+		err := d.hostedPosts.HandleAuthorPost(ctx, did, commit.RKey, commit.Operation, commit.CID, commit.Record)
+		if !stderrors.Is(err, errSkipUnclaimed) {
+			if err != nil {
+				return fmt.Errorf("hosted postv2 delete %s: %w", commitRecordURI(did, commit), err)
+			}
+			return nil
+		}
+	}
+
 	if commit.Operation != operationDelete {
 		// The opt-out check MOVED into the engine (task 16): an opted-out
 		// author's post REACHES the engine, which records a distinct rejection
@@ -592,6 +808,20 @@ func (d *Dispatcher) handlePostV2(ctx context.Context, _ *sql.Tx, did string, co
 			// and belongs in the DLQ, where a lexicon rollout mistake stays
 			// visible instead of becoming a silent drop.
 			return fmt.Errorf("%w: postv2 %s names no community", ErrPermanentEvent, commit.RKey)
+		}
+		if d.hostedPosts != nil {
+			// Every post goes to the fan-out first. It claims a post in a
+			// hosted Group, and refuses one that names a community other than
+			// the one the post is already bound to (postv2's community is
+			// immutable), whether hosted or bridged; it skips the rest
+			// unclaimed.
+			err := d.hostedPosts.HandleAuthorPost(ctx, did, commit.RKey, commit.Operation, commit.CID, commit.Record)
+			if !stderrors.Is(err, errSkipUnclaimed) {
+				if err != nil {
+					return fmt.Errorf("hosted postv2 %s: %w", commitRecordURI(did, commit), err)
+				}
+				return nil
+			}
 		}
 		bridged, err := d.isBridgedCommunity(ctx, communityDID)
 		if err != nil {
@@ -669,13 +899,35 @@ func (d *Dispatcher) handleAccount(ctx context.Context, event *JetstreamEvent) e
 	// order to pause or delete it would create the very identity the event is
 	// about losing. No seq is recorded on this skip: if the actor is later
 	// minted, a redelivered event still applies.
-	if _, err := d.apActors.GetByDID(ctx, did); err != nil {
+	actor, err := d.apActors.GetByDID(ctx, did)
+	if err != nil {
 		if errors.IsNotFound(err) {
 			d.logger.Debug("account status for a DID with no actor",
 				slog.String("did", did), slog.String("status", account.Status))
 			return nil
 		}
 		return fmt.Errorf("look up actor for %s: %w", did, err)
+	}
+	// A hosted community's repo is never a Person account: the account
+	// lifecycle (pause, terminal tier, Delete{Person}) would disable the
+	// Group actor and cancel its own Delete{Group}. Its status is the hosted
+	// community reconcile's, which keeps the Group under a takedown and
+	// deletes it once the PDS proves the deletion; the frame queues that
+	// reconcile's account check, whatever the native community federation
+	// switch (production always wires the handler). No seq is recorded:
+	// nothing was applied here.
+	if actor.Kind == store.ActorTypeGroup {
+		if d.communityAccounts == nil {
+			d.logger.Warn("account status for a hosted community repo; no account check handler, nothing queued",
+				slog.String("did", did), slog.String("status", account.Status))
+			return nil
+		}
+		if err := d.communityAccounts.CommunityAccountChanged(ctx, did); err != nil {
+			return fmt.Errorf("queue the account check of hosted community %s: %w", did, err)
+		}
+		d.logger.Info("account status for a hosted community repo; account check queued for its reconcile",
+			slog.String("did", did), slog.String("status", account.Status))
+		return nil
 	}
 
 	// #account is UNGATED by the rev gate (it carries no rev), so its own
@@ -691,7 +943,7 @@ func (d *Dispatcher) handleAccount(ctx context.Context, event *JetstreamEvent) e
 	if account.Status != accountStatusDeleted && d.accountStatus != nil {
 		return d.applyConfirmedAccountStatus(ctx, did, account)
 	}
-	_, err := d.applyAccountClaimed(ctx, did, account.Seq, true, func(tx *sql.Tx) error {
+	_, err = d.applyAccountClaimed(ctx, did, account.Seq, true, func(tx *sql.Tx) error {
 		return d.applyAccountStatus(ctx, tx, did, account)
 	})
 	return err
@@ -787,9 +1039,13 @@ func (d *Dispatcher) applyConfirmedAccountStatus(ctx context.Context, did string
 		// Retryable: not ErrPermanentEvent, and the seq has not moved.
 		return fmt.Errorf("confirm #account status of %s against its PDS: %w", did, err)
 	}
-	_, err = d.applyAccountClaimed(ctx, did, account.Seq, true, func(tx *sql.Tx) error {
+	applied, err := d.applyAccountClaimed(ctx, did, account.Seq, true, func(tx *sql.Tx) error {
 		return d.applyConfirmedTransitionTx(ctx, tx, did, account, confirmed)
 	})
+	if err == nil && applied && d.hostedAccountStatus != nil {
+		// The hosted-Group subjects of did may have moved.
+		d.invalidateGroupsShowing(ctx, did)
+	}
 	return err
 }
 
@@ -812,6 +1068,18 @@ func (d *Dispatcher) applyConfirmedTransitionTx(ctx context.Context, tx *sql.Tx,
 	confirmedTakedown := !confirmed.Active && store.IsTakedownAccountStatus(confirmed.Status)
 	confirmedPauseOnly := !confirmed.Active &&
 		(confirmed.Status == accountStatusDeactivated || confirmed.Status == accountStatusThrottled)
+	addSource := confirmedTakedown && !account.Active
+	removeSource := confirmed.Active || confirmedPauseOnly
+	// The hosted-Group subjects move first: their lock order (Group rows,
+	// subject states, then the author's ap_actors row) comes before the pause
+	// write's ap_actors row lock below. A lift's restores therefore run
+	// while the takedown pause is still recorded; AccountStatusTx does not
+	// count that pause as a ban on did.
+	if d.hostedAccountStatus != nil && (addSource || removeSource) {
+		if err := d.hostedAccountStatus.AccountStatusTx(ctx, tx, did, addSource); err != nil {
+			return fmt.Errorf("move hosted-Group account-status takedown source of %s: %w", did, err)
+		}
+	}
 	if account.Active && confirmed.Active {
 		if err := setActorPausedTx(ctx, tx, did, false, ""); err != nil {
 			return err
@@ -844,13 +1112,13 @@ func (d *Dispatcher) applyConfirmedTransitionTx(ctx context.Context, tx *sql.Tx,
 	source := store.TakedownSource{Kind: store.TakedownSourceAccountStatus, Key: did}
 	switch {
 	case d.accountTakedowns == nil:
-	case confirmedTakedown && !account.Active:
+	case addSource:
 		// A relay active the PDS answers with a takedown changes nothing; an
 		// inactive frame confirmed as a takedown adds the source.
 		if err := d.accountTakedowns.AddAccountSourceTx(ctx, tx, did, source); err != nil {
 			return fmt.Errorf("add account-status takedown source of %s: %w", did, err)
 		}
-	case confirmed.Active || confirmedPauseOnly:
+	case removeSource:
 		if err := d.accountTakedowns.RemoveAccountSourceTx(ctx, tx, did, source); err != nil {
 			return fmt.Errorf("remove account-status takedown source of %s: %w", did, err)
 		}

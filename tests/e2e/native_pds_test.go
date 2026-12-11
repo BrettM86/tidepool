@@ -189,6 +189,16 @@ func (c *pdsClient) putRecord(collection, rkey string, record map[string]any) (u
 	return out.URI, out.CID, nil
 }
 
+// deleteRecord deletes a record from the session's OWN repo, which the PDS
+// commits as a delete operation.
+func (c *pdsClient) deleteRecord(collection, rkey string) error {
+	return c.do(http.MethodPost, "com.atproto.repo.deleteRecord", map[string]any{
+		"repo":       c.did,
+		"collection": collection,
+		"rkey":       rkey,
+	}, nil)
+}
+
 // ── Scenario ───────────────────────────────────────────────────────────────
 
 // TestNativePDS_RecordTransitsRelayToJetstream is the acceptance test for a

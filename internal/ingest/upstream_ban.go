@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -12,7 +13,9 @@ import (
 	"tidepool/internal/ap"
 	"tidepool/internal/echo"
 	"tidepool/internal/errors"
+	"tidepool/internal/fanout"
 	"tidepool/internal/materialize"
+	"tidepool/internal/personas"
 	"tidepool/internal/store"
 )
 
@@ -219,20 +222,98 @@ func (h *Handler) selectBannedContent(ctx context.Context, ban *upstreamBan) ([]
 	return mappings, nil
 }
 
-// removeBannedContent applies a decided ban: the selection, then its removal.
+// removeBannedContent applies a decided ban: the selection, the retraction
+// of the selected hosted-Group subjects (a site ban), then its removal.
 func (h *Handler) removeBannedContent(ctx context.Context, ban *upstreamBan) error {
 	mappings, err := h.selectBannedContent(ctx, ban)
 	if err != nil {
 		return err
 	}
-	if err := h.bannedContent.RemoveBannedContent(ctx, mappings, ban.communityDID(), ban.reason); err != nil {
-		return fmt.Errorf("ingest: remove %s's content for ban %s: %w", ban.subjectAPID, ban.activityID, err)
+	removable, retractErr := h.retractSiteBannedHostedSubjects(ctx, ban, mappings)
+	if len(removable) > 0 {
+		if err := h.bannedContent.RemoveBannedContent(ctx, removable, ban.communityDID(), ban.reason); err != nil {
+			return fmt.Errorf("ingest: remove %s's content for ban %s: %w", ban.subjectAPID, ban.activityID, err)
+		}
+	}
+	if retractErr != nil {
+		return retractErr
 	}
 	h.logger.Info("upstream ban carried removeData; the bridged author's earlier content was removed",
 		"activity", ban.activityID, "block", ban.blockID, "subject", ban.subjectAPID, "subject_did", ban.authorDID,
 		"scope", ban.scope(), "community", ban.communityAPID(), "cutoff", ban.cutoff,
 		"removed", len(mappings))
 	return nil
+}
+
+// retractSiteBannedHostedSubjects retracts, before a site ban deletes the
+// selected records, each of them a hosted Group holds and has not deleted,
+// as the author's account deletion does (deleteRemoteAuthorSubject): it
+// moves to deleted and peers that may hold it get the Group's Announce of
+// the service Person's Delete, or it is recorded owed. Retracting first lets
+// a retry find the subjects again, since a deleted record is no longer
+// selected. It returns the mappings that are safe to remove: all of them
+// but those of subjects that failed to retract, which are kept so the retry
+// finds them again, or none when the listing itself failed. It runs with the
+// switch off too (remoteDeletesWired), recording
+// each Delete owed (delete_owed) for the owed-transition retry once the
+// switch is back on. A community ban selects nothing a hosted Group holds
+// (only a bridged community's content), and nothing changes with the remote
+// delete stores not wired. A subject that fails is logged and the rest still
+// run; the joined error retries the ban, which finds the done subjects
+// deleted and their records removed.
+func (h *Handler) retractSiteBannedHostedSubjects(ctx context.Context, ban *upstreamBan, mappings []*store.APObjectMapping) ([]*store.APObjectMapping, error) {
+	if ban.communityDID() != "" || len(mappings) == 0 || !h.remoteDeletesWired() {
+		return mappings, nil
+	}
+	selected := make(map[string]bool, len(mappings))
+	for _, mapping := range mappings {
+		selected[mapping.ATURI] = true
+	}
+	held, err := h.remoteAuthorSubjects(ctx, ban.authorDID)
+	if err != nil {
+		return nil, err
+	}
+	var subjects []remoteAuthorSubject
+	for _, subject := range held {
+		if selected[subject.subjectURI] {
+			subjects = append(subjects, subject)
+		}
+	}
+	if len(subjects) == 0 {
+		return mappings, nil
+	}
+	serviceActorID, err := personas.ServiceModeratorActorID(ctx, store.NewAPActors(h.db))
+	if err != nil {
+		return nil, fmt.Errorf("ingest: site ban %s: %w", ban.activityID, err)
+	}
+	if serviceActorID == "" {
+		h.logger.Warn("the service moderation Person is absent: the site-banned author's subjects are owed to peers",
+			"author", ban.authorDID)
+	}
+	var failed []error
+	unretracted := map[string]bool{}
+	for _, subject := range subjects {
+		if err := h.deleteRemoteAuthorSubject(ctx, subject, serviceActorID, fanout.AuthorBannedByInstanceSummary); err != nil {
+			h.logger.Warn("site ban: a hosted subject was not retracted; its record is kept for the retry",
+				"author", ban.authorDID, "group", subject.groupDID, "subject", subject.subjectURI, "error", err)
+			failed = append(failed, err)
+			unretracted[subject.subjectURI] = true
+			continue
+		}
+		if h.groupCache != nil {
+			h.groupCache.Invalidate(subject.groupDID)
+		}
+	}
+	if len(failed) == 0 {
+		return mappings, nil
+	}
+	removable := make([]*store.APObjectMapping, 0, len(mappings))
+	for _, mapping := range mappings {
+		if !unretracted[mapping.ATURI] {
+			removable = append(removable, mapping)
+		}
+	}
+	return removable, fmt.Errorf("ingest: retract site ban %s in hosted Groups: %w", ban.activityID, stderrors.Join(failed...))
 }
 
 // decideRecordedBan re-decides one recorded inbox event as the live dispatch
@@ -462,8 +543,14 @@ func (r *BanReplayer) replayBan(ctx context.Context, event *store.InboxEvent, dr
 		return nil, nil
 	}
 	if !dryRun {
-		if err := r.handler.bannedContent.RemoveBannedContent(ctx, mappings, ban.communityDID(), ban.reason); err != nil {
-			return failed, fmt.Errorf("ingest: replay ban %s: %w", ban.activityID, err)
+		removable, retractErr := r.handler.retractSiteBannedHostedSubjects(ctx, ban, mappings)
+		if len(removable) > 0 {
+			if err := r.handler.bannedContent.RemoveBannedContent(ctx, removable, ban.communityDID(), ban.reason); err != nil {
+				return failed, fmt.Errorf("ingest: replay ban %s: %w", ban.activityID, err)
+			}
+		}
+		if retractErr != nil {
+			return failed, fmt.Errorf("ingest: replay ban %s: %w", ban.activityID, retractErr)
 		}
 	}
 	// Carried forward only once the ban succeeded. A ban that failed partway

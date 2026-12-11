@@ -141,8 +141,9 @@ func runMakeWithShims(t *testing.T, target string, makeArguments, extraEnvironme
 // unset (lemmy019), PEER=lemmy019, PEER=lemmy10, PEER=piefed, PEER=pylova or
 // PEER=mbin on the command line, hands COMPOSE_PROFILES=<peer> (mbin,https for
 // mbin) to every docker and go invocation and TIDEPOOL_E2E_PEER=<peer> to the
-// suite, whatever the inherited environment says. PEER=piefed, PEER=pylova and
-// PEER=mbin export AP_USER_E2E_HOST=coves-users.test; only PEER=mbin exports
+// suite, whatever the inherited environment says. PEER=lemmy019 (and no PEER),
+// PEER=piefed, PEER=pylova and PEER=mbin export AP_USER_E2E_HOST=coves-users.test,
+// PEER=lemmy10 leaves it unset; only PEER=mbin exports
 // BRIDGE_E2E_SCHEME=https, every other lane http.
 func TestMakefilePeer_SelectsPeer(t *testing.T) {
 	type targetExpectation struct {
@@ -170,7 +171,7 @@ func TestMakefilePeer_SelectsPeer(t *testing.T) {
 			extraEnvironment:    nil,
 			wantComposeProfiles: "COMPOSE_PROFILES=lemmy019",
 			wantTidepoolE2EPeer: "TIDEPOOL_E2E_PEER=lemmy019",
-			wantApUserE2EHost:   "AP_USER_E2E_HOST=<unset>",
+			wantApUserE2EHost:   "AP_USER_E2E_HOST=coves-users.test",
 			wantBridgeE2EScheme: "BRIDGE_E2E_SCHEME=http",
 		},
 		{
@@ -179,7 +180,7 @@ func TestMakefilePeer_SelectsPeer(t *testing.T) {
 			extraEnvironment:    []string{"COMPOSE_PROFILES=bogus", "TIDEPOOL_E2E_PEER=bogus", "BRIDGE_E2E_SCHEME=https"},
 			wantComposeProfiles: "COMPOSE_PROFILES=lemmy019",
 			wantTidepoolE2EPeer: "TIDEPOOL_E2E_PEER=lemmy019",
-			wantApUserE2EHost:   "AP_USER_E2E_HOST=<unset>",
+			wantApUserE2EHost:   "AP_USER_E2E_HOST=coves-users.test",
 			wantBridgeE2EScheme: "BRIDGE_E2E_SCHEME=http",
 		},
 		{

@@ -16,10 +16,36 @@ end-to-end lane is wired, see [E2E.md](E2E.md).
 | **PyLova 0.3.0** | Known gap (`http-bridge-instance-listing-https-peer`, dev http bridge only) | Unit-tested | Tested | Tested | Tested | Tested | Tested |
 | **Mbin 1.11.0** | Tested | Known gap (`mbin-bare-create-page-dropped`, `mbin-bare-update-dropped`) | Known gap (`mbin-bare-create-comment-dropped`) | Known gap (`mbin-favourite-like-bare-dropped`, `mbin-boost-person-announce-skipped`) (pending Q1: `mbin-boosts-lost-in-mixed-communities`) | Unit-tested | Known gap (`mbin-mod-delete-same-host-treated-as-self-delete`, `mbin-mod-removal-cross-host-ignored`, `mbin-lock-bare-ignored`, `mbin-magazine-ban-bare-ignored`) | Tested |
 | **Mastodon** | n/a | Untested | Untested | Untested | Untested | Untested | n/a |
+| **Hosted Groups** (Coves communities served as Groups)† | | | | | | | |
+| **Lemmy 0.19.20** | Tested | Tested | Tested | Tested | Tested | Tested | Tested |
+| **Lemmy 1.0.0-beta.3** | Unit-tested | Unit-tested | Unit-tested | Unit-tested | Unit-tested | Unit-tested | Unit-tested |
+| **PieFed 1.8.8** | Tested | Tested | Tested | Tested | Tested | Tested | Tested |
+| **Mbin 1.11.0** | Unit-tested | Unit-tested | Unit-tested | Unit-tested | Unit-tested | Unit-tested | Unit-tested |
 
 \* Inbound votes are bridged as tallies per post and comment. With
 `BRIDGED_VOTE_RECORDS` on (default `off`), verified votes by bridged users who
 already have a repo become per-voter `social.coves.feed.vote` records instead.
+
+† Hosted Groups are public Coves communities that Tidepool serves as
+ActivityPub Groups (behind `NATIVE_COMMUNITY_FEDERATION_ENABLED`; see
+[PROTOCOL.md](PROTOCOL.md#hosted-community-groups)).
+In this row group, Communities is finding, following and backfilling the
+Group, WebFinger and profile edits; Posts, Comments and Votes cover both
+native content announced by the Group and peer users' content delivered to
+it and re-announced, with the author's delete however it arrives (to the
+Group, to a shared inbox, or as an account deletion); Users is minting and counting remote followers;
+Moderation is removals, restores, bans, unbans, admin removals, label
+takedowns and (Lemmy 0.19 only) reports into Coves; Outbound is the
+Group's delivery to followers on other instances. Lemmy 0.19.20 and PieFed
+1.8.8 are the end-to-end peers; Lemmy 1.0.0-beta.3 and Mbin
+1.11.0 are covered by fixture conformance only. On the PieFed lane two
+hosted scenarios are `na`: the shared user and community name
+(the scenario is scoped to Lemmy) and reports (run on the Lemmy 0.19 lane
+only).
+Group deletion has no e2e scenario because Coves has no community delete
+endpoint; PieFed 1.8.8 ignores an announced `Delete{Group}` and keeps the
+community until it refetches the Group and gets a 410. PyLova and Mastodon are not hosted
+Group targets.
 
 ## How cell values are assigned
 

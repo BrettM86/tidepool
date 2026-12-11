@@ -885,3 +885,24 @@ func TestWorker_DryRunPostsNothing(t *testing.T) {
 	assert.Equal(t, store.DeliveryStatePending, getDelivery(t, conn, id).State,
 		"dry-run does not mark delivered — the delivery stays pending")
 }
+
+// A successful delivery that is not a Group's (a bridged actor's, to the same
+// host's inbox) counts as contact with the host, for Group fan-out's
+// dead-host rule.
+func TestWorker_LegacyDeliverySuccessIsHostContact(t *testing.T) {
+	conn := workerTestDB(t)
+	testutil.TruncateIfExists(t, conn, "instances")
+	seedWorkerActor(t, conn, true, false)
+	seedDelivery(t, conn, "Create", "", createPayload("x"))
+	contacts := store.NewHostContacts(conn)
+
+	w := newWorker(t, conn, &fakeSender{}, func(o *WorkerOptions) { o.HostContacts = contacts })
+	worked, err := w.DeliverNext(context.Background())
+	require.NoError(t, err)
+	require.True(t, worked)
+
+	contact, found, err := contacts.Get(context.Background(), "lemmy.world")
+	require.NoError(t, err)
+	require.True(t, found, "the host has a contact row")
+	assert.NotNil(t, contact.LastDeliveryAt, "the successful delivery is recorded as contact")
+}

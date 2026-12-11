@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"tidepool/internal/db"
 	"tidepool/internal/errors"
 	"tidepool/internal/testutil"
 )
@@ -284,4 +285,103 @@ func requireConflict(t *testing.T, err error, msg string) {
 		"%s: uniqueness must map to a ConflictError, got %T (%v)", msg, err, err) {
 		assert.NotEmpty(t, conflict.Field, "%s: the conflicting field must be named", msg)
 	}
+}
+
+// TestAPActors_LocalPartUniquePerKind: migration 085 scopes local-part
+// uniqueness to (origin, kind), so a Person and a Group may share a name on
+// one origin while two of the same kind still collide. A Person row written
+// under 084 survives the migration untouched.
+func TestAPActors_LocalPartUniquePerKind(t *testing.T) {
+	database := apActorsTestDB(t)
+	// The Person/Group duplicates below cannot exist under 084's constraint,
+	// so leave the table empty for TestMigrations_UpDownUp's roll-back.
+	// MigrateUp restores the latest schema if a require fails while the
+	// database sits at 084, so later tests do not run against it.
+	t.Cleanup(func() {
+		_, _ = database.ExecContext(context.Background(), `TRUNCATE ap_actors RESTART IDENTITY`)
+		if err := db.MigrateUp(context.Background(), database); err != nil {
+			t.Errorf("restore migrations after the 084 round trip: %v", err)
+		}
+	})
+	repo := NewAPActors(database)
+	ctx := t.Context()
+
+	const (
+		groupDID       = "did:plc:gr0upgr0upgr0upgr0upgr0u"
+		secondGroupDID = "did:plc:gr0up2gr0up2gr0up2gr0up2"
+	)
+
+	require.NoError(t, db.MigrateDownTo(ctx, database, 84))
+	seed := testAPActor()
+	seed.LocalPart = "tech"
+	_, err := repo.Create(ctx, seed)
+	require.NoError(t, err, "seed the Person at version 084")
+	require.NoError(t, db.MigrateUp(ctx, database))
+
+	after := mustGetByDID(t, repo, testDID)
+	assert.Equal(t, "tech", after.LocalPart)
+	assert.Equal(t, "https://coves.social/ap/actor/did:plc:ewvi7nxzyoun6zhxrhs64oiz", after.ActorID)
+	assert.Equal(t, []byte{0x01, 0xde, 0xad, 0xbe, 0xef}, after.RSAKeySealed)
+	assert.Equal(t, apActorPublicKeyPEM, after.PublicKeyPEM)
+	assert.Equal(t, ActorTypePerson, after.Kind)
+
+	// A Group with the same name on the same origin coexists with the Person.
+	_, err = repo.Create(ctx, APActor{
+		DID:              groupDID,
+		Kind:             ActorTypeGroup,
+		ActorID:          apActorURL(apActorOrigin, groupDID),
+		NormalizedOrigin: apActorOrigin,
+		LocalPart:        "tech",
+		RSAKeySealed:     []byte{0x02},
+		RSAKeyVersion:    1,
+		PublicKeyPEM:     apActorPublicKeyPEM,
+	})
+	require.NoError(t, err, "Group tech must coexist with Person tech on coves.social")
+
+	// The Person lookup skips the Group of the same name.
+	person, err := repo.GetByOriginLocalPart(ctx, apActorOrigin, "tech")
+	require.NoError(t, err)
+	assert.Equal(t, testDID, person.DID, "GetByOriginLocalPart must return the Person, not the Group")
+
+	// A second Person tech is still refused, named as a local_part conflict.
+	secondPerson := testAPActor()
+	secondPerson.DID = testSecondDID
+	secondPerson.ActorID = apActorURL(apActorOrigin, testSecondDID)
+	secondPerson.LocalPart = "tech"
+	_, err = repo.Create(ctx, secondPerson)
+	requireConflict(t, err, "a second Person tech must conflict")
+	var conflict errors.ConflictError
+	require.True(t, stderrors.As(err, &conflict))
+	assert.Equal(t, "local_part", conflict.Field)
+
+	// A second Group tech is refused too.
+	_, err = repo.Create(ctx, APActor{
+		DID:              secondGroupDID,
+		Kind:             ActorTypeGroup,
+		ActorID:          apActorURL(apActorOrigin, secondGroupDID),
+		NormalizedOrigin: apActorOrigin,
+		LocalPart:        "tech",
+		RSAKeySealed:     []byte{0x03},
+		RSAKeyVersion:    1,
+		PublicKeyPEM:     apActorPublicKeyPEM,
+	})
+	requireConflict(t, err, "a second Group tech must conflict")
+	require.True(t, stderrors.As(err, &conflict))
+	assert.Equal(t, "local_part", conflict.Field)
+
+	// A name only a Group holds is not a Person: the lookup is NotFound.
+	const groupOnlyDID = "did:plc:gr0up3gr0up3gr0up3gr0up3"
+	_, err = repo.Create(ctx, APActor{
+		DID:              groupOnlyDID,
+		Kind:             ActorTypeGroup,
+		ActorID:          apActorURL(apActorOrigin, groupOnlyDID),
+		NormalizedOrigin: apActorOrigin,
+		LocalPart:        "science",
+		RSAKeySealed:     []byte{0x04},
+		RSAKeyVersion:    1,
+		PublicKeyPEM:     apActorPublicKeyPEM,
+	})
+	require.NoError(t, err)
+	_, err = repo.GetByOriginLocalPart(ctx, apActorOrigin, "science")
+	assert.True(t, errors.IsNotFound(err), "a Group-only name must be IsNotFound for the Person lookup, got %v", err)
 }

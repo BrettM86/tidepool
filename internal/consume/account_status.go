@@ -262,3 +262,20 @@ func (r *HandleResolver) RepoStatus(ctx context.Context, did string) (RepoStatus
 	}
 	return RepoStatus(status), nil
 }
+
+// PDSEndpoint returns the PDS endpoint the DID's document names, checked as
+// RepoStatus checks it (https, or http under AllowInsecureStatusEndpoint).
+func (r *HandleResolver) PDSEndpoint(ctx context.Context, did string) (string, error) {
+	if err := validatePLCDID(did); err != nil {
+		return "", err
+	}
+	document, err := r.fetchDIDDocument(ctx, did)
+	if err != nil {
+		return "", fmt.Errorf("resolve PDS for %s: %w", did, err)
+	}
+	endpoint, err := pdsEndpoint(document, r.allowInsecureStatusEndpoint)
+	if err != nil {
+		return "", fmt.Errorf("resolve PDS for %s: %w", did, err)
+	}
+	return endpoint.String(), nil
+}

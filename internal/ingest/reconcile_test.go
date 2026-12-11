@@ -932,6 +932,13 @@ func TestParseFollowList_RepoFile(t *testing.T) {
 	list, err := ParseFollowList("../../communities.yaml")
 	require.NoError(t, err)
 	assert.Len(t, list.Communities, 13)
+	// reddthat.com's onboarding is paused by a temporary exclude of its 118
+	// not-yet-followed communities (see communities.yaml); check it apart.
+	reddthat := list.Instances[len(list.Instances)-1]
+	require.Equal(t, "reddthat.com", reddthat.Host)
+	assert.Len(t, reddthat.Exclude, 118)
+	assert.False(t, list.Desires("https://reddthat.com/c/southafricanews", "reddthat.com", "", false))
+	list.Instances[len(list.Instances)-1].Exclude = nil
 	assert.Equal(t, []InstanceEntry{
 		{Host: "lemmy.zip"},
 		{Host: "programming.dev"},
@@ -947,7 +954,7 @@ func TestParseFollowList_RepoFile(t *testing.T) {
 		{Host: "piefed.social", SkipNSFW: true},
 		{Host: "lemmy.ca", SkipNSFW: true},
 		{Host: "sopuli.xyz", SkipNSFW: true},
-		{Host: "reddthat.com", SkipNSFW: true, RequestsPerSecond: 1},
+		{Host: "reddthat.com", SkipNSFW: true, RequestsPerSecond: 0.5},
 	}, list.Instances)
 	assert.False(t, list.Desires("https://sh.itjust.works/c/boysjerking", "sh.itjust.works", "", false))
 	assert.False(t, list.Desires("https://sh.itjust.works/c/combatvideos", "sh.itjust.works", "", false))

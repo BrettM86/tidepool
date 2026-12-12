@@ -282,3 +282,10 @@ instances:
   - host: "feddit.online"
     skip_nsfw: true
     requests_per_second: 1
+  # added 2026-12-12 on request: tenth whole instance and the first PyLova
+  # (PieFed-family) host. PyLova 0.6.3, 100 local communities, about 130
+  # monthly active users, none NSFW-flagged; a name scan found nothing
+  # explicit. Paced at 1 request a second like the other small hosts.
+  - host: "quokk.au"
+    skip_nsfw: true
+    requests_per_second: 1

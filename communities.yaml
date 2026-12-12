@@ -289,3 +289,13 @@ instances:
   - host: "quokk.au"
     skip_nsfw: true
     requests_per_second: 1
+  # added 2026-12-12 on request: eleventh whole instance, general interest
+  # with a large piracy and AI-art section. Lemmy 0.19.22, 344 local
+  # communities, about 1.2k monthly active users. Its 8 NSFW-flagged
+  # communities are skipped; a name/title/description scan of the rest found
+  # nothing explicit. Its piracy communities are bridged by decision
+  # (2026-12-12). The host requires signed fetch; paced at 1 request a second
+  # like the other new hosts.
+  - host: "lemmy.dbzer0.com"
+    skip_nsfw: true
+    requests_per_second: 1

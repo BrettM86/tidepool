@@ -472,8 +472,10 @@ wants whose `last_backfill_at` is unset, once its backoff has passed.
 - A queued walk from an `Accept` or a sweep re-reads its community when a slot
   comes free, and is dropped if the community is no longer accepted or was
   backfilled within the last hour.
-- The backoff is in memory, so a restart re-walks each unfinished community
-  once.
+- The backoff is in memory. After a restart, an unfinished community followed
+  at least an hour ago gets its backoff rebuilt from the age of its
+  `followed_at`, with the retry at a random point inside that backoff. One
+  followed more recently, or with no `followed_at`, is walked at once.
 - An `Accept` and `POST /admin/communities/backfill` ignore the backoff. Their
   walks still update it.
 - A sweep that stops on a parse or list failure retries nothing. With
@@ -630,7 +632,9 @@ No listed or post-discovered community is added in these two cases:
   retries them. A sweep never waits out a pause.
 - More than 20 accepted communities have `last_backfill_at` unset and are outside
   their backoff. A community in backoff does not count, and one whose backoff has
-  lapsed does. This is checked before each listed add, and entries in
+  lapsed does. A community whose last 3 or more walks since the process started
+  all ended unfinished does not count, though it keeps retrying on its backoff.
+  This is checked before each listed add, and entries in
   `communities` ignore it. If the count cannot be read, the error is logged and
   listed adds stop for that sweep.
 

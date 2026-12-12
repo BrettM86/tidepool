@@ -172,6 +172,8 @@ type retryFixture struct {
 	fetcher     *walkFetcher
 	communities *stampingCommunities
 	community   *store.Community
+	// jitter is the Backfill's Jitter option; nil leaves the default.
+	jitter func(limit time.Duration) time.Duration
 }
 
 func newRetryFixture(t *testing.T) *retryFixture {
@@ -200,6 +202,7 @@ func (f *retryFixture) newBackfill(t *testing.T) *Backfill {
 		Echo:         unusedClassifier{},
 		BaseContext:  t.Context(),
 		Logger:       slog.New(slog.DiscardHandler),
+		Jitter:       f.jitter,
 	})
 	require.NoError(t, err)
 	b.now = f.clock.Now
@@ -225,18 +228,37 @@ func (f *retryFixture) requireNextWalkAt(t *testing.T, b *Backfill, delay time.D
 }
 
 // TestBackfillRetry_BacksOff: the walk takes 10 minutes of clock each time, so
-// a backoff measured from the walk's start would come due early.
+// a backoff measured from the walk's start would come due early. When a retry
+// is due the community counts toward the backlog until this process has seen 3
+// consecutive unfinished walks; after that it no longer counts, but its retries
+// still walk.
 func TestBackfillRetry_BacksOff(t *testing.T) {
 	fixture := newRetryFixture(t)
 	fixture.fetcher.walkDuration = 10 * time.Minute
 	fixture.fetcher.setFailing(true)
 	b := fixture.newBackfill(t)
+	communities := []*store.Community{fixture.community}
 
 	require.Equal(t, 1, fixture.retry(b), "a community with no retry state is due")
-	for _, backoff := range []time.Duration{
-		time.Hour, 2 * time.Hour, 4 * time.Hour, 8 * time.Hour, 16 * time.Hour, 24 * time.Hour, 24 * time.Hour,
+	for index, due := range []struct {
+		backoff time.Duration
+		backlog int
+	}{
+		{backoff: time.Hour, backlog: 1},
+		{backoff: 2 * time.Hour, backlog: 1},
+		{backoff: 4 * time.Hour, backlog: 0},
+		{backoff: 8 * time.Hour, backlog: 0},
+		{backoff: 16 * time.Hour, backlog: 0},
+		{backoff: 24 * time.Hour, backlog: 0},
+		{backoff: 24 * time.Hour, backlog: 0},
 	} {
-		fixture.requireNextWalkAt(t, b, backoff)
+		unfinishedWalks := index + 1
+		fixture.clock.Advance(due.backoff - time.Second)
+		require.Equal(t, 0, fixture.retry(b), "a walk 1 second before the %s backoff lapsed", due.backoff)
+		fixture.clock.Advance(time.Second)
+		assert.Equal(t, due.backlog, b.UnfinishedBacklog(communities),
+			"backlog when the retry after %d observed unfinished walks is due", unfinishedWalks)
+		require.Equal(t, 1, fixture.retry(b), "walks when the %s backoff lapsed", due.backoff)
 	}
 }
 
@@ -391,6 +413,275 @@ func TestBackfillRetry_BacklogCountsUnfinishedOutsideABackoff(t *testing.T) {
 	fixture.clock.Advance(time.Second)
 
 	assert.Equal(t, 2, b.UnfinishedBacklog(communities), "when the first backoff lapses")
+}
+
+// TestBackfillRetry_RestartSeedsTheBackoffFromTheFollowAge: a fresh Backfill
+// has no retry state, so it seeds a community that was followed at least 1 hour
+// ago and has no last_backfill_at from the walks the backoff would have run
+// since the follow (at 0, 1h, 3h, 7h, 15h, 31h, then every 24h). The next retry
+// is a jittered share of that backoff; the jitter here is half. A seeded
+// community does not count toward the backlog inside its seeded backoff, but
+// counts once that retry is due, until its walk ends: the backlog exemption
+// after 3 unfinished walks covers only walks this process saw. The seeded
+// failures still set the length of the backoff after the next walk.
+func TestBackfillRetry_RestartSeedsTheBackoffFromTheFollowAge(t *testing.T) {
+	const (
+		backlog = "UnfinishedBacklog"
+		retry   = "RetryUnfinished"
+		trigger = "TriggerAsync"
+	)
+	type step struct {
+		// at is the offset from the fresh Backfill's start.
+		at   time.Duration
+		call string
+		// want is the backlog count, or the walks the call started.
+		want int
+	}
+	followedAgo := func(age time.Duration) *time.Duration { return &age }
+	tests := []struct {
+		name string
+		// followedAgo is nil for a community with no followed_at.
+		followedAgo *time.Duration
+		communities int
+		steps       []step
+	}{
+		{
+			name:        "followed 30 minutes ago is due at once and counts (passes on the base)",
+			followedAgo: followedAgo(30 * time.Minute),
+			communities: 1,
+			steps: []step{
+				{at: 0, call: backlog, want: 1},
+				{at: 0, call: retry, want: 1},
+			},
+		},
+		{
+			name:        "no followed_at is due at once and counts (passes on the base)",
+			communities: 1,
+			steps: []step{
+				{at: 0, call: backlog, want: 1},
+				{at: 0, call: retry, want: 1},
+			},
+		},
+		{
+			name:        "followed 2 hours ago backs off 2 hours with half jitter",
+			followedAgo: followedAgo(2 * time.Hour),
+			communities: 1,
+			steps: []step{
+				{at: 0, call: retry, want: 0},
+				{at: 0, call: backlog, want: 0},
+				{at: 59 * time.Minute, call: retry, want: 0},
+				{at: time.Hour, call: backlog, want: 1},
+				{at: time.Hour, call: retry, want: 1},
+			},
+		},
+		{
+			name:        "followed exactly 1 hour ago is seeded with 2 walks and backs off 2 hours with half jitter",
+			followedAgo: followedAgo(time.Hour),
+			communities: 1,
+			steps: []step{
+				{at: 0, call: retry, want: 0},
+				{at: time.Hour, call: retry, want: 1},
+			},
+		},
+		{
+			name:        "followed exactly 3 hours ago is seeded with 3 walks and backs off 4 hours with half jitter",
+			followedAgo: followedAgo(3 * time.Hour),
+			communities: 1,
+			steps: []step{
+				{at: 0, call: retry, want: 0},
+				{at: time.Hour + 59*time.Minute, call: retry, want: 0},
+				{at: 2 * time.Hour, call: retry, want: 1},
+			},
+		},
+		{
+			name:        "followed 5 hours ago backs off 4 hours with half jitter, counts when due, then backs off 8 hours",
+			followedAgo: followedAgo(5 * time.Hour),
+			communities: 1,
+			steps: []step{
+				{at: 0, call: backlog, want: 0},
+				{at: 0, call: retry, want: 0},
+				{at: time.Hour + 59*time.Minute, call: retry, want: 0},
+				{at: 2 * time.Hour, call: backlog, want: 1},
+				{at: 2 * time.Hour, call: retry, want: 1},
+				{at: 9*time.Hour + 59*time.Minute, call: retry, want: 0},
+				{at: 10 * time.Hour, call: backlog, want: 1},
+				{at: 10 * time.Hour, call: retry, want: 1},
+			},
+		},
+		{
+			name:        "followed 10 days ago backs off the 24 hour cap with half jitter",
+			followedAgo: followedAgo(10 * 24 * time.Hour),
+			communities: 1,
+			steps: []step{
+				{at: 0, call: retry, want: 0},
+				{at: 0, call: backlog, want: 0},
+				{at: 11*time.Hour + 59*time.Minute, call: retry, want: 0},
+				{at: 12 * time.Hour, call: retry, want: 1},
+			},
+		},
+		{
+			name:        "25 followed 3 days ago neither count nor walk",
+			followedAgo: followedAgo(3 * 24 * time.Hour),
+			communities: 25,
+			steps: []step{
+				{at: 0, call: backlog, want: 0},
+				{at: 0, call: retry, want: 0},
+			},
+		},
+		{
+			name:        "25 followed 10 minutes ago all count (passes on the base)",
+			followedAgo: followedAgo(10 * time.Minute),
+			communities: 25,
+			steps: []step{
+				{at: 0, call: backlog, want: 25},
+			},
+		},
+		{
+			name:        "an accept trigger ignores the backoff a restart seeds (guard, passes on the base)",
+			followedAgo: followedAgo(5 * time.Hour),
+			communities: 1,
+			steps: []step{
+				{at: 0, call: backlog, want: 0},
+				{at: 0, call: trigger, want: 1},
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newRetryFixture(t)
+			fixture.fetcher.setFailing(true)
+			fixture.jitter = func(limit time.Duration) time.Duration { return limit / 2 }
+			start := fixture.clock.Now()
+			communities := make([]*store.Community, test.communities)
+			for index := range communities {
+				community := &store.Community{
+					APGroupID:   fmt.Sprintf("https://lemmy.example/c/unfinished-%d", index),
+					FollowState: store.FollowStateAccepted,
+				}
+				if test.followedAgo != nil {
+					followedAt := start.Add(-*test.followedAgo)
+					community.FollowedAt = &followedAt
+				}
+				communities[index] = community
+			}
+			b := fixture.newBackfill(t)
+
+			for _, step := range test.steps {
+				fixture.clock.Advance(start.Add(step.at).Sub(fixture.clock.Now()))
+				if step.call == backlog {
+					assert.Equal(t, step.want, b.UnfinishedBacklog(communities), "%s at +%s", step.call, step.at)
+					continue
+				}
+				before := fixture.fetcher.walkCount()
+				for _, community := range communities {
+					if step.call == trigger {
+						b.TriggerAsync(community, false)
+					} else {
+						b.RetryUnfinished(community)
+					}
+				}
+				b.Wait()
+				assert.Equal(t, step.want, fixture.fetcher.walkCount()-before, "walks %s started at +%s", step.call, step.at)
+			}
+		})
+	}
+}
+
+// TestBackfillRetry_ClaimedCommunityIsNotSeeded: a community followed 5 hours
+// ago whose accept walk is still queued or walking has not failed, so the
+// restart seed (3 unfinished walks, backing off 4 hours) does not apply to it.
+// It counts toward the backlog, and when that walk ends unfinished it backs
+// off the first-failure 1 hour from the walk's end.
+func TestBackfillRetry_ClaimedCommunityIsNotSeeded(t *testing.T) {
+	tests := []struct {
+		name string
+		// hold keeps the accept walk claimed and returns what lets it end.
+		hold func(t *testing.T, fixture *retryFixture, b *Backfill) (start, end func())
+	}{
+		{
+			name: "walking",
+			hold: func(t *testing.T, fixture *retryFixture, _ *Backfill) (func(), func()) {
+				held := fixture.fetcher.holdNextWalk()
+				return func() {
+					select {
+					case <-held.entered:
+					case <-time.After(stallDeadline):
+						t.Fatal("stalled: the accept trigger never started a walk")
+					}
+				}, func() { close(held.release) }
+			},
+		},
+		{
+			name: "queued for a slot",
+			hold: func(_ *testing.T, _ *retryFixture, b *Backfill) (func(), func()) {
+				for range cap(b.slots) {
+					b.slots <- struct{}{}
+				}
+				return func() {}, func() {
+					for range cap(b.slots) {
+						<-b.slots
+					}
+				}
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newRetryFixture(t)
+			fixture.fetcher.setFailing(true)
+			fixture.jitter = func(limit time.Duration) time.Duration { return limit / 2 }
+			followedAt := fixture.clock.Now().Add(-5 * time.Hour)
+			fixture.community.FollowState = store.FollowStateAccepted
+			fixture.community.FollowedAt = &followedAt
+			b := fixture.newBackfill(t)
+
+			awaitClaimed, endWalk := test.hold(t, fixture, b)
+			b.TriggerAsync(fixture.community, false)
+			awaitClaimed()
+
+			assert.Equal(t, 1, b.UnfinishedBacklog([]*store.Community{fixture.community}),
+				"a community whose accept walk is %s", test.name)
+
+			endWalk()
+			b.Wait()
+			require.Equal(t, 1, fixture.fetcher.walkCount(), "the accept walk ran")
+
+			fixture.clock.Advance(59 * time.Minute)
+			assert.Equal(t, 0, fixture.retry(b), "a walk 59 minutes after the first unfinished walk ended")
+			fixture.clock.Advance(time.Minute)
+			assert.Equal(t, 1, fixture.retry(b), "walks 1 hour after the first unfinished walk ended")
+		})
+	}
+}
+
+// TestBackfillRetry_DefaultJitterSpreadsSeededRetries: with no Jitter option,
+// the retries a restart seeds for communities followed 10 days ago spread over
+// the 24 hour cap. None is due at once, all are due by the cap, and some but
+// not all are due halfway. A uniform jitter fails the halfway check with a
+// chance of 2^-49.
+func TestBackfillRetry_DefaultJitterSpreadsSeededRetries(t *testing.T) {
+	fixture := newRetryFixture(t)
+	start := fixture.clock.Now()
+	followedAt := start.Add(-10 * 24 * time.Hour)
+	communities := make([]*store.Community, 50)
+	for index := range communities {
+		communities[index] = &store.Community{
+			APGroupID:   fmt.Sprintf("https://lemmy.example/c/unfinished-%d", index),
+			FollowState: store.FollowStateAccepted,
+			FollowedAt:  &followedAt,
+		}
+	}
+	b := fixture.newBackfill(t)
+
+	assert.Equal(t, 0, b.UnfinishedBacklog(communities), "seeded at +0")
+
+	fixture.clock.Advance(12 * time.Hour)
+	halfway := b.UnfinishedBacklog(communities)
+	assert.Greater(t, halfway, 0, "some seeded retries are due at +12h")
+	assert.Less(t, halfway, 50, "some seeded retries are not yet due at +12h")
+
+	fixture.clock.Advance(12 * time.Hour)
+	assert.Equal(t, 50, b.UnfinishedBacklog(communities), "every seeded retry is due by the 24 hour cap")
 }
 
 // newBudgetedMaterializer is the harness materializer with its Minter replaced

@@ -484,11 +484,15 @@ func lastPathSegment(groupID string) string {
 // BackfillRetrier re-triggers a community whose backfill is unfinished. A sweep
 // calls it for every such community on every pass while holding its lock, so
 // RetryUnfinished must not block, and it decides for itself whether a walk is
-// due.
+// due. Both calls read FollowedAt to rebuild the backoff a restart lost.
 type BackfillRetrier interface {
 	RetryUnfinished(community *store.Community)
 	// UnfinishedBacklog counts the given communities whose last_backfill_at is
-	// unset and that are not inside a backoff.
+	// unset, that are not inside a backoff and for which this process has
+	// observed fewer than backlogExemptUnfinishedWalks (3) consecutive
+	// unfinished walks; failures inferred after a restart never exempt one. As
+	// a side effect it records the seeded retry schedule of a community with
+	// none.
 	UnfinishedBacklog(communities []*store.Community) int
 }
 

@@ -5,6 +5,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -38,6 +39,14 @@ const (
 	firstBackfillRetryDelay = time.Hour
 	// maxBackfillRetryDelay caps the backoff.
 	maxBackfillRetryDelay = 24 * time.Hour
+	// backlogExemptUnfinishedWalks (3) is the count of consecutive unfinished
+	// walks this process observed after which a community no longer counts
+	// toward UnfinishedBacklog, due or not. A backfill that keeps failing,
+	// usually against a host that is down or refusing us, must not hold back
+	// new follows to healthy instances; it still retries on its backoff. The
+	// failures seedRetry infers from the follow age after a restart never
+	// count toward it.
+	backlogExemptUnfinishedWalks = 3
 )
 
 // BackfillFetcher is the slice of *ap.Client backfill needs.
@@ -109,6 +118,9 @@ type BackfillOptions struct {
 	Logger      *slog.Logger
 	// OnComplete is called after a clean, stamped walk.
 	OnComplete func(community *store.Community)
+	// Jitter returns a duration in [0, limit). nil means a uniform random
+	// source.
+	Jitter func(limit time.Duration) time.Duration
 }
 
 // Backfill pages a community's outbox after a Follow is accepted (and on
@@ -135,6 +147,7 @@ type Backfill struct {
 	logger      *slog.Logger
 	now         func() time.Time
 	onComplete  func(community *store.Community)
+	jitter      func(limit time.Duration) time.Duration
 
 	// slots holds one entry per walk TriggerAsync has running.
 	slots chan struct{}
@@ -143,7 +156,8 @@ type Backfill struct {
 	// running holds every claimed community, queued for a slot or walking.
 	running map[string]bool
 	// retries holds the backoff of each community whose last walk left
-	// last_backfill_at unset. It lives in memory, so a restart re-walks once.
+	// last_backfill_at unset. It lives in memory; after a restart, seedRetry
+	// rebuilds a community's entry from its followed_at.
 	retries map[string]backfillRetry
 	// wg tracks async runs so tests (and shutdown) can drain them.
 	wg sync.WaitGroup
@@ -151,9 +165,13 @@ type Backfill struct {
 
 // backfillRetry is one community's retry schedule.
 type backfillRetry struct {
-	// failures counts consecutive unfinished walks.
-	failures  int
-	nextRetry time.Time
+	// failures counts consecutive unfinished walks, including those seedRetry
+	// inferred after a restart. It sets the backoff length.
+	failures int
+	// observedUnfinishedWalks counts the consecutive unfinished walks this
+	// process ran. Only it is compared with backlogExemptUnfinishedWalks.
+	observedUnfinishedWalks int
+	nextRetry               time.Time
 }
 
 // NewBackfill validates options and builds a Backfill.
@@ -214,9 +232,15 @@ func NewBackfill(opts BackfillOptions) (*Backfill, error) {
 		logger:      logger,
 		now:         time.Now,
 		onComplete:  opts.OnComplete,
+		jitter:      opts.Jitter,
 		slots:       make(chan struct{}, maxConcurrentBackfills),
 		running:     map[string]bool{},
 		retries:     map[string]backfillRetry{},
+	}
+	if b.jitter == nil {
+		b.jitter = func(limit time.Duration) time.Duration {
+			return rand.N(limit)
+		}
 	}
 	if b.maxPosts <= 0 {
 		b.maxPosts = DefaultBackfillMaxPosts
@@ -241,9 +265,10 @@ func (b *Backfill) TriggerAsync(community *store.Community, force bool) {
 }
 
 // RetryUnfinished triggers a walk of a community whose last_backfill_at is
-// unset, once its backoff has lapsed. A community with no retry state is due,
-// so a restart re-walks it once. It never blocks. Accept and admin triggers do
-// not consult the backoff, but every walk they run updates it.
+// unset, once its backoff has lapsed. A community with no retry state is
+// seeded from its followed_at first (see seedRetry), so a restart does not make
+// every unfinished community due at once. It never blocks. Accept and admin
+// triggers do not consult the backoff, but every walk they run updates it.
 func (b *Backfill) RetryUnfinished(community *store.Community) {
 	if b.claim(community, false, true) {
 		b.startClaimed(community, false)
@@ -251,8 +276,12 @@ func (b *Backfill) RetryUnfinished(community *store.Community) {
 }
 
 // UnfinishedBacklog counts the given communities whose last_backfill_at is
-// unset and that are not inside a backoff. One whose backoff has lapsed counts:
-// its retry is due.
+// unset, that are not inside a backoff and for which this process has observed
+// fewer than backlogExemptUnfinishedWalks (3) consecutive unfinished walks. One
+// whose backoff has lapsed counts: its retry is due. Failures seedRetry inferred
+// after a restart never exempt a community. As a side effect, a community with
+// no retry state is seeded from its followed_at first (see seedRetry), and that
+// schedule is recorded for later calls.
 func (b *Backfill) UnfinishedBacklog(communities []*store.Community) int {
 	now := b.now()
 	b.mu.Lock()
@@ -262,7 +291,9 @@ func (b *Backfill) UnfinishedBacklog(communities []*store.Community) int {
 		if community.LastBackfillAt != nil {
 			continue
 		}
-		if schedule, scheduled := b.retries[community.APGroupID]; scheduled && now.Before(schedule.nextRetry) {
+		b.seedRetry(community, now)
+		if schedule, scheduled := b.retries[community.APGroupID]; scheduled &&
+			(now.Before(schedule.nextRetry) || schedule.observedUnfinishedWalks >= backlogExemptUnfinishedWalks) {
 			continue
 		}
 		unfinished++
@@ -383,11 +414,55 @@ func (b *Backfill) claim(community *store.Community, force, retry bool) bool {
 		b.logger.Info("backfill already running", "community", community.APGroupID)
 		return false
 	}
+	if retry {
+		b.seedRetry(community, now)
+	}
 	if schedule, scheduled := b.retries[community.APGroupID]; retry && scheduled && now.Before(schedule.nextRetry) {
 		return false
 	}
 	b.running[community.APGroupID] = true
 	return true
+}
+
+// seedRetry rebuilds the retry state a restart lost, for an unfinished
+// community with none that was followed at least firstBackfillRetryDelay ago:
+// it assumes every walk the schedule would have run since the follow (one at
+// the accept, then each retry when due) was unfinished, and puts the next retry
+// a jittered share of the following backoff from now. One followed more
+// recently, or with no followed_at, stays due. A community this process has
+// claimed (queued for a slot or walking) is not seeded: it has not failed, and
+// its walk records the retry state when it ends. Callers hold b.mu.
+func (b *Backfill) seedRetry(community *store.Community, now time.Time) {
+	if community.LastBackfillAt != nil || community.FollowedAt == nil || b.running[community.APGroupID] {
+		return
+	}
+	if _, scheduled := b.retries[community.APGroupID]; scheduled {
+		return
+	}
+	age := now.Sub(*community.FollowedAt)
+	if age < firstBackfillRetryDelay {
+		return
+	}
+	failures := 0
+	for elapsed := time.Duration(0); elapsed <= age; {
+		failures++
+		delay := backfillRetryDelay(failures)
+		// Capped phase: every remaining walk is maxBackfillRetryDelay apart.
+		if delay == maxBackfillRetryDelay {
+			failures += int((age - elapsed) / maxBackfillRetryDelay)
+			break
+		}
+		// Doubling phase: the next walk is one doubled backoff later.
+		elapsed += delay
+	}
+	nextRetry := now.Add(b.jitter(backfillRetryDelay(failures)))
+	b.retries[community.APGroupID] = backfillRetry{
+		failures:  failures,
+		nextRetry: nextRetry,
+	}
+	b.logger.Info("backfill retry backoff seeded after a restart",
+		"community", community.APGroupID, "followed_at", *community.FollowedAt,
+		"seeded_unfinished_walks", failures, "next_retry", nextRetry)
 }
 
 // recentlyBackfilled reports whether community is inside the freshness window.
@@ -423,8 +498,14 @@ func (b *Backfill) recordWalk(apGroupID string, stamped bool) {
 	}
 	retry := b.retries[apGroupID]
 	retry.failures++
+	retry.observedUnfinishedWalks++
 	retry.nextRetry = end.Add(backfillRetryDelay(retry.failures))
 	b.retries[apGroupID] = retry
+	if retry.observedUnfinishedWalks == backlogExemptUnfinishedWalks {
+		b.logger.Warn("backfill: community no longer counts toward the backfill backlog",
+			"community", apGroupID, "observed_unfinished_walks", retry.observedUnfinishedWalks,
+			"next_retry", retry.nextRetry)
+	}
 }
 
 // backfillRetryDelay is the backoff after the given count of consecutive

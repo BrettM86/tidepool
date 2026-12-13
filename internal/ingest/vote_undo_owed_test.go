@@ -36,7 +36,8 @@ func switchedOffWorker(t *testing.T, w *groupFollowWorld) *outbound.Worker {
 // I3 (final review r4): the Group's re-announce of a remote voter's Undo,
 // cancelled at its claims while the switch was off, has no outbound_votes
 // row to mark owed. Once the switch is back on, the owed-transition retry
-// selects the Group and each follower inbox receives the Undo once.
+// selects the Group and the follower inbox that is not on the voter's own
+// host receives the Undo once.
 func TestRetryOwedResendsARemoteVoteUndoCancelledWhileTheSwitchWasOff(t *testing.T) {
 	w, aggregator := newReannounceWorld(t)
 	h := w.h
@@ -68,10 +69,9 @@ func TestRetryOwedResendsARemoteVoteUndoCancelledWhileTheSwitchWasOff(t *testing
 		drainDeliveries(t, ctx, worker)
 	}
 
-	for name, inbox := range map[string]*verifyingInbox{"lemmy.test": lemmyInbox, "lemmy2.test": lemmy2Inbox} {
-		_, bodies := inbox.received()
-		assert.Equal(t, 1, announcesOfInner(bodies, undoID), "%s receives the Undo once", name)
-	}
+	assertNothingReceived(t, lemmyInbox, "lemmy.test, bob's own host")
+	_, lemmy2Bodies := lemmy2Inbox.received()
+	assert.Equal(t, 1, announcesOfInner(lemmy2Bodies, undoID), "lemmy2.test receives the Undo once")
 }
 
 // setGroupWorldSwitch rebuilds the world's dispatcher and user inbox with
@@ -90,7 +90,8 @@ func setGroupWorldSwitch(w *groupFollowWorld, on bool) {
 // I4 (final review r4): a remote voter's direct Undo of a counted Like that
 // reaches the Group while it does not federate (frozen, or the switch off)
 // is retracted from the count at once, and the Group's re-announce of it is
-// owed: each follower inbox receives it once when the Group federates again.
+// owed: the follower inbox that is not on the voter's own host receives it
+// once when the Group federates again.
 func TestDirectVoteUndoToANonFederatingGroupIsRetractedAndReannouncedOnResume(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -182,8 +183,7 @@ func runDirectVoteUndoToANonFederatingGroup(t *testing.T,
 	require.NoError(t, svc.RetryOwed(ctx, fanout.DefaultOwedRetryLimits))
 	drainDeliveries(t, ctx, worker)
 
-	for name, inbox := range map[string]*verifyingInbox{"lemmy.test": lemmyInbox, "lemmy2.test": lemmy2Inbox} {
-		_, bodies := inbox.received()
-		assert.Equal(t, 1, announcesOfInner(bodies, undoID), "%s receives the Undo once", name)
-	}
+	assertNothingReceived(t, lemmyInbox, "lemmy.test, bob's own host")
+	_, lemmy2Bodies := lemmy2Inbox.received()
+	assert.Equal(t, 1, announcesOfInner(lemmy2Bodies, undoID), "lemmy2.test receives the Undo once")
 }

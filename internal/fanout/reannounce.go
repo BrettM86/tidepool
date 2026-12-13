@@ -41,3 +41,25 @@ func GroupReannouncePayload(groupActorID, announceID string, body []byte) ([]byt
 		"object":   json.RawMessage(body),
 	})
 }
+
+// ReannounceInboxes returns, in order, the inboxes the Group's Announce of
+// the remote activity innerActivityID goes to: every inbox whose host is not
+// the host of the activity's id (hostname compared case-insensitively, port
+// ignored). The author's server already holds the activity it sent, and
+// Lemmy answers 400 to an Announce of a comment or post it created itself,
+// which would poison the delivery and count against the follower host. An
+// id with no host keeps every inbox.
+func ReannounceInboxes(innerActivityID string, inboxes []string) []string {
+	origin, ok := ap.HostKey(innerActivityID)
+	if !ok {
+		return inboxes
+	}
+	var kept []string
+	for _, inbox := range inboxes {
+		if host, ok := ap.HostKey(inbox); ok && host == origin {
+			continue
+		}
+		kept = append(kept, inbox)
+	}
+	return kept
+}

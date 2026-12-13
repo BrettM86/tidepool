@@ -298,10 +298,11 @@ func (s *Service) applyRemovalTransitionTx(ctx context.Context, tx *sql.Tx, fede
 // store.FederationState.AnnouncesRemovalsOnly holds for (removed by status
 // or label; public, minted, neither frozen nor deleted; the switch on), of a
 // subject some peer may hold (store.LockSubjectAnnouncesTx). Its Delete
-// passes the worker's claim check while the Group is removed; a subject
-// whose Create no peer received is cancelled at claim instead, so its
-// removal is recorded for the replay like any other. A restore of a removed
-// Group is cancelled at claim, so it is recorded too.
+// passes the worker's claim check while the Group is removed. The removal of
+// a subject no peer may hold enqueues nothing and is recorded unsent; the
+// removed Group's replay sends its Delete if a peer may hold it by then, and
+// otherwise settles it with none (store.SettleUnheldRemovalTx). A restore of
+// a removed Group would be cancelled at claim, so it is recorded too.
 func (s *Service) removedGroupAnnouncesRemovalTx(ctx context.Context, tx *sql.Tx, federation store.FederationState,
 	current *store.AnnounceState, action Action) (bool, error) {
 	if action != ActionRemove || !federation.AnnouncesRemovalsOnly(s.switchOn) {

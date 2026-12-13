@@ -441,7 +441,9 @@ for those, the Group announces:
   and queued deliveries are cancelled at claim. No `Delete{Group}` is sent.
   In the same transaction it adds the community source to every subject, so
   each subject peers may hold (a delivery of its `Create` or `Update` was
-  delivered or attempted) gets its `Delete`; a removed, public Group that is
+  delivered or attempted, or the Group stored a remote author's `Create` or
+  `Update` of it and an accepted follower inbox is on that author's host)
+  gets its `Delete`; a removed, public Group that is
   neither frozen nor deleted still sends those moderation `Delete`s. The source follows
   the label alone, whatever `status_removed` holds. Each change of
   `label_removed` drops the Group's cached documents.
@@ -1300,7 +1302,11 @@ while the Group does not federate is recorded and sent on resume (see
 "Resume after a Group federates again"), except that a removed Group (public,
 neither frozen nor deleted) sends a removal's `Delete` at once when a peer
 may hold the subject: a delivery of its `Create` or `Update` was delivered
-or attempted. A removed subject is served as a
+or attempted, or the Group stored a remote author's `Create` or `Update` of
+it and an accepted follower inbox of the Group is on that author's host
+(hostname without regard to case, port ignored): the author's host holds
+what it authored and is sent no `Announce` of it, so it has no delivery. A
+remote author's host that does not follow the Group does not count. A removed subject is served as a
 410 `Tombstone` until it is restored, and each removal and restore drops the
 Group's cached documents.
 
@@ -1410,7 +1416,17 @@ federates again), the verbatim signed request body is
 stored in `stored_inbound_activities` (activity id, Group, actor, type, body,
 subject at-uri, received time; one row per activity id), and one `Announce`
 is enqueued whose `object` is that body embedded unchanged, to every accepted
-follower inbox of the Group, the sending instance's included. Its id is
+follower inbox of the Group except those on the host of the activity's id:
+the sending instance already holds the activity, and Lemmy answers 400 to an
+`Announce` of a comment or post it created itself. Hosts are compared by
+hostname without regard to case, and the comparison ignores the port. When
+every follower inbox of the Group is on the sending instance's host, the
+activity is stored and applied, and no outbound activity or delivery is
+written; the Group's `Announce` id then has no activity to serve at
+`GET /ap/activity`, and a later acceptance of the same stored activity is
+not refused `already_announced`. The same rule holds for every
+re-announce of a remote author's stored activity (a comment's or post's
+`Create`, `Update` and `Delete`, live or replayed on resume). Its id is
 `<origin of the Group actor id>/ap/activity/<sha256("tidepool:group-reannounce:v1"
 "\n" groupActorID "\n" innerActivityID)>`. Only the insert that creates the
 stored row enqueues, so a replayed or retried delivery is announced once. A
@@ -1729,12 +1745,14 @@ The activity is embedded as the author sent it, under the re-announce id
 with the author's DID as inner author and the post's at-uri as
 `object_at_uri`; nothing is fetched, translated or minted. The `Announce`
 of the `Create` is the subject's outbox item. A post Coves never accepts
-is never announced, and nothing is sent to the author's instance.
+is never announced. The author's instance is sent no `Announce` of its own
+post, accepted or not (see "Re-announced remote votes").
 
 The author's `Delete` applies the fan-out's author-delete transition in the
 transaction that deletes the record: the `Delete` is stored, and a post
 peers were sent (state `announced` or `held`) gets one
-`Announce{<stored Delete>}` to every follower inbox and becomes `deleted`;
+`Announce{<stored Delete>}` to every follower inbox except those on the
+author's host (see "Re-announced remote votes") and becomes `deleted`;
 a post never accepted becomes `deleted` and nothing is announced. Coves's
 acceptance delete, consumed before or after, holds an announced post or is
 a no-op on a deleted one, and a later acceptance create of a deleted post

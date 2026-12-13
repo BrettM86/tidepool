@@ -17,8 +17,11 @@ import (
 
 // reannounceDirectTx stores an admitted direct activity (event.Payload, the
 // verbatim signed request body that directBodyRefusal passed) and has the
-// Group announce it to every accepted follower inbox, the sender's instance
-// included (docs/PROTOCOL.md "Re-announced remote votes"). It runs in tx, the aggregator's transaction that counted
+// Group announce it to every accepted follower inbox except those on the
+// host of the activity's id (fanout.ReannounceInboxes; docs/PROTOCOL.md
+// "Re-announced remote votes"): the sender's instance already holds what it
+// sent. When that leaves no inbox the activity is still stored and applied,
+// and no outbound activity or delivery is written. It runs in tx, the aggregator's transaction that counted
 // the vote or retracted it, or the commit of a direct comment's record, so
 // the count or record, the stored row and the enqueue commit or roll back
 // together. A remote author's Delete of a post they wrote in the Group
@@ -84,6 +87,7 @@ func (h *Handler) reannounceDirectTx(ctx context.Context, tx *sql.Tx, groupDID, 
 	if err != nil {
 		return fmt.Errorf("ingest: followers of %s: %w", groupDID, err)
 	}
+	inboxes = fanout.ReannounceInboxes(activity.ID, inboxes)
 	if err := h.groupDeliveries.EnqueueGroupAnnounce(ctx, tx, groupDID, groupActorID, voterDID,
 		&outbound.TranslatedActivity{
 			ActivityID:  announceID,
@@ -94,7 +98,7 @@ func (h *Handler) reannounceDirectTx(ctx context.Context, tx *sql.Tx, groupDID, 
 		}, inboxes); err != nil {
 		return bodyRejectedByStore(fmt.Errorf("ingest: enqueue Announce of %s: %w", activity.ID, err))
 	}
-	if !federates {
+	if !federates && len(inboxes) > 0 {
 		h.logger.Info("vote Undo retracted while the Group does not federate: its Announce is owed until it does",
 			"activity", activity.ID, "group", groupDID)
 	}

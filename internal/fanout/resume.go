@@ -683,6 +683,8 @@ func (s *Service) reannounceStoredTx(ctx context.Context, tx *sql.Tx, group *sto
 	if err != nil {
 		return false, err
 	}
+	// The author's own host is sent nothing (ReannounceInboxes).
+	inboxes = ReannounceInboxes(stored.ActivityID, inboxes)
 	if err := s.enqueuer.EnqueueGroupAnnounce(ctx, tx, group.DID, group.ActorID, next.AuthorDID,
 		&outbound.TranslatedActivity{
 			ActivityID:  announceID,

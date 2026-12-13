@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	stderrors "errors"
 	"fmt"
+	"net/url"
+	"strings"
 
 	"github.com/lib/pq"
 
@@ -284,10 +286,17 @@ func LockGroupSubjectsAnnouncesTx(ctx context.Context, tx *sql.Tx, subjects []Gr
 // of groupDID's Announces of subjectURI's Create or Update that were never
 // attempted, so no worker claims one before the caller commits (a Group that
 // stopped federating in the caller's transaction has it cancelled at claim,
-// unsent). It reports whether some peer may hold the announce: a delivery
+// unsent). It reports whether some peer may hold the subject: a delivery
 // was delivered, or was attempted in any state (a send whose answer was
 // lost, a retry backing off, a claim in flight, a delivery poisoned or
-// cancelled after an attempt).
+// cancelled after an attempt), or groupDID stored a remote author's Create
+// or Update of the subject (stored_inbound_activities) and an accepted
+// follower inbox of groupDID is on that activity's host (the host of its
+// id; lowercased hostname, port ignored, as ap.HostKey compares). That
+// author's server holds what it authored and is sent no Announce of it
+// (fanout.ReannounceInboxes), so it has no delivery row. A remote author
+// whose host does not follow the Group counts for nothing: the Group
+// delivers nothing to it.
 func LockSubjectAnnouncesTx(ctx context.Context, tx *sql.Tx, groupDID, subjectURI string) (mayHaveReachedPeers bool, err error) {
 	if tx == nil {
 		return false, errors.NewValidationError("tx", "must not be nil")
@@ -318,13 +327,46 @@ func LockSubjectAnnouncesTx(ctx context.Context, tx *sql.Tx, groupDID, subjectUR
 	if err := rows.Close(); err != nil {
 		return false, fmt.Errorf("lock unsent announces of %q in %q: %w", subjectURI, groupDID, err)
 	}
+	var storedActivityIDs, followerInboxes []string
 	if err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM outbound_deliveries d
 			WHERE d.activity_id IN (`+announces+`)
-			  AND (d.state = 'delivered' OR d.attempts > 0))`,
-		groupDID, subjectURI).Scan(&mayHaveReachedPeers); err != nil {
-		return false, fmt.Errorf("read whether the announce of %q in %q reached peers: %w", subjectURI, groupDID, err)
+			  AND (d.state = 'delivered' OR d.attempts > 0)),
+		ARRAY(
+			SELECT i.activity_id FROM stored_inbound_activities i
+			WHERE i.group_did = $1 AND i.subject_uri = $2
+			  AND i.activity_type IN ('Create', 'Update')),
+		ARRAY(
+			SELECT DISTINCT f.follower_inbox FROM group_followers f
+			WHERE f.group_did = $1 AND f.state = $3 AND f.subscription_state <> $4)`,
+		groupDID, subjectURI, GroupFollowerAccepted, SubscriptionRemoving).
+		Scan(&mayHaveReachedPeers, pq.Array(&storedActivityIDs), pq.Array(&followerInboxes)); err != nil {
+		return false, fmt.Errorf("read whether peers may hold %q in %q: %w", subjectURI, groupDID, err)
 	}
-	return mayHaveReachedPeers, nil
+	if mayHaveReachedPeers || len(storedActivityIDs) == 0 {
+		return mayHaveReachedPeers, nil
+	}
+	followerHosts := make(map[string]bool, len(followerInboxes))
+	for _, inbox := range followerInboxes {
+		if host := lowercaseHostname(inbox); host != "" {
+			followerHosts[host] = true
+		}
+	}
+	for _, activityID := range storedActivityIDs {
+		if followerHosts[lowercaseHostname(activityID)] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// lowercaseHostname is iri's hostname in lower case with any port dropped,
+// or "" when iri has none.
+func lowercaseHostname(iri string) string {
+	parsed, err := url.Parse(iri)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(parsed.Hostname())
 }

@@ -300,11 +300,12 @@ func TestDirectCommentEditWhileTheRestoreUndoIsOwedIsSentAfterIt(t *testing.T) {
 		drainDeliveries(t, ctx, s.worker)
 	}
 	assert.Empty(t, unsentTransitionOf(t, h.db, s.commentURI), "the owed Update is sent")
-	for host := range s.inboxes {
-		_, bodies := s.receivedSince(host)
-		assert.Equal(t, []string{"Delete", "Undo", "Update"}, innerTypesOf(bodies),
-			"%s receives the Undo, then bob's Update", host)
-	}
+	_, ownHostBodies := s.receivedSince("lemmy.test")
+	assert.Equal(t, []string{"Delete", "Undo"}, innerTypesOf(ownHostBodies),
+		"lemmy.test, bob's own host, receives the Undo and no Announce of bob's Update")
+	_, otherHostBodies := s.receivedSince("lemmy2.test")
+	assert.Equal(t, []string{"Delete", "Undo", "Update"}, innerTypesOf(otherHostBodies),
+		"lemmy2.test receives the Undo, then bob's Update")
 }
 
 // innerTypesOf lists each delivered Announce's inner activity type.

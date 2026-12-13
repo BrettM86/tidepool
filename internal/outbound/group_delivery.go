@@ -70,7 +70,8 @@ func (e *Enqueuer) EnqueueGroupPayload(ctx context.Context, tx *sql.Tx, groupDID
 // distinct inbox, ordered and kill-switched as EnqueueGroupDelivery's are.
 // An empty innerAuthorDID records no inner author: the wrapped actor has no
 // DID (a remote voter without a Tidepool repo), so no per-author check
-// applies to it. No inboxes (a Group nobody follows) writes nothing.
+// applies to it. No inboxes (a Group nobody follows, or one followed only
+// from the host of the remote activity it re-announces) writes nothing.
 func (e *Enqueuer) EnqueueGroupAnnounce(ctx context.Context, tx *sql.Tx, groupDID, groupActorID, innerAuthorDID string,
 	activity *TranslatedActivity, inboxes []string) error {
 	if tx == nil {

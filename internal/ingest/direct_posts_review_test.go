@@ -73,8 +73,8 @@ func TestDirectPostRevertEditIsAnnouncedAsTheRevert(t *testing.T) {
 	require.Len(t, added, 1, "the acceptance of the revert enqueues exactly one activity")
 	assert.Equal(t, "Announce", added[0].Kind)
 	assert.Equal(t, revert, added[0].Payload["object"], "the Announce embeds the revert as bob sent it")
-	assert.Equal(t, []string{"https://lemmy.test/inbox", "https://lemmy2.test/inbox"},
-		deliveryInboxesOf(t, h.db, added[0].ActivityID))
+	assert.Equal(t, []string{"https://lemmy2.test/inbox"}, deliveryInboxesOf(t, h.db, added[0].ActivityID),
+		"queued to the follower host that is not the sender's own")
 	assert.Equal(t, cidA, lastAnnouncedCIDOf(t, h.db, postURI), "peers were last sent A")
 
 	before = outboundActivities(t, h.db)
@@ -225,7 +225,7 @@ func (e *recordingEmitter) EmitBridgedStats(_ context.Context, mapping *store.AP
 
 // I6: alice's direct Like of bob's accepted remote post, by its Page id, is
 // counted on the post's at-uri and re-announced by the Group to every
-// follower; the stats refresher never stamps the remote post (Coves polls
+// follower host but alice's own; the stats refresher never stamps the remote post (Coves polls
 // its counts, and Tidepool holds no key to repin its acceptance).
 func TestDirectLikeOfAnAcceptedRemotePostIsCountedAndAnnounced(t *testing.T) {
 	w := newDirectPostWorld(t)
@@ -245,8 +245,8 @@ func TestDirectLikeOfAnAcceptedRemotePostIsCountedAndAnnounced(t *testing.T) {
 	require.Len(t, added, 1, "the Like is re-announced once")
 	assert.Equal(t, "Announce", added[0].Kind)
 	assert.Equal(t, like, added[0].Payload["object"], "the Announce embeds alice's Like as she sent it")
-	assert.Equal(t, []string{"https://lemmy.test/inbox", "https://lemmy2.test/inbox"},
-		deliveryInboxesOf(t, h.db, added[0].ActivityID))
+	assert.Equal(t, []string{"https://lemmy2.test/inbox"}, deliveryInboxesOf(t, h.db, added[0].ActivityID),
+		"queued to the follower host that is not the sender's own")
 
 	emitter := &recordingEmitter{}
 	refresher, err := votes.NewRefresher(h.db, h.objects, emitter, time.Hour, 10, slog.New(slog.NewTextHandler(io.Discard, nil)))

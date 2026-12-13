@@ -175,7 +175,8 @@ func TestOwedOptOutRetractionKeepsItsReasonAfterAConsentRestore(t *testing.T) {
 // retraction wired, as when the retraction failed and awaits its retry)
 // leaves bob's subjects announced with their records gone. His own Delete
 // of each is then applied, not refused: the subject moves to deleted and
-// the Group announces his Delete to each follower inbox.
+// the Group announces his Delete to the follower inbox that is not on his
+// own host.
 func TestAuthorDeleteAfterAnUnretractedScrubRetractsTheSubject(t *testing.T) {
 	s := newBobSubjects(t, false)
 	h := s.w.h
@@ -194,16 +195,16 @@ func TestAuthorDeleteAfterAnUnretractedScrubRetractsTheSubject(t *testing.T) {
 	assert.Equal(t, "deleted", postState, "bob's Delete retracts his post")
 	_, commentState = announceStateOf(t, h.db, s.commentURI)
 	assert.Equal(t, "deleted", commentState, "bob's Delete retracts his comment")
-	for _, host := range []string{"lemmy.test", "lemmy2.test"} {
-		verifyErrs, bodies := s.receivedSince(host)
-		embedded := []any{}
-		for _, body := range bodies {
-			embedded = append(embedded, body["object"])
-		}
-		assert.ElementsMatch(t, []any{jsonRoundTrip(t, postDelete), jsonRoundTrip(t, commentDelete)}, embedded,
-			"%s: the Group announces each of bob's Deletes as he sent it", host)
-		for i, verifyErr := range verifyErrs {
-			assert.NoError(t, verifyErr, "%s: delivery %d verifies against the Group's key", host, i)
-		}
+	_, ownHostBodies := s.receivedSince("lemmy.test")
+	assert.Empty(t, ownHostBodies, "lemmy.test, bob's own host, receives no Announce of his Deletes")
+	verifyErrs, bodies := s.receivedSince("lemmy2.test")
+	embedded := []any{}
+	for _, body := range bodies {
+		embedded = append(embedded, body["object"])
+	}
+	assert.ElementsMatch(t, []any{jsonRoundTrip(t, postDelete), jsonRoundTrip(t, commentDelete)}, embedded,
+		"lemmy2.test: the Group announces each of bob's Deletes as he sent it")
+	for i, verifyErr := range verifyErrs {
+		assert.NoError(t, verifyErr, "lemmy2.test: delivery %d verifies against the Group's key", i)
 	}
 }

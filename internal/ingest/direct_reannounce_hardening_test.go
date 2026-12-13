@@ -381,12 +381,14 @@ func TestHeldReannouncedLikeIsCancelledOnceWithdrawn(t *testing.T) {
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			w, aggregator := newReannounceWorld(t)
+			w.seedFollower(t, remoteDeleteGinaID)
 			h := w.h
 			ctx := context.Background()
 			withVoteRecords(t, h, aggregator)
 			labelsRig := newTakedownLabelCommitter(t, h)
 			lemmyInbox := w.serveVerifyingInbox(t)
 			lemmy2Inbox := w.serveVerifyingInboxAt(t, "lemmy2.test")
+			lemmy3Inbox := w.serveVerifyingInboxAt(t, "lemmy3.test")
 			worker := newReannounceWorker(t, w, nil)
 			erin := lemmyTestUser(h, directErinID, "erin")
 			erinDID := repoVoter(t, h, directErinID, "erin")
@@ -399,21 +401,24 @@ func TestHeldReannouncedLikeIsCancelledOnceWithdrawn(t *testing.T) {
 			labelsRig.commit(t, erinDID, materialize.LabelTakedown, false)
 			drainDeliveries(t, ctx, worker)
 			require.Equal(t, map[string]string{
-				"https://lemmy.test/inbox":  "held",
 				"https://lemmy2.test/inbox": "held",
-			}, deliveryStatesOnly(t, h.db, announces[0].ActivityID), "precondition: the Like's Announce is held")
+				"https://lemmy3.test/inbox": "held",
+			}, deliveryStatesOnly(t, h.db, announces[0].ActivityID),
+				"precondition: the Like's Announce, queued to both follower hosts that are not erin's own, is held")
 
 			row.withdraw(t, h, erin, like, row.undoID)
 			labelsRig.commit(t, erinDID, materialize.LabelTakedown, true)
 			drainDeliveries(t, ctx, worker)
 
 			assert.Equal(t, map[string]string{
-				"https://lemmy.test/inbox":  "cancelled",
 				"https://lemmy2.test/inbox": "cancelled",
-			}, deliveryStatesOnly(t, h.db, announces[0].ActivityID), "the withdrawn Like's Announce is cancelled")
+				"https://lemmy3.test/inbox": "cancelled",
+			}, deliveryStatesOnly(t, h.db, announces[0].ActivityID),
+				"the withdrawn Like's Announce is cancelled at both hosts, and has no delivery to erin's own")
 			_, lemmyBodies := lemmyInbox.received()
 			_, lemmy2Bodies := lemmy2Inbox.received()
-			for _, body := range append(lemmyBodies, lemmy2Bodies...) {
+			_, lemmy3Bodies := lemmy3Inbox.received()
+			for _, body := range append(append(lemmyBodies, lemmy2Bodies...), lemmy3Bodies...) {
 				object, _ := body["object"].(map[string]any)
 				assert.NotEqual(t, row.likeID, object["id"], "no inbox receives the Like's Announce")
 			}
@@ -431,11 +436,14 @@ func TestDirectUndoCancelsHeldReannouncesFromTheHeldRows(t *testing.T) {
 	likeB := "https://lemmy.test/activities/like/0d1e0000-0000-4000-8000-000000016102"
 	undoB := "https://lemmy.test/activities/undo/0d1e0000-0000-4000-8000-000000016103"
 	w, _ := newReannounceWorld(t)
+	w.seedFollower(t, remoteDeleteGinaID)
 	h := w.h
 	ctx := context.Background()
 	erin := lemmyTestUser(h, directErinID, "erin")
 	erinDID := repoVoter(t, h, directErinID, "erin")
-	cancelled := map[string]string{"https://lemmy.test/inbox": "cancelled", "https://lemmy2.test/inbox": "cancelled"}
+	// erin is on lemmy.test, so her votes are announced to lemmy2.test and
+	// lemmy3.test, never to lemmy.test.
+	cancelled := map[string]string{"https://lemmy2.test/inbox": "cancelled", "https://lemmy3.test/inbox": "cancelled"}
 	// hold puts the Announce's deliveries on hold under erin's account
 	// pause, as the worker does while a takedown stands.
 	hold := func(innerID string) string {
@@ -484,6 +492,7 @@ func TestRedriveOfReannouncedRemoteVotes(t *testing.T) {
 	}
 	setup := func(t *testing.T, withLikeB, bareUndo bool) (*harness, map[string]string) {
 		w, _ := newReannounceWorld(t)
+		w.seedFollower(t, remoteDeleteGinaID)
 		h := w.h
 		bob := lemmyTestUser(h, groupFollowBobID, "bob")
 		like := lemmy019Vote(likeA, "Like", groupFollowBobID, directPostObjectID, groupFollowActorID)
@@ -509,6 +518,11 @@ func TestRedriveOfReannouncedRemoteVotes(t *testing.T) {
 			require.Len(t, announces, 1)
 			ids[inner] = announces[0].ActivityID
 		}
+		for inner, activityID := range ids {
+			require.ElementsMatch(t, []string{"https://lemmy2.test/inbox", "https://lemmy3.test/inbox"},
+				deliveryInboxesOf(t, h.db, activityID),
+				"setup: the Announce of %s is queued to both follower hosts that are not bob's own, and not to lemmy.test", inner)
+		}
 		return h, ids
 	}
 	ctx := context.Background()
@@ -519,7 +533,7 @@ func TestRedriveOfReannouncedRemoteVotes(t *testing.T) {
 		redriven, superseded, err := store.NewOutboundDeliveries(h.db).RedrivePoisoned(ctx, ids[undoA], "")
 		require.NoError(t, err)
 		assert.Equal(t, int64(0), redriven, "the stale Undo is not redriven")
-		assert.Equal(t, int64(2), superseded, "both deliveries count as superseded")
+		assert.Equal(t, int64(2), superseded, "both deliveries, to the hosts that are not bob's own, count as superseded")
 	})
 	t.Run("Undo whose replacement vote never reaches the inbox", func(t *testing.T) {
 		h, ids := setup(t, true, false)
@@ -535,7 +549,7 @@ func TestRedriveOfReannouncedRemoteVotes(t *testing.T) {
 		poison(t, h, ids[undoA])
 		redriven, superseded, err := store.NewOutboundDeliveries(h.db).RedrivePoisoned(ctx, ids[undoA], "")
 		require.NoError(t, err)
-		assert.Equal(t, int64(2), redriven, "the Undo is redriven")
+		assert.Equal(t, int64(2), redriven, "the Undo is redriven to both hosts")
 		assert.Equal(t, int64(0), superseded)
 	})
 	t.Run("bare-id Undo superseded after its vote row is pruned", func(t *testing.T) {

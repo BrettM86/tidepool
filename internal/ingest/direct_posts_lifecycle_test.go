@@ -218,8 +218,8 @@ func TestDirectPostDeleteAfterAnUnacceptedEditIsAnnounced(t *testing.T) {
 	require.Len(t, added, 1, "exactly one activity is enqueued: the Announce of bob's Delete")
 	assert.Equal(t, "Announce", added[0].Kind)
 	assert.Equal(t, bobPageDelete(), added[0].Payload["object"], "the Announce embeds bob's Delete as he sent it")
-	assert.Equal(t, []string{"https://lemmy.test/inbox", "https://lemmy2.test/inbox"},
-		deliveryInboxesOf(t, h.db, added[0].ActivityID))
+	assert.Equal(t, []string{"https://lemmy2.test/inbox"}, deliveryInboxesOf(t, h.db, added[0].ActivityID),
+		"queued to the follower host that is not bob's own")
 	assert.Equal(t, sql.NullString{String: "deleted", Valid: true}, postAnnounceStateOf(t, h.db, postURI).State)
 }
 
@@ -293,9 +293,10 @@ func TestDirectPostEditRefusedUnlessAccepted(t *testing.T) {
 
 // B7 (DoD 5 + DoD 6): bob's accepted and announced post meets both bob's
 // Delete and Coves's acceptance delete, in either order: his record is gone
-// and each follower instance's shared inbox receives exactly one more
-// activity after the Create's Announce, the Group's Announce of bob's Delete
-// as he sent it. Bob's Undo of that Delete is then refused
+// and the shared inbox of the follower instance that is not bob's own
+// receives exactly one more activity after the Create's Announce, the
+// Group's Announce of bob's Delete as he sent it; bob's own instance,
+// lemmy.test, receives nothing. Bob's Undo of that Delete is then refused
 // undo_delete_unsupported and changes nothing.
 func TestDirectPostDeleteReachesEachFollowerOnce(t *testing.T) {
 	authorDelete := func(t *testing.T, w *groupFollowWorld, bob *remoteActor, _ string, _ string) {
@@ -325,12 +326,7 @@ func TestDirectPostDeleteReachesEachFollowerOnce(t *testing.T) {
 			worker := newReannounceWorker(t, w, nil)
 			bob, bobDID, postURI, cid, _ := acceptedBobPost(t, w)
 			drainDeliveries(t, ctx, worker)
-			received := map[string]int{}
-			for host, inbox := range inboxes {
-				assertOneAnnounceOf(t, inbox, host, directBobPageCreateID)
-				_, bodies := inbox.received()
-				received[host] = len(bodies)
-			}
+			assertOneAnnounceOf(t, inboxes["lemmy2.test"], "lemmy2.test", directBobPageCreateID)
 
 			for _, apply := range row.events {
 				apply(t, w, bob, postURI, cid)
@@ -339,16 +335,14 @@ func TestDirectPostDeleteReachesEachFollowerOnce(t *testing.T) {
 
 			assert.Empty(t, postRecordsOf(t, h, bobDID), "bob's post is gone from his repo")
 			assert.Equal(t, sql.NullString{String: "deleted", Valid: true}, postAnnounceStateOf(t, h.db, postURI).State)
-			for host, inbox := range inboxes {
-				verifyErrs, bodies := inbox.received()
-				if !assert.Len(t, bodies, received[host]+1, "%s receives exactly one more activity", host) {
-					continue
-				}
-				last := bodies[len(bodies)-1]
-				assert.NoError(t, verifyErrs[len(verifyErrs)-1], "%s: the Announce verifies against the Group's key", host)
-				assert.Equal(t, "Announce", last["type"], host)
-				assert.Equal(t, "https://coves.test/ap/actor/did:plc:gfollowtech00000000000001", last["actor"], host)
-				assert.Equal(t, bobPageDelete(), last["object"], "%s: the Announce embeds bob's Delete as he sent it", host)
+			assertNothingReceived(t, inboxes["lemmy.test"], "lemmy.test, bob's own host")
+			verifyErrs, bodies := inboxes["lemmy2.test"].received()
+			if assert.Len(t, bodies, 2, "lemmy2.test receives exactly one more activity after the Create's Announce") {
+				last := bodies[1]
+				assert.NoError(t, verifyErrs[1], "the Announce verifies against the Group's key")
+				assert.Equal(t, "Announce", last["type"])
+				assert.Equal(t, "https://coves.test/ap/actor/did:plc:gfollowtech00000000000001", last["actor"])
+				assert.Equal(t, bobPageDelete(), last["object"], "the Announce embeds bob's Delete as he sent it")
 			}
 
 			outboundBefore := outboundActivities(t, h.db)
@@ -450,6 +444,6 @@ func TestDirectPostDeleteIsOneTransactionWithItsAnnounce(t *testing.T) {
 	require.Len(t, added, 1, "exactly one activity: the Announce of bob's Delete")
 	assert.Equal(t, "Announce", added[0].Kind)
 	assert.Equal(t, bobPageDelete(), added[0].Payload["object"], "the Announce embeds bob's Delete as he sent it")
-	assert.Equal(t, []string{"https://lemmy.test/inbox", "https://lemmy2.test/inbox"},
-		deliveryInboxesOf(t, h.db, added[0].ActivityID))
+	assert.Equal(t, []string{"https://lemmy2.test/inbox"}, deliveryInboxesOf(t, h.db, added[0].ActivityID),
+		"queued to the follower host that is not bob's own")
 }

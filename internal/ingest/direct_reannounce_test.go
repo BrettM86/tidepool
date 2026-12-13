@@ -79,6 +79,13 @@ func assertOneAnnounceOf(t *testing.T, inbox *verifyingInbox, name, innerID stri
 	assert.Equal(t, innerID, object["id"], "%s: the Announce carries the remote activity", name)
 }
 
+// assertNothingReceived asserts the inbox received no POST at all.
+func assertNothingReceived(t *testing.T, inbox *verifyingInbox, name string) {
+	t.Helper()
+	_, bodies := inbox.received()
+	assert.Empty(t, bodies, "%s receives nothing", name)
+}
+
 // reannounceRow is a Group Announce row with its delivery inboxes.
 type reannounceRow struct {
 	ActivityID     string
@@ -211,7 +218,8 @@ func jsonRoundTrip(t *testing.T, activity map[string]any) map[string]any {
 
 // B1 (acceptance): a repo-less Lemmy user's direct vote on the Group's
 // announced post is stored verbatim and re-announced by the Group to every
-// follower instance, the sender's included.
+// follower instance but the sender's own (lemmy.test), which receives
+// nothing.
 func TestDirectVoteFromRepolessVoterIsStoredAndReannounced(t *testing.T) {
 	rows := []struct {
 		name, voterID, voterName, activityID, wantType string
@@ -262,11 +270,11 @@ func TestDirectVoteFromRepolessVoterIsStoredAndReannounced(t *testing.T) {
 			assert.False(t, announces[0].InnerAuthorDID.Valid, "a repo-less voter has no inner author DID")
 			assert.Equal(t, wantObject, announces[0].Payload["object"],
 				"the Announce embeds the activity as received, extension property included")
-			assert.Equal(t, []string{"https://lemmy.test/inbox", "https://lemmy2.test/inbox"}, announces[0].Inboxes,
-				"one delivery per follower instance, the sender's included")
+			assert.Equal(t, []string{"https://lemmy2.test/inbox"}, announces[0].Inboxes,
+				"one delivery per follower instance other than the sender's")
 
 			drainDeliveries(t, ctx, worker)
-			assertOneAnnounceOf(t, lemmyInbox, "https://lemmy.test/inbox", row.activityID)
+			assertNothingReceived(t, lemmyInbox, "https://lemmy.test/inbox, the sender's own host")
 			assertOneAnnounceOf(t, lemmy2Inbox, "https://lemmy2.test/inbox", row.activityID)
 
 			stored := storedInboundOf(t, h.db, row.activityID)
@@ -282,7 +290,8 @@ func TestDirectVoteFromRepolessVoterIsStoredAndReannounced(t *testing.T) {
 }
 
 // B2: a voter with a Tidepool repo is the Announce's inner author, and the
-// worker delivers it to both instances (no persona is required).
+// worker delivers it to the other follower instance (no persona is
+// required); the voter's own instance, lemmy.test, has no delivery.
 func TestDirectVoteFromRepoVoterIsReannounced(t *testing.T) {
 	w, aggregator := newReannounceWorld(t)
 	h := w.h
@@ -306,16 +315,16 @@ func TestDirectVoteFromRepoVoterIsReannounced(t *testing.T) {
 		"the repo voter is the inner author")
 
 	drainDeliveries(t, ctx, worker)
-	assertOneAnnounceOf(t, lemmyInbox, "https://lemmy.test/inbox", likeID)
+	assertNothingReceived(t, lemmyInbox, "https://lemmy.test/inbox, the voter's own host")
 	assertOneAnnounceOf(t, lemmy2Inbox, "https://lemmy2.test/inbox", likeID)
 	assert.Equal(t, map[string][2]string{
-		"https://lemmy.test/inbox":  {"delivered", ""},
 		"https://lemmy2.test/inbox": {"delivered", ""},
 	}, announceDeliveryStates(t, h.db, announces[0].ActivityID))
 }
 
 // B3: the per-actor kill switch on the repo voter's DID parks the Announce of
-// their vote: the deliveries stay pending and nothing is sent.
+// their vote: its delivery (to the follower instance that is not the
+// voter's own) stays pending and nothing is sent.
 func TestDirectVoteReannounceParkedByVoterKillSwitch(t *testing.T) {
 	w, aggregator := newReannounceWorld(t)
 	h := w.h
@@ -339,7 +348,6 @@ func TestDirectVoteReannounceParkedByVoterKillSwitch(t *testing.T) {
 
 	drainDeliveries(t, ctx, worker)
 	assert.Equal(t, map[string][2]string{
-		"https://lemmy.test/inbox":  {"pending", "switch_parked"},
 		"https://lemmy2.test/inbox": {"pending", "switch_parked"},
 	}, announceDeliveryStates(t, h.db, announces[0].ActivityID))
 	_, lemmyBodies := lemmyInbox.received()
@@ -454,7 +462,8 @@ func TestDirectVoteUndoIsStoredAndReannounced(t *testing.T) {
 			assert.False(t, announces[0].InnerAuthorDID.Valid, "a repo-less voter has no inner author DID")
 			assert.Equal(t, jsonRoundTrip(t, undo), announces[0].Payload["object"],
 				"the Announce embeds the Undo unchanged")
-			assert.Equal(t, []string{"https://lemmy.test/inbox", "https://lemmy2.test/inbox"}, announces[0].Inboxes)
+			assert.Equal(t, []string{"https://lemmy2.test/inbox"}, announces[0].Inboxes,
+				"queued to the follower instance that is not the voter's own")
 
 			stored := storedInboundOf(t, h.db, row.undoID)
 			require.Len(t, stored, 1, "the Undo is stored once")
@@ -543,7 +552,7 @@ func TestDirectVoteReannounceFollowsBridgedVoterConsent(t *testing.T) {
 		name string
 		// withdraw changes the voter's consent before the worker claims.
 		withdraw func(t *testing.T, h *harness, voterDID string)
-		// undoDelivered asserts the Undo's Announce reached both inboxes.
+		// undoDelivered asserts the Undo's Announce reached lemmy2.test.
 		undoDelivered  bool
 		likeID, undoID string
 	}{
@@ -598,7 +607,6 @@ func TestDirectVoteReannounceFollowsBridgedVoterConsent(t *testing.T) {
 			drainDeliveries(t, ctx, worker)
 
 			assert.Equal(t, map[string]string{
-				"https://lemmy.test/inbox":  "cancelled",
 				"https://lemmy2.test/inbox": "cancelled",
 			}, deliveryStatesOnly(t, h.db, likeAnnounces[0].ActivityID), "the Like's Announce is cancelled")
 			_, lemmyBodies := lemmyInbox.received()
@@ -611,10 +619,9 @@ func TestDirectVoteReannounceFollowsBridgedVoterConsent(t *testing.T) {
 				return
 			}
 			assert.Equal(t, map[string]string{
-				"https://lemmy.test/inbox":  "delivered",
 				"https://lemmy2.test/inbox": "delivered",
 			}, deliveryStatesOnly(t, h.db, undoAnnounces[0].ActivityID), "the Undo's Announce is delivered")
-			assertOneAnnounceOf(t, lemmyInbox, "https://lemmy.test/inbox", undoID)
+			assertNothingReceived(t, lemmyInbox, "https://lemmy.test/inbox, the voter's own host")
 			assertOneAnnounceOf(t, lemmy2Inbox, "https://lemmy2.test/inbox", undoID)
 		})
 	}
@@ -622,7 +629,8 @@ func TestDirectVoteReannounceFollowsBridgedVoterConsent(t *testing.T) {
 
 // B5: a standing account `!takedown` on the repo voter's DID holds the
 // Announce of their Like at claim; the label's negation, or its exp lapsing
-// through the labels store's lapse check, releases it to both inboxes.
+// through the labels store's lapse check, releases it to the follower
+// instance that is not the voter's own.
 func TestDirectVoteReannounceHeldUnderVotersAccountTakedown(t *testing.T) {
 	rows := []struct {
 		name string
@@ -686,7 +694,6 @@ func TestDirectVoteReannounceHeldUnderVotersAccountTakedown(t *testing.T) {
 			drainDeliveries(t, ctx, worker)
 
 			assert.Equal(t, map[string]string{
-				"https://lemmy.test/inbox":  "held",
 				"https://lemmy2.test/inbox": "held",
 			}, deliveryStatesOnly(t, h.db, announces[0].ActivityID), "the Like's Announce is held under the takedown")
 			_, lemmyBodies := lemmyInbox.received()
@@ -698,10 +705,9 @@ func TestDirectVoteReannounceHeldUnderVotersAccountTakedown(t *testing.T) {
 			drainDeliveries(t, ctx, worker)
 
 			assert.Equal(t, map[string]string{
-				"https://lemmy.test/inbox":  "delivered",
 				"https://lemmy2.test/inbox": "delivered",
 			}, deliveryStatesOnly(t, h.db, announces[0].ActivityID), "the lift releases the Like's Announce")
-			assertOneAnnounceOf(t, lemmyInbox, "https://lemmy.test/inbox", likeID)
+			assertNothingReceived(t, lemmyInbox, "https://lemmy.test/inbox, the voter's own host")
 			assertOneAnnounceOf(t, lemmy2Inbox, "https://lemmy2.test/inbox", likeID)
 		})
 	}

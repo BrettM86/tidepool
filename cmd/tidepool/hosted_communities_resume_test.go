@@ -45,7 +45,7 @@ func TestStartHostedCommunities_ResumeReplaysOwedTransitions(t *testing.T) {
 
 	_, err = database.ExecContext(ctx, `
 		INSERT INTO group_followers (group_did, follower_actor_id, follower_inbox, state)
-		VALUES ($1, 'https://lemmy.test/u/frank', 'https://lemmy.test/inbox', 'accepted')`, hostedCommunityDID)
+		VALUES ($1, 'https://lemmy2.test/u/frank', 'https://lemmy2.test/inbox', 'accepted')`, hostedCommunityDID)
 	require.NoError(t, err)
 	_, err = database.ExecContext(ctx, `
 		INSERT INTO stored_inbound_activities (activity_id, group_did, actor_id, activity_type, body, subject_uri, received_at)
@@ -117,7 +117,7 @@ func TestStartHostedCommunities_RunRetriesOwedTransitions(t *testing.T) {
 
 	_, err = database.ExecContext(ctx, `
 		INSERT INTO group_followers (group_did, follower_actor_id, follower_inbox, state)
-		VALUES ($1, 'https://lemmy.test/u/frank', 'https://lemmy.test/inbox', 'accepted')`, hostedCommunityDID)
+		VALUES ($1, 'https://lemmy2.test/u/frank', 'https://lemmy2.test/inbox', 'accepted')`, hostedCommunityDID)
 	require.NoError(t, err)
 	_, err = database.ExecContext(ctx, `
 		INSERT INTO stored_inbound_activities (activity_id, group_did, actor_id, activity_type, body, subject_uri, received_at)

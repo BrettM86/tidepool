@@ -35,7 +35,8 @@ func freezeGroupFollowGroup(t *testing.T, w *groupFollowWorld) {
 
 // I1 (remote voter): the Group's re-announce of a remote voter's Undo,
 // cancelled at its claim because the Group froze, has no outbound_votes row
-// to mark owed; it still reaches each follower inbox once on unfreeze.
+// to mark owed; it still reaches the follower inbox that is not on the
+// voter's own host once on unfreeze.
 func TestDirectResumeRevivesAClaimCancelledRemoteVoteUndo(t *testing.T) {
 	w, aggregator := newReannounceWorld(t)
 	h := w.h
@@ -65,10 +66,9 @@ func TestDirectResumeRevivesAClaimCancelledRemoteVoteUndo(t *testing.T) {
 	resumeGroupFollowGroup(t, w, newPostFanout(t, w))
 	drainDeliveries(t, ctx, worker)
 
-	for name, inbox := range map[string]*verifyingInbox{"lemmy.test": lemmyInbox, "lemmy2.test": lemmy2Inbox} {
-		_, bodies := inbox.received()
-		assert.Equal(t, 1, announcesOfInner(bodies, undoID), "%s receives the Undo once", name)
-	}
+	assertNothingReceived(t, lemmyInbox, "lemmy.test, bob's own host")
+	_, lemmy2Bodies := lemmy2Inbox.received()
+	assert.Equal(t, 1, announcesOfInner(lemmy2Bodies, undoID), "lemmy2.test receives the Undo once")
 }
 
 // claimCancelledBobCommentUpdate announces bob's comment and his Update of

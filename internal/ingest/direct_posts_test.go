@@ -243,7 +243,8 @@ func TestDirectPostFromRemoteAuthorIsWrittenAndNotAnnounced(t *testing.T) {
 // B4 (DoD 2): once Coves's acceptance create of bob's post is consumed, the
 // Group announces bob's Create exactly as he sent it (extension property
 // included), with bob's DID as the inner author and the post as its object,
-// queued to each follower inbox; no record is fetched.
+// queued to each follower inbox but the one on bob's own host; no record is
+// fetched.
 func TestDirectPostAcceptanceAnnouncesTheStoredCreate(t *testing.T) {
 	w := newDirectPostWorld(t)
 	h := w.h
@@ -266,8 +267,8 @@ func TestDirectPostAcceptanceAnnouncesTheStoredCreate(t *testing.T) {
 		"the Announce's inner author is bob's DID")
 	assert.Equal(t, sql.NullString{String: postURI, Valid: true}, announce.ObjectATURI,
 		"the Announce's object is bob's post")
-	assert.Equal(t, []string{"https://lemmy.test/inbox", "https://lemmy2.test/inbox"},
-		deliveryInboxesOf(t, h.db, announce.ActivityID), "queued to every follower inbox")
+	assert.Equal(t, []string{"https://lemmy2.test/inbox"},
+		deliveryInboxesOf(t, h.db, announce.ActivityID), "queued to the follower inbox that is not on bob's own host")
 }
 
 // B5 (DoD 3): bob's Create{Page} with no acceptance is processed (his post

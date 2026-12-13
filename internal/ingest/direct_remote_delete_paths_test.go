@@ -144,7 +144,10 @@ func newBobSubjects(t *testing.T, withOtherGroup bool) *bobSubjects {
 	for host, inbox := range s.inboxes {
 		_, bodies := inbox.received()
 		want := 2 // bob's post Create and his comment Create
-		if host == "lemmy3.test" {
+		switch host {
+		case "lemmy.test":
+			want = 0 // bob's own host is sent no Announce of what he sent
+		case "lemmy3.test":
 			want = 1
 		}
 		require.Len(t, bodies, want, "setup: %s received bob's announced subjects", host)
@@ -343,8 +346,9 @@ func TestRemoteAuthorAccountDeleteWhileTheGroupDoesNotFederate(t *testing.T) {
 // object or an embedded Tombstone, addressed to the public collection only)
 // delivered to /ap/inbox or the bridge /inbox, and a Group-addressed Delete
 // delivered to the bridge /inbox, have the outcome of a Group-inbox
-// delivery: the subject is deleted and each follower inbox receives one
-// Group Announce embedding bob's Delete as he sent it. The same Delete then
+// delivery: the subject is deleted and the follower inbox that is not on
+// bob's own host receives one Group Announce embedding bob's Delete as he
+// sent it; bob's own host receives nothing. The same Delete then
 // delivered Group-addressed to /ap/inbox announces nothing more.
 func TestRemoteDeleteThroughASharedInboxReachesEachFollowerOnce(t *testing.T) {
 	const (
@@ -400,16 +404,16 @@ func TestRemoteDeleteThroughASharedInboxReachesEachFollowerOnce(t *testing.T) {
 				assert.Empty(t, postRecordsOf(t, h, s.bobDID), "bob's post is gone")
 			}
 			assertOneVerbatimAnnounce := func(when string) {
-				for _, host := range []string{"lemmy.test", "lemmy2.test"} {
-					verifyErrs, bodies := s.receivedSince(host)
-					if !assert.Len(t, bodies, 1, "%s: %s receives exactly one activity", when, host) {
-						continue
-					}
-					assert.NoError(t, verifyErrs[0], "%s: the Announce verifies against the Group's key", host)
-					assert.Equal(t, "Announce", bodies[0]["type"], host)
-					assert.Equal(t, "https://coves.test/ap/actor/did:plc:gfollowtech00000000000001", bodies[0]["actor"], host)
-					assert.Equal(t, jsonRoundTrip(t, del), bodies[0]["object"], "%s: the Announce embeds bob's Delete as he sent it", host)
+				_, ownHostBodies := s.receivedSince("lemmy.test")
+				assert.Empty(t, ownHostBodies, "%s: lemmy.test, bob's own host, receives nothing", when)
+				verifyErrs, bodies := s.receivedSince("lemmy2.test")
+				if !assert.Len(t, bodies, 1, "%s: lemmy2.test receives exactly one activity", when) {
+					return
 				}
+				assert.NoError(t, verifyErrs[0], "the Announce verifies against the Group's key")
+				assert.Equal(t, "Announce", bodies[0]["type"])
+				assert.Equal(t, "https://coves.test/ap/actor/did:plc:gfollowtech00000000000001", bodies[0]["actor"])
+				assert.Equal(t, jsonRoundTrip(t, del), bodies[0]["object"], "the Announce embeds bob's Delete as he sent it")
 			}
 			assertOneVerbatimAnnounce("after the shared-inbox Delete")
 
@@ -490,15 +494,20 @@ func setNativeFederation(w *groupFollowWorld, on bool) {
 // federation switch is off, of a post or by deleting the account, takes the
 // hosted-Group path all the same: the subject is deleted and its Delete
 // recorded owed (delete_owed), so once the switch is back on the retry
-// sends each follower the Group's Announce of it, once.
+// sends the Group's Announce of it once: bob's own Delete to the follower
+// host that is not his, the service Person's Delete to each follower.
 func TestRemoteDeleteWhileTheSwitchIsOffIsSentOnceItIsOn(t *testing.T) {
 	rows := []struct {
 		name string
 		// account deletes bob's account; otherwise his post.
 		account bool
+		// wantOnBobsHost is how many Announces of the post's Delete
+		// lemmy.test, bob's own host, receives: none of bob's own Delete,
+		// one of the service Person's.
+		wantOnBobsHost int
 	}{
-		{name: "post Delete to /ap/inbox"},
-		{name: "account Delete{Person}", account: true},
+		{name: "post Delete to /ap/inbox", wantOnBobsHost: 0},
+		{name: "account Delete{Person}", account: true, wantOnBobsHost: 1},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
@@ -529,7 +538,7 @@ func TestRemoteDeleteWhileTheSwitchIsOffIsSentOnceItIsOn(t *testing.T) {
 				drainDeliveries(t, ctx, s.worker)
 			}
 			assert.Empty(t, unsentTransitionOf(t, h.db, s.postURI), "the post's owed Delete is sent")
-			for _, host := range []string{"lemmy.test", "lemmy2.test"} {
+			for host, want := range map[string]int{"lemmy.test": row.wantOnBobsHost, "lemmy2.test": 1} {
 				_, bodies := s.receivedSince(host)
 				deletes := 0
 				for _, body := range bodies {
@@ -542,7 +551,7 @@ func TestRemoteDeleteWhileTheSwitchIsOffIsSentOnceItIsOn(t *testing.T) {
 						deletes++
 					}
 				}
-				assert.Equal(t, 1, deletes, "%s receives the Group's Announce of the post's Delete once", host)
+				assert.Equal(t, want, deletes, "%s: Group Announces of the post's Delete received", host)
 			}
 		})
 	}

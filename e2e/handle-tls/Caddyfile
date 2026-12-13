@@ -52,6 +52,19 @@ native-alice.pds.test {
 	}
 }
 
+# The same for hosted community accounts (<name>.coves-appview.test, the
+# third PDS_SERVICE_HANDLE_DOMAINS entry, which community.create provisions):
+# Tidepool verifies a community.profile record's hosting claim at
+# https://<handle>/.well-known/atproto-did when it mints a Group live. CoreDNS
+# answers *.coves-appview.test with this container's address
+# (tests/e2e/dns/test.zone); the apex is the site below.
+*.coves-appview.test {
+	tls internal
+	reverse_proxy relay:3001 {
+		import upstream_no_keepalive
+	}
+}
+
 # HTTPS for the Coves AppView's instance did:web host: Tidepool's label
 # consumer reads https://coves-appview.test/.well-known/did.json here.
 #

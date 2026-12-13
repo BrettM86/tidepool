@@ -1,6 +1,6 @@
 $ORIGIN test.
 $TTL 60
-@   IN SOA ns.test. hostmaster.test. 3 3600 600 86400 60
+@   IN SOA ns.test. hostmaster.test. 4 3600 600 86400 60
 @   IN NS  ns.test.
 
 ; Every account the e2e suite creates on the reference PDS (<name>.pds.test)
@@ -17,3 +17,10 @@ $TTL 60
 ; well-known. The wildcard does not cover coves-users.test itself, which is
 ; tidepool's compose alias and answered by Docker's embedded DNS.
 *.coves-users IN A 10.231.53.44
+
+; Hosted community accounts (<name>.coves-appview.test, the PDS's third
+; handle domain): Tidepool verifies a community.profile record's handle at
+; https://<handle>/.well-known/atproto-did through handle-tls's
+; *.coves-appview.test site before minting its Group. The apex is a compose
+; alias of handle-tls, which Docker's DNS answers.
+*.coves-appview IN A 10.231.53.44

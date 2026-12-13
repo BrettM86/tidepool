@@ -71,7 +71,14 @@ make e2e-down   # tear down (removes volumes)
 
 `make e2e-test` runs `go test -tags e2e,nodynamic -count=1 -parallel 8 -v
 -timeout 45m ./tests/e2e/...`. The relay redials the bridge with a growing
-backoff (2s, 4s, 6s...) after each restart, which lengthens a lane.
+backoff (2s, 4s, 6s...) after each restart, so scenarios restart Tidepool
+only when the restart is what they test.
+
+`make e2e` runs the same suite with `-json` instead of `-v` and writes the
+stream to `E2E_JSON` (default `.e2e-last-run.json`, gitignored): every
+test's log and its timing. `scripts/e2e-summary.sh` then prints build
+errors, the logs of failed and unfinished tests, skips, the package result
+and the 25 slowest tests. It needs `jq` on the host.
 
 ### Lane selection
 
@@ -435,6 +442,12 @@ and CoreDNS answers `*.pds` in the `.test` zone with handle-tls's fixed
 address 10.231.53.44 on `tidepool-e2e` (`tests/e2e/dns/test.zone`). The
 `_atproto` TXT lookup gets an answer with no TXT record, so the bridge falls
 back to the well-known. `native-alice.pds.test` keeps its compose alias.
+
+Hosted community accounts get `<name>.coves-appview.test` handles (the
+PDS's third handle domain). Tidepool verifies that handle the same way
+before it mints a Group from the community's profile record, so CoreDNS
+answers `*.coves-appview` too and handle-tls has a `*.coves-appview.test`
+site. The apex `coves-appview.test` stays a compose alias of handle-tls.
 
 #### PieFed pins and `na` cells
 
@@ -1406,7 +1419,12 @@ OAuth resolvers live behind that tag) and runs with
 `APPVIEW_PUBLIC_URL=http://127.0.0.1:8093`. In dev mode `/oauth/login`
 redirects any other Host to that one, and the loopback OAuth client's
 `redirect_uri` is built from it. The login limiter allows 10 requests a
-minute per client IP; each sign-in spends two or three.
+minute per client IP; each sign-in spends two or three. The AppView also
+limits every client IP to 100 requests a minute. It takes the client IP from
+`X-Real-IP`, which Caddy sets in production, so each sign-in and each
+scenario's harness sends its own address from 198.18.0.0/16
+(`tests/e2e/appview_client_address.go`) and parallel scenarios neither pace
+their sign-ins nor share one budget.
 
 ### Labels
 

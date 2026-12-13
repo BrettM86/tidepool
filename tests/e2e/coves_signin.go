@@ -176,9 +176,16 @@ func (s covesSignIn) newFlow() (*covesSignInFlow, error) {
 	return &covesSignInFlow{
 		appViewOrigin: strings.TrimRight(s.AppViewURL, "/"),
 		dialOverrides: s.DialOverrides,
-		appViewHTTP:   &http.Client{Transport: guarded, Timeout: covesSignInRequestTimeout, Jar: jar, CheckRedirect: noRedirects},
-		pdsHTTP:       &http.Client{Transport: guarded, Timeout: covesSignInRequestTimeout, CheckRedirect: noRedirects},
-		pdsCookies:    map[string]string{},
+		// Every sign-in has its own address, so the AppView's 10 login
+		// requests a minute per address never pace one (appview_client_address.go).
+		appViewHTTP: &http.Client{
+			Transport:     appViewClientAddressTransport{next: guarded, address: nextAppViewClientAddress()},
+			Timeout:       covesSignInRequestTimeout,
+			Jar:           jar,
+			CheckRedirect: noRedirects,
+		},
+		pdsHTTP:    &http.Client{Transport: guarded, Timeout: covesSignInRequestTimeout, CheckRedirect: noRedirects},
+		pdsCookies: map[string]string{},
 	}, nil
 }
 

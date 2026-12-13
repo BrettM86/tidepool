@@ -33,6 +33,8 @@ var makeChildEnvironmentStripped = []string{
 	"TIDEPOOL_E2E_PEER",
 	"AP_USER_E2E_HOST",
 	"BRIDGE_E2E_SCHEME",
+	// E2E_JSON is set below.
+	"E2E_JSON",
 	"MAKEFLAGS",
 	"MAKEOVERRIDES",
 	"GNUMAKEFLAGS",
@@ -127,6 +129,10 @@ func runMakeWithShims(t *testing.T, target string, makeArguments, extraEnvironme
 		}
 	}
 	environment = append(environment, "PATH="+shimDirectory+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// The shimmed `make e2e` still redirects go test into E2E_JSON, by default
+	// the .e2e-last-run.json a real `make e2e` running this suite is writing;
+	// a temp file keeps it from truncating that stream.
+	environment = append(environment, "E2E_JSON="+filepath.Join(t.TempDir(), "e2e.json"))
 	environment = append(environment, extraEnvironment...)
 
 	arguments := append([]string{"-C", repositoryRoot}, makeArguments...)

@@ -28,8 +28,11 @@ import (
 // community Groups"). Once a Coves user subscribes, the Group's followers
 // totalItems is Coves's non-zero subscriber count. The native account signs in to Coves and creates the
 // community through social.coves.community.create, so the AppView in the
-// stack is the only source of the community and its roster; Tidepool learns
-// both from the reconcile it runs at start.
+// stack is the only source of the community and its roster. This scenario
+// covers the reconcile Tidepool runs at start: once the consumer has minted
+// the Group from the community's profile record, the Group's rows are
+// deleted, so after the restart (the consumer's cursor is past that record)
+// only the start reconcile can mint it again.
 //
 // Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_UserAndCommunitySharingANameResolveFromLemmy(t *testing.T) {
@@ -38,11 +41,17 @@ func TestHostedCommunity_UserAndCommunitySharingANameResolveFromLemmy(t *testing
 	}
 	h := newHarness(t)
 	name := "tech" + h.suffix
+	db := openTidepoolDB(t)
 
 	hosted := h.createHostedCommunity(t, name, name,
 		"a Coves-hosted community sharing its name with a native user "+h.suffix)
+	h.awaitHostedGroupServed(t, hosted)
 
 	// ── Tidepool reconciles the hosted communities at start ───────────────
+	// hosted_community_roles and the other per-Group tables cascade.
+	if _, err := db.ExecContext(t.Context(), `DELETE FROM hosted_communities WHERE did = $1`, hosted.DID); err != nil {
+		t.Fatalf("delete the live-minted Group %s: %v", hosted.DID, err)
+	}
 	h.restartTidepool(t)
 	h.awaitHostedGroupServed(t, hosted)
 
@@ -93,20 +102,18 @@ func TestHostedCommunity_UserAndCommunitySharingANameResolveFromLemmy(t *testing
 // subscribed state; PieFed marks a follow joined as soon as it sends it, so
 // its lane reads PieFed's processed Accept instead (followHostedCommunity).
 // No native user shares the community's name.
-//
-// Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_PeerFollowIsAccepted(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
 	}
+	parallel(t)
 	h := newHarness(t)
 	name := "follow" + h.suffix
 
 	hosted := h.createHostedCommunity(t, "fown"+h.suffix, name,
 		"a Coves-hosted community a peer user follows "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	wantGroupActorID := laneBridgeScheme() + "://" + apUserHost() + "/ap/actor/" + hosted.DID
@@ -142,20 +149,18 @@ func TestHostedCommunity_PeerFollowIsAccepted(t *testing.T) {
 // author. Lemmy 0.19 reads the outbox when it first fetches the community;
 // PieFed reads it on its own fetch. Both happen after the first post is
 // announced.
-//
-// Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_PeerBackfillsAndReceivesNativePostLifecycle(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
 	}
+	parallel(t)
 	h := newHarness(t)
 	name := "life" + h.suffix
 
 	hosted := h.createHostedCommunity(t, "lown"+h.suffix, name,
 		"a Coves-hosted community whose native posts a peer receives "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	origin := laneBridgeScheme() + "://" + apUserHost()
@@ -216,20 +221,18 @@ func TestHostedCommunity_PeerBackfillsAndReceivesNativePostLifecycle(t *testing.
 // service Person @moderation, and the second removed by @moderation
 // (docs/PROTOCOL.md "Community removals in hosted Groups"). The acting actor is
 // read from the peer's own modlog as its admin.
-//
-// Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_PeerShowsWhoRemovedAndRestoredNativePosts(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
 	}
+	parallel(t)
 	h := newHarness(t)
 	name := "rmv" + h.suffix
 
 	hosted := h.createHostedCommunity(t, "rown"+h.suffix, name,
 		"a Coves-hosted community whose moderators remove native posts "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	origin := laneBridgeScheme() + "://" + apUserHost()
@@ -343,12 +346,11 @@ func awaitPeerPostRemovalBy(t *testing.T, reader lemmyPeer, postID int, removed 
 // owner's persona (the ban record's moderator) and the unban under the
 // service Person @moderation (docs/PROTOCOL.md "Community
 // removals in hosted Groups"). The ban state and the acting actor are read as the lane's admin.
-//
-// Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_PeerShowsWhoBannedAndUnbannedARemoteUser(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
 	}
+	parallel(t)
 	h := newHarness(t)
 	name := "ban" + h.suffix
 	db := openTidepoolDB(t)
@@ -356,8 +358,7 @@ func TestHostedCommunity_PeerShowsWhoBannedAndUnbannedARemoteUser(t *testing.T) 
 	hosted := h.createHostedCommunity(t, "bown"+h.suffix, name,
 		"a Coves-hosted community whose moderator bans and unbans a remote user "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	origin := laneBridgeScheme() + "://" + apUserHost()
@@ -470,20 +471,18 @@ func awaitPeerCommunityBanBy(t *testing.T, reader lemmyPeer, communityID, person
 // each of them, so the peer shows the first comment, the edit, the second
 // comment deleted, and the post's score up by the native upvote
 // (docs/PROTOCOL.md "Native comments and votes in hosted Groups").
-//
-// Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_PeerReceivesNativeCommentsAndVotes(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
 	}
+	parallel(t)
 	h := newHarness(t)
 	name := "talk" + h.suffix
 
 	hosted := h.createHostedCommunity(t, "town"+h.suffix, name,
 		"a Coves-hosted community whose native comments and votes a peer receives "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	origin := laneBridgeScheme() + "://" + apUserHost()
@@ -572,20 +571,18 @@ func TestHostedCommunity_PeerReceivesNativeCommentsAndVotes(t *testing.T) {
 // social.coves.bridge.getVoteAggregates for posts in communities it hosts
 // (HOSTED_COMMUNITY_VOTE_BRIDGE_HOST) (docs/PROTOCOL.md
 // "Direct deliveries to hosted Groups").
-//
-// Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_RepolessPeerVoteCountedByCoves(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
 	}
+	parallel(t)
 	h := newHarness(t)
 	name := "vote" + h.suffix
 
 	hosted := h.createHostedCommunity(t, "vown"+h.suffix, name,
 		"a Coves-hosted community whose post a repoless peer user upvotes "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	origin := laneBridgeScheme() + "://" + apUserHost()
@@ -644,20 +641,18 @@ func TestHostedCommunity_RepolessPeerVoteCountedByCoves(t *testing.T) {
 // to its followers, so the second instance's score for the post rises from
 // its baseline by exactly that vote (docs/PROTOCOL.md
 // "Re-announced remote votes").
-//
-// Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_RemoteVoteReachesSecondInstance(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
 	}
+	parallel(t)
 	h := newHarness(t)
 	name := "relay" + h.suffix
 
 	hosted := h.createHostedCommunity(t, "rown"+h.suffix, name,
 		"a Coves-hosted community whose post's remote vote reaches a second instance "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	origin := laneBridgeScheme() + "://" + apUserHost()
@@ -767,20 +762,18 @@ func (h *harness) awaitCovesPostUpvotes(t *testing.T, postURI string, want int) 
 // the second instance. A native Coves user then replies to the remote
 // comment, and the second instance threads the reply under the remote
 // comment it holds (docs/PROTOCOL.md "Remote comments in hosted Groups").
-//
-// Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_RemoteCommentReachesSecondInstance(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
 	}
+	parallel(t)
 	h := newHarness(t)
 	name := "rcmt" + h.suffix
 
 	hosted := h.createHostedCommunity(t, "rcwn"+h.suffix, name,
 		"a Coves-hosted community whose post's remote comment reaches a second instance "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	origin := laneBridgeScheme() + "://" + apUserHost()
@@ -1039,9 +1032,11 @@ type hostedCommunity struct {
 
 // createHostedCommunity creates the native account ownerLabel.coves-users.test,
 // signs it in to Coves and creates the public community name through
-// social.coves.community.create, then waits until the AppView serves it. The
-// caller restarts Tidepool when it needs the reconcile to mint the Group, and
-// then waits for the Group (awaitHostedGroupServed).
+// social.coves.community.create, then waits until the AppView serves it.
+// Tidepool mints the Group from the community's profile record as the
+// firehose delivers it; a scenario covering the start reconcile restarts
+// Tidepool instead. Either way the caller then waits for the Group
+// (awaitHostedGroupServed).
 func (h *harness) createHostedCommunity(t *testing.T, ownerLabel, name, description string) hostedCommunity {
 	t.Helper()
 	owner, password := newNativeSpaceAccount(t, h, ownerLabel)
@@ -1078,9 +1073,10 @@ func (h *harness) createHostedCommunity(t *testing.T, ownerLabel, name, descript
 }
 
 // awaitHostedGroupServed polls until Tidepool serves the hosted community's
-// Group with its owner's persona in the moderators collection. The start
-// reconcile runs in the background, so /healthz answering after a restart
-// does not mean it has minted the Group yet.
+// Group with its owner's persona in the moderators collection. The Group is
+// minted when the consumer applies the community's profile record, or by the
+// start reconcile, which runs in the background: /healthz answering after a
+// restart does not mean it has minted the Group yet.
 func (h *harness) awaitHostedGroupServed(t *testing.T, hosted hostedCommunity) {
 	t.Helper()
 	origin := laneBridgeScheme() + "://" + apUserHost()
@@ -1176,20 +1172,18 @@ func (h *harness) covesSubscriberCount(communityDID string) (int64, error) {
 // queue. The community's deletion is not driven here: Coves serves no
 // community delete (coves internal/api/routes/community.go:98, commented
 // out), and the integration tests cover Delete{Group}.
-//
-// Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_PeerReceivesProfileEdit(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
 	}
+	parallel(t)
 	h := newHarness(t)
 	name := "prof" + h.suffix
 
 	hosted := h.createHostedCommunity(t, "pown"+h.suffix, name,
 		"a Coves-hosted community whose description a peer follows "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	wantGroupActorID := laneBridgeScheme() + "://" + apUserHost() + "/ap/actor/" + hosted.DID
@@ -1277,12 +1271,11 @@ func peerCommunityDescription(reader lemmyPeer, communityID int) (string, error)
 // by the community's owner through Coves; their post is refused by Coves as
 // author-banned, never reaches the second instance, and Tidepool queues no
 // activity about it (docs/PROTOCOL.md "Remote posts in hosted Groups").
-//
-// Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_RemotePostReachesSecondInstanceAndCovesRejectsABannedAuthor(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
 	}
+	parallel(t)
 	h := newHarness(t)
 	name := "rpst" + h.suffix
 	db := openTidepoolDB(t)
@@ -1290,8 +1283,7 @@ func TestHostedCommunity_RemotePostReachesSecondInstanceAndCovesRejectsABannedAu
 	hosted := h.createHostedCommunity(t, "rpwn"+h.suffix, name,
 		"a Coves-hosted community whose remote posts reach a second instance "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	origin := laneBridgeScheme() + "://" + apUserHost()
@@ -1353,7 +1345,6 @@ func TestHostedCommunity_RemotePostReachesSecondInstanceAndCovesRejectsABannedAu
 
 	// ── (4) The banned user posts in the community ────────────────────────
 	rejectedTitle := "remote post by a banned author " + h.suffix
-	rejectedPostedAt := time.Now()
 	rejected := banned.CreatePost(t, firstCommunityID, rejectedTitle, "a remote post Coves refuses "+h.suffix)
 	t.Logf("first instance post %d by the banned user is %s", rejected.ID, rejected.APID)
 
@@ -1367,25 +1358,24 @@ func TestHostedCommunity_RemotePostReachesSecondInstanceAndCovesRejectsABannedAu
 	h.awaitCovesPostStatus(t, hosted.DID, rejectedURI, "rejected", "author-banned")
 
 	// ── (5) It never reaches the second instance ──────────────────────────
-	// The hold runs for the budget step 1's await had (eventTimeout from the
-	// post's creation), so an announce that went out would have arrived.
-	holdEnd := rejectedPostedAt.Add(eventTimeout)
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for time.Now().Before(holdEnd) {
-		_, found, err := secondReader.PostByTitle(secondCommunityID, rejectedTitle)
-		if err != nil {
-			t.Fatalf("read second instance community %d: %v", secondCommunityID, err)
-		}
-		if found {
-			t.Fatalf("the banned author's post %q (%s) reached the second instance %s after it was created",
-				rejectedTitle, rejectedURI, time.Since(rejectedPostedAt))
-		}
-		select {
-		case <-t.Context().Done():
-			t.Fatalf("holding for the second instance: %v", t.Context().Err())
-		case <-ticker.C:
-		}
+	// A control post by the unbanned poster, made after Coves decided on the
+	// banned one, goes the way an announce of the banned post would: Tidepool
+	// queues the Group's re-announce when it consumes Coves's acceptance, and
+	// delivers in order per Group and inbox. The read of the second instance
+	// after the control post arrived is a smoke check; the outbound queries
+	// below are the guarantee, since an announce of the banned post would
+	// have been queued before the control post was made.
+	controlTitle := "remote post after a banned author's " + h.suffix
+	control := poster.CreatePost(t, firstCommunityID, controlTitle, "a control post that reaches a second instance "+h.suffix)
+	t.Logf("first instance control post %d is %s", control.ID, control.APID)
+	h.awaitCovesCommunityFeedPost(t, hosted.DID, controlTitle)
+	secondReader.AwaitPostID(t, secondCommunityID, controlTitle)
+	_, found, err := secondReader.PostByTitle(secondCommunityID, rejectedTitle)
+	if err != nil {
+		t.Fatalf("read second instance community %d: %v", secondCommunityID, err)
+	}
+	if found {
+		t.Fatalf("the banned author's post %q (%s) reached the second instance", rejectedTitle, rejectedURI)
 	}
 
 	// Tidepool queued no activity about it, so none reached the first
@@ -1597,20 +1587,18 @@ func awaitAPObjectATURI(t *testing.T, db *sql.DB, apID string) string {
 //     total_subscriptions_count (app/activitypub/util.py:897-903); GET
 //     /api/alpha/community?id= reads it as counts.total_subscriptions_count
 //     (app/api/alpha/utils/community.py:139, app/api/alpha/views.py:644-649).
-//
-// Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_RepolessPeerFollowerCountedByCovesAndThePeer(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
 	}
+	parallel(t)
 	h := newHarness(t)
 	name := "subs" + h.suffix
 
 	hosted := h.createHostedCommunity(t, "sown"+h.suffix, name,
 		"a Coves-hosted community a repoless peer user follows and is counted in "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	wantGroupActorID := laneBridgeScheme() + "://" + apUserHost() + "/ap/actor/" + hosted.DID
@@ -1739,12 +1727,11 @@ func peerStoredSubscriberCount(reader lemmyPeer, communityID int) (string, error
 // Person, which a Delete the first instance sent the second directly would
 // not be; on PieFed, Tidepool's own delivery of the Announce{Delete} to
 // piefed2 is read from its database.
-//
-// Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_RemoteAccountDeletionRemovesPostFromSecondInstance(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
 	}
+	parallel(t)
 	h := newHarness(t)
 	name := "rdel" + h.suffix
 	db := openTidepoolDB(t)
@@ -1752,8 +1739,7 @@ func TestHostedCommunity_RemoteAccountDeletionRemovesPostFromSecondInstance(t *t
 	hosted := h.createHostedCommunity(t, "rdwn"+h.suffix, name,
 		"a Coves-hosted community whose remote author deletes their account "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	origin := laneBridgeScheme() + "://" + apUserHost()

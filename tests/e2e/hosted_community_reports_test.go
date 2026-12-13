@@ -22,20 +22,18 @@ import (
 // (social.coves.community.listReports) lists the post with the reason
 // other, and Coves's admin_reports row for the post names the reporter's
 // minted DID (docs/PROTOCOL.md "Remote reports in hosted Groups").
-//
-// Serial: it restarts the bridge, which every parallel scenario depends on.
 func TestHostedCommunity_LemmyReportReachesTheCovesReportQueue(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
 	}
+	parallel(t)
 	h := newHarness(t)
 	name := "rprt" + h.suffix
 
 	hosted := h.createHostedCommunity(t, "rpown"+h.suffix, name,
 		"a Coves-hosted community whose post a Lemmy user reports "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	origin := laneBridgeScheme() + "://" + apUserHost()

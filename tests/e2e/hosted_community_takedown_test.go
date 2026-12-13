@@ -17,7 +17,8 @@ import (
 // service Person @moderation (docs/PROTOCOL.md "Coves instance
 // takedowns"). Flags and the modlog are read as the lane's admin.
 //
-// Serial: it restarts the bridge, which every parallel scenario depends on.
+// Serial: it bans an account at instance level, and the parallel rules keep
+// account-wide actions serial.
 func TestHostedCommunity_PeerShowsInstanceRemovalAndAccountBanAsRemovals(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
@@ -29,8 +30,7 @@ func TestHostedCommunity_PeerShowsInstanceRemovalAndAccountBanAsRemovals(t *test
 	hosted := h.createHostedCommunity(t, "tkown"+h.suffix, name,
 		"a Coves-hosted community whose authors the instance admin takes down "+h.suffix)
 
-	// ── Tidepool reconciles the hosted communities at start ───────────────
-	h.restartTidepool(t)
+	// ── Tidepool mints the Group from the community's profile record ──────
 	h.awaitHostedGroupServed(t, hosted)
 
 	origin := laneBridgeScheme() + "://" + apUserHost()

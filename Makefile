@@ -172,10 +172,16 @@ else
 E2E_PEER_PORTS = lemmy 127.0.0.1:$(or $(LEMMY_E2E_PORT),8541) and lemmy2 127.0.0.1:$(or $(LEMMY2_E2E_PORT),8542) (via handle-tls)
 endif
 
-# The suite's go test timeout. The relay (indigo cmd/relay) redials the
-# bridge with a 2s, 4s, 6s... backoff after each restartTidepool, about 10s
-# per restart, so a full lane runs close to 30 minutes.
+# The suite's go test timeout. The lemmy019 lane's go test step took about 11
+# minutes on 2026-12-13; the rest is headroom for a loaded host and the slower
+# lanes. The relay (indigo cmd/relay) redials the bridge with a 2s, 4s, 6s...
+# backoff after each restartTidepool, about 10s per restart.
 E2E_TEST_TIMEOUT := 45m
+
+# Where `make e2e` writes the suite's `go test -json` stream: per-test timings
+# and every test's log. scripts/e2e-summary.sh prints the failures and the
+# slowest tests from it.
+E2E_JSON ?= .e2e-last-run.json
 
 e2e: ## Full e2e run: build + start the stack, run the suite, tear down (-v)
 	@echo "$(GREEN)Starting e2e stack (first run builds Lemmy from source — grab a coffee)...$(RESET)"
@@ -188,7 +194,9 @@ e2e: ## Full e2e run: build + start the stack, run the suite, tear down (-v)
 		exit $$up_status; \
 	fi; \
 	echo "$(GREEN)Stack healthy; running e2e suite...$(RESET)"; \
-	status=0; go test -tags e2e,nodynamic -count=1 -parallel 8 -timeout $(E2E_TEST_TIMEOUT) ./tests/e2e/... || status=$$?; \
+	status=0; go test -json -tags e2e,nodynamic -count=1 -parallel 8 -timeout $(E2E_TEST_TIMEOUT) ./tests/e2e/... > "$(E2E_JSON)" || status=$$?; \
+	./scripts/e2e-summary.sh "$(E2E_JSON)" || echo "$(RED)✗ e2e summary failed; read $(E2E_JSON)$(RESET)" >&2; \
+	echo "Full go test -json stream: $(E2E_JSON)"; \
 	echo "$(YELLOW)Tearing down e2e stack...$(RESET)"; \
 	down_status=0; $(E2E_COMPOSE) down -v --remove-orphans --timeout 1 || down_status=$$?; \
 	if [ $$down_status -ne 0 ]; then \

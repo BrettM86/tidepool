@@ -29,3 +29,6 @@ coverage.out
 .claude/*
 !.claude/commands/
 !.claude/settings.json
+
+# make e2e go test -json stream
+/.e2e-last-run.json

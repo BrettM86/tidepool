@@ -510,7 +510,10 @@ var parallelScenarios sync.WaitGroup
 // scenario works on its own communities,
 // users and posts, and its negative windows only look at those. It may post
 // as native-alice or act as the instance admin, but only on its own
-// community or post: anything account-wide stays serial.
+// community or post: anything account-wide stays serial. Its AppView calls go
+// through h.http or covesSignIn, which give it a client address of its own
+// (appview_client_address.go); a client of its own would share the host's
+// one AppView rate-limit budget with every scenario.
 func parallel(t *testing.T) {
 	t.Helper()
 	parallelScenarios.Add(1)
@@ -595,9 +598,27 @@ func newStackHarness(t *testing.T) *harness {
 func newBareHarness(t *testing.T) *harness {
 	t.Helper()
 	return &harness{
-		http:   laneHTTPClient(handleTLSRootCAs(t), 30*time.Second),
+		http:   withAppViewClientAddress(t, laneHTTPClient(handleTLSRootCAs(t), 30*time.Second)),
 		suffix: newSuffix(),
 	}
+}
+
+// withAppViewClientAddress returns a copy of client whose requests to the
+// stack's AppView (covesAppViewURL) carry an address of their own.
+func withAppViewClientAddress(t *testing.T, client *http.Client) *http.Client {
+	t.Helper()
+	origin, err := url.Parse(covesAppViewURL())
+	if err != nil {
+		t.Fatalf("covesAppViewURL %q: %v", covesAppViewURL(), err)
+	}
+	if !covesLoopbackHost(origin.Hostname()) || origin.Port() == "" {
+		// The transport matches the AppView by loopback host and port; any
+		// other URL would silently get no address of its own.
+		t.Fatalf("covesAppViewURL %q: want a loopback host with an explicit port", covesAppViewURL())
+	}
+	wrapped := *client
+	wrapped.Transport = appViewClientAddressTransport{next: client.Transport, origin: origin, address: nextAppViewClientAddress()}
+	return &wrapped
 }
 
 // uniqueName mints a peer-legal name ([a-z0-9_], at most the lane peer's

@@ -184,7 +184,11 @@ func TestFacetCapNeverExposesSpoilerText(t *testing.T) {
 					"source": map[string]any{"content": tc.body, "mediaType": "text/markdown"},
 				}), tc.platform)
 				require.NoError(t, err)
-				content, facets = draft.body, draft.facets
+				// The cap drop is logged once the comment's images are placed.
+				facets, _, err = m.placeCommentImages(context.Background(), tc.id, mediaTarget{},
+					draft.facets, draft.placements, draft.dropped)
+				require.NoError(t, err)
+				content = draft.body
 			} else {
 				doc := limitsPage(t, tc.body)
 				doc["id"] = tc.id

@@ -516,6 +516,12 @@ func (m *Manager) DeleteRecord(ctx context.Context, did, collection, rkey string
 	return m.commitWrite(ctx, did, collection, rkey, nil, nil, nil, nil)
 }
 
+// DB is the database the manager commits to, for stores whose rows are
+// written in its commits' transactions.
+func (m *Manager) DB() *sql.DB {
+	return m.db
+}
+
 // GetRecord reads the current version of a record. Missing repo or record
 // is an error satisfying errors.IsNotFound. The lookup walks the MST
 // root-to-leaf (mstPathToRecord, shared with GetRecordProof) instead of

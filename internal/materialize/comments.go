@@ -323,12 +323,16 @@ func (m *Materializer) materializeAncestor(ctx context.Context, ancestor unmappe
 }
 
 // commentDraft is what a Note yields on its own, before anything is read or
-// minted: its record key, its author reference and its content.
+// minted: its record key, its author reference and its content, with the
+// inline images its facets may place (resolved once they are fetched) and
+// the facets the converter's cap already dropped.
 type commentDraft struct {
-	rkey      string
-	authorRef *ap.Object
-	body      string
-	facets    []any
+	rkey       string
+	authorRef  *ap.Object
+	body       string
+	facets     []any
+	placements []imagePlacement
+	dropped    int
 }
 
 // draftComment runs the checks a comment fails on its own terms, with no
@@ -359,14 +363,61 @@ func (m *Materializer) draftComment(note *ap.Object, platform string) (*commentD
 	if content == "" {
 		return nil, skip(note.ID, "comment has no content")
 	}
-	body, facets, dropped := bridgedRichText(content, platform, 3000, 30000)
-	m.logFacetCapDrop(note.ID, dropped, len(facets))
+	converted := convertRichText(content, platform, 3000, 30000)
+	body := converted.text
 	if body == "" {
 		// An HTML-only body can reduce to nothing once tags are stripped; a
 		// comment is nothing but its content, so drop it like a bodiless one.
 		return nil, skip(note.ID, "comment has no content")
 	}
-	return &commentDraft{rkey: rkey, authorRef: authorRef, body: body, facets: facets}, nil
+	return &commentDraft{rkey: rkey, authorRef: authorRef, body: body, facets: converted.facets,
+		placements: converted.placements, dropped: converted.dropped}, nil
+}
+
+// placeCommentImages fetches the inline images of a comment's placements
+// into target (inline images only: a comment's attachments are not fetched)
+// and returns its facets with each fetched image placed by an #image facet
+// and every other image left a link, and its social.coves.embed.images
+// embed, nil when no image was fetched. dropped is the facets the
+// converter's cap already dropped, logged with the resolver's. The only
+// error is a byte-store failure (errors.IsBlobStoreUnavailable), which fails
+// the comment so it is retried with its images.
+func (m *Materializer) placeCommentImages(ctx context.Context, objectID string, target mediaTarget,
+	facets []any, placements []imagePlacement, dropped int) ([]any, map[string]any, error) {
+	resolved, embed, _, err := m.placeHeldCommentImages(ctx, objectID, target, heldGallery{}, facets, placements, dropped)
+	return resolved, embed, err
+}
+
+// placeHeldCommentImages is placeCommentImages for a comment whose stored
+// record holds held (zero on a first materialization): an inline image
+// whose fetch fails transiently keeps the image held for its URL (see
+// fetchInlineImages). sources are the record_image_sources rows of the
+// returned gallery.
+func (m *Materializer) placeHeldCommentImages(ctx context.Context, objectID string, target mediaTarget, held heldGallery,
+	facets []any, placements []imagePlacement, dropped int) ([]any, map[string]any, []store.RecordImageSource, error) {
+	gallery := newImageGallery()
+	if err := m.fetchInlineImages(ctx, target, gallery, placements, nil, held); err != nil {
+		return nil, nil, nil, err
+	}
+	resolved, resolverDropped := resolveImagePlacements(facets, placements, gallery.placementIndex(placements))
+	m.logFacetCapDrop(objectID, dropped+resolverDropped, len(resolved))
+	if len(gallery.images) == 0 {
+		return resolved, nil, nil, nil
+	}
+	sources, err := gallery.sources(len(gallery.images))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return resolved, imagesEmbed(gallery.images), sources, nil
+}
+
+// heldCommentImages is heldEmbedImages for a stored comment's mapping,
+// zero when the comment is not stored yet.
+func (m *Materializer) heldCommentImages(ctx context.Context, existing *store.APObjectMapping, did, rkey string) (heldGallery, error) {
+	if existing == nil {
+		return heldGallery{}, nil
+	}
+	return m.heldEmbedImages(ctx, did, CollectionComment, rkey)
 }
 
 // logFacetCapDrop records facets the lexicon's facet cap dropped from a
@@ -379,10 +430,13 @@ func (m *Materializer) logFacetCapDrop(objectID string, dropped, kept int) {
 }
 
 // commitCommentLeaf writes a single drafted comment whose parent is already
-// materialized: it binds the comment to its parent's thread and community and
-// commits it. The parent must belong to communityIRI; the ancestor walk has
-// already established that for the thread, and the check here holds it for
-// each record actually committed.
+// materialized: it binds the comment to its parent's thread and community,
+// fetches its inline images into the author's repo under the comment's media
+// subject URI (see mediaSubjectURI), and commits it. A byte-store failure
+// fails the comment before anything is committed for it. The parent must
+// belong to communityIRI; the ancestor walk has already established that for
+// the thread, and the check here holds it for each record actually
+// committed.
 func (m *Materializer) commitCommentLeaf(ctx context.Context, note *ap.Object, draft *commentDraft, communityIRI string) (*Result, error) {
 	// Resolved before the author is bridged, so a parent outside the bound
 	// community refuses the comment without minting anyone.
@@ -426,14 +480,30 @@ func (m *Materializer) commitCommentLeaf(ctx context.Context, note *ap.Object, d
 		}
 	}
 
+	subjectURI, err := m.mediaSubjectURI(ctx, did, CollectionComment, rkey, communityDID)
+	if err != nil {
+		return nil, err
+	}
+	held, err := m.heldCommentImages(ctx, existing, did, rkey)
+	if err != nil {
+		return nil, err
+	}
+	facets, embed, sources, err := m.placeHeldCommentImages(ctx, note.ID, mediaTarget{did: did, subjectURI: subjectURI}, held,
+		draft.facets, draft.placements, draft.dropped)
+	if err != nil {
+		return nil, err
+	}
 	record := map[string]any{
 		"$type":     CollectionComment,
 		"reply":     reply,
 		"content":   draft.body,
 		"createdAt": recordDatetime(note.Published.Time),
 	}
-	if len(draft.facets) > 0 {
-		record["facets"] = draft.facets
+	if len(facets) > 0 {
+		record["facets"] = facets
+	}
+	if embed != nil {
+		record["embed"] = embed
 	}
 	if langs := recordLangs(note); len(langs) > 0 {
 		record["langs"] = langs
@@ -441,7 +511,8 @@ func (m *Materializer) commitCommentLeaf(ctx context.Context, note *ap.Object, d
 	if note.Sensitive != nil && *note.Sensitive {
 		record["labels"] = selfLabels("nsfw")
 	}
-	return m.commitRecord(ctx, did, CollectionComment, rkey, record, note, authorDID, communityDID)
+	return m.commitRecordWith(ctx, did, CollectionComment, rkey, record, note, authorDID, communityDID,
+		m.withImageSources(did, CollectionComment, rkey, sources, nil))
 }
 
 // resolveReplyRefs builds the reply {root, parent} strongRefs for a

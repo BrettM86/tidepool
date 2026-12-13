@@ -279,6 +279,11 @@ type Options struct {
 	// OPTIONAL: nil leaves a bridge-origin restore refusing (it logs and leaves
 	// the removal standing) exactly as it did before this seam existed.
 	OutboundObjects store.OutboundObjects
+	// ImageSources records the source URL of each gallery image a post or
+	// comment record holds, read on an edit to carry an inline image
+	// forward. Nil defaults to the record_image_sources table in Repos'
+	// database.
+	ImageSources store.RecordImageSources
 	// ServiceDID is the bridge's own DID: community.profile createdBy and
 	// hostedBy (PLAN.md locked decision 6).
 	ServiceDID string
@@ -338,10 +343,12 @@ type Materializer struct {
 	repos       *repo.Manager
 	minter      ActorMinter
 	votes       VoteScrubber
-	serviceDID  string
-	profileTTL  time.Duration
-	maxBlob     int64
-	maxDownload int64
+	// imageSources is Options.ImageSources.
+	imageSources store.RecordImageSources
+	serviceDID   string
+	profileTTL   time.Duration
+	maxBlob      int64
+	maxDownload  int64
 	// directMediaBudget is Options.DirectPostMediaBudget.
 	directMediaBudget time.Duration
 	strict            bool
@@ -475,6 +482,7 @@ func New(opts Options) (*Materializer, error) {
 		repos:             opts.Repos,
 		minter:            opts.Minter,
 		votes:             opts.Votes,
+		imageSources:      opts.ImageSources,
 		serviceDID:        opts.ServiceDID,
 		profileTTL:        opts.ProfileRefreshTTL,
 		maxBlob:           opts.MaxBlobBytes,
@@ -489,6 +497,9 @@ func New(opts Options) (*Materializer, error) {
 		now:               time.Now,
 	}
 	m.deleteBlob = m.repos.DeleteBlob
+	if m.imageSources == nil {
+		m.imageSources = store.NewRecordImageSources(m.repos.DB())
+	}
 	m.removalCheck = m.removalStands
 	if m.profileTTL <= 0 {
 		m.profileTTL = defaultProfileRefreshTTL

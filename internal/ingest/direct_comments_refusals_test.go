@@ -310,7 +310,7 @@ func TestDirectCommentRefusals(t *testing.T) {
 						spoilers(201)+"\n\n"+strings.Repeat("a", 10001))
 			},
 			wantKey: "content_too_long"},
-		{name: "comment with no text (an image-only reply)",
+		{name: "comment with no text (an attachment-only reply)",
 			arrange: func(t *testing.T, w *groupFollowWorld) (*remoteActor, string, map[string]any) {
 				create := reply(824, groupFollowBobID, "https://lemmy.test/comment/9824", directPostObjectID, "")
 				note := create["object"].(map[string]any)

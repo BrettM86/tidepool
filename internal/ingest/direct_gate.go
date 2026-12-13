@@ -112,7 +112,7 @@ const (
 	// refusalTooManySpoilers: a comment with more spoiler ranges than a
 	// record holds facets; its text is never cut to fit.
 	refusalTooManySpoilers directRefusal = "too_many_spoilers"
-	// refusalCommentEmpty: a comment with no text (an image-only reply).
+	// refusalCommentEmpty: a comment that converts to no text (an attachment-only reply, say).
 	refusalCommentEmpty directRefusal = "comment_empty"
 	// refusalAuthorNotBridgeable: the comment's, post's or Flag's author or
 	// reporter cannot be bridged (an opt-out, an unusable actor document).

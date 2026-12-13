@@ -35,6 +35,68 @@ those activities without an error.
   The bridge recognizes them as its own and drops them, so they are not
   duplicated, counted twice, or read as moderation.
 
+### Post images
+
+A bridged post's gallery (`social.coves.embed.images`, at most 8 images)
+holds its image attachments and the inline markdown images of its body,
+stored as blobs in the author's repo.
+
+- Order (D5): the first image attachment, then the inline images in body
+  order, then the remaining attachments, until 8 images.
+- Each fetched inline image is placed with a
+  `social.coves.richtext.facet#image` facet over its alt text, and its
+  markdown alt becomes the image's `alt` (truncated as an attachment's is).
+- An inline image that is not placed stays the link facet it was before:
+  one that fails to fetch, one past the 8-image cap, one inside a spoiler
+  (never fetched), and a second use of a URL already in the gallery (each
+  URL is placed once, at its existing index; an inline use of an
+  attachment's URL is placed at that attachment's index).
+- Bounds (D6): image attachments are fetched as before, with no attempt cap
+  and no time budget. At most 8 inline images are fetched per record,
+  failures included, all within the direct media budget (45 seconds)
+  counted from the first inline fetch; an inline image not fetched in time
+  keeps the image the record holds for its source URL, or stays a link.
+- A link post (`social.coves.embed.external`) with at least one fetched
+  inline image becomes `social.coves.embed.imagesWithAttachment`: the inline
+  images, with the external link (title and thumb) as its `attachment`. With
+  no inline image fetched, the embed is unchanged.
+- On an edit, an image attachment that fails to fetch transiently keeps the
+  image the record holds for it, found by the D5 layout
+  `[A0, inline-only images, A1..]`; an attachment whose URL is also used
+  inline is found by its source URL instead. An inline image that fails to
+  fetch transiently keeps the image the record holds for its source URL,
+  placed at its new range, wherever the edit moved it. An inline image
+  removed at origin (404, 401, 403, 410) becomes a link, even when another
+  held URL served the same bytes; so does one the record holds no source
+  URL for. When no attachment fetches or maps and the record keeps the
+  images it holds, the inline images keep these decisions: one removed at
+  origin is dropped, one carried keeps its placement, and a held inline
+  image the edit spoilered or removed from the body is dropped.
+- The record does not carry its images' source URLs, so Tidepool keeps them
+  in `record_image_sources`: one row per (record, blob CID, source URL), so
+  two URLs that served the same bytes each keep a row; the key holds the
+  URL's sha256, so every image gets its row whatever the URL's length;
+  replaced in the
+  transaction of each commit that writes the record and cleared by the
+  commit that deletes it, an actor scrub's included. Records written before the table have no rows
+  and are not backfilled: their inline images are not carried forward.
+
+### Comment images
+
+A bridged comment's inline markdown images are fetched into the author's
+repo and held in a `social.coves.embed.images` embed, placed with `#image`
+facets as a post's are (spoilered images, failed fetches, images past the
+8-image cap and repeated URLs stay links). A comment's attachments are not
+fetched. At most 8 inline images are fetched per record, failures included,
+within the 45-second direct media budget; one not fetched in time keeps the
+image the comment holds for its source URL, or stays a link. The media is stored under the comment's at-uri, or
+under no record while a community removal of the comment stands, so the
+comment removal withhold covers it. A comment whose body is only an image
+converts to its alt text (`image` when it has none) and is bridged. On an
+edit, an inline image that fails to fetch transiently keeps the image the
+comment holds for its source URL, as a post's does; one removed at origin
+becomes a link.
+
 ### Moderation from Lemmy
 
 Posts live in the author's repo as `community.postv2`. The community's repo
@@ -1583,7 +1645,8 @@ The worker then applies the activity, refusing under these reasons:
   text, is over 10,000 graphemes or 100,000 bytes.
 - `too_many_spoilers`: the content has more distinct spoiler ranges than a
   record holds facets (200); storing it would cut the text.
-- `comment_empty`: the content converts to no text (an image-only reply).
+- `comment_empty`: the content converts to no text and no inline image (an
+  attachment-only reply).
 - `malformed_body` also covers a Note with no usable `published` time (the
   record key is derived from it), and a body Postgres refuses for good
   (SQLSTATE class 22 or 54) while it is stored or announced.
@@ -1594,6 +1657,11 @@ The worker then applies the activity, refusing under these reasons:
 
 Content checks run before the author is minted; the text is never cut, so
 the record holds what the Group re-announces.
+
+Its inline images are fetched after the author is minted and placed as a
+bridged comment's (see Comment images), under a hosted-Group post's bounds:
+at most 8 fetches, failures included, all within the 45-second direct media
+budget; images that do not arrive in time stay links.
 
 Refusals are counted in `tidepool_direct_delivery_refusals`, answered 202 and
 skipped, as for votes.
@@ -1697,10 +1765,14 @@ The worker then applies the activity, refusing under these reasons:
 The record is built from the Page's markdown `source` (its HTML `content`
 when there is none), while the Group re-announces the activity verbatim, so
 a peer that renders `content` shows the author's HTML, which can differ
-from the markdown Coves shows. At most 8 image attachments are fetched,
-failures included, and all of the post's media fetches together run within
-a 45-second budget (well under the inbox queue's 2-minute lease); images
-that do not arrive in time are left out of the record.
+from the markdown Coves shows. Its gallery is assembled as a bridged
+post's (see Post images), under tighter bounds: at most 8 images are
+fetched, image attachments and inline images together, failures included,
+and all of the post's media fetches together run within a 45-second budget
+(well under the inbox queue's 2-minute lease); no inline image fetch starts after
+it, and images that do not arrive in time are left out of the record (an
+inline one stays a link). On an edit, an image not fetched in time or past
+the attempt cap keeps the image the record holds for it.
 
 No ban or acceptance is checked at write time: Coves admits the post under
 the same policy as a native one. An admitted `Create` is written as a

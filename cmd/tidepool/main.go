@@ -585,6 +585,9 @@ func run(logger *slog.Logger) error {
 		// Restoring a NATIVE post reads its pinned CID from here: the author's
 		// repo is not one this bridge hosts.
 		OutboundObjects: store.NewOutboundObjects(database),
+		// The source URL of each gallery image, read on an edit to carry an
+		// inline image whose fetch fails for now.
+		ImageSources: store.NewRecordImageSources(database),
 		// An inbound moderation decision updates the admissions ledger too, so
 		// the operator surface reflects it when the MODERATOR acts.
 		Ledger:                accept.NewAdmissions(database),

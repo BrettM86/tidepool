@@ -21,8 +21,9 @@ const (
 	maximumPostTitleBytes     = 3000
 )
 
-// maxDirectPostImageAttempts caps the image attachments of a direct post
-// that are fetched, failed fetches included (the lexicon holds 8 images).
+// maxDirectPostImageAttempts caps the images of a direct post that are
+// fetched, image attachments and inline images together, failed fetches
+// included (the lexicon holds 8 images).
 const maxDirectPostImageAttempts = 8
 
 // defaultDirectPostMediaBudget bounds all of a direct post's media fetches
@@ -35,10 +36,11 @@ const defaultDirectPostMediaBudget = 45 * time.Second
 // community in the author's repo. Coves decides whether the community
 // accepts it, so no acceptance is written here. A Page already mapped is an
 // edit: it keeps its repo and key, and names communityDID, which the caller
-// passes as the Group the post is stored in. Its image attachments are
-// fetched under a bound: at most maxDirectPostImageAttempts of them, and all
-// of the post's media fetches within the materializer's direct post media
-// budget, so one Page cannot outlast the inbox queue's lease.
+// passes as the Group the post is stored in. Its images (attachments and
+// inline images, see buildPostEmbed) are fetched under a bound: at most
+// maxDirectPostImageAttempts of them, and all of the post's media fetches
+// within the materializer's direct post media budget, so one Page cannot
+// outlast the inbox queue's lease.
 //
 // The record must hold what the Group later re-announces verbatim, so its
 // text is never cut: a title or content over the lexicon's bounds is
@@ -71,7 +73,8 @@ func (m *Materializer) WriteDirectPost(ctx context.Context, page *ap.Object, com
 		return nil, ErrContentTooLong
 	}
 	if content := markdownFromObject(page); content != "" {
-		body, whole, _, _ := bridgedRichTextUncut(content, m.originPlatform(ctx, page), math.MaxInt32, math.MaxInt32)
+		converted := convertRichText(content, m.originPlatform(ctx, page), math.MaxInt32, math.MaxInt32)
+		body, whole := converted.text, converted.uncut
 		switch {
 		case len(whole) > apobject.MaximumPostContentBytes || graphemeCount(whole) > apobject.MaximumPostContentGraphemes:
 			return nil, ErrContentTooLong
@@ -111,31 +114,33 @@ func (m *Materializer) WriteDirectPost(ctx context.Context, page *ap.Object, com
 	if err != nil {
 		return nil, err
 	}
-	record := m.buildPostV2Record(ctx, page, communityDID, author, authorDoc, did)
-	mediaSubjectURI, err := m.postMediaSubjectURI(ctx, did, CollectionPostV2, rkey, communityDID)
+	record, text := m.postV2Record(ctx, page, communityDID, author, authorDoc)
+	mediaSubjectURI, err := m.mediaSubjectURI(ctx, did, CollectionPostV2, rkey, communityDID)
 	if err != nil {
 		return nil, err
 	}
-	var heldImages []any
+	var held heldGallery
 	if existing != nil {
-		heldImages, err = m.heldEmbedImages(ctx, did, CollectionPostV2, rkey)
+		held, err = m.heldEmbedImages(ctx, did, CollectionPostV2, rkey)
 		if err != nil {
 			return nil, err
 		}
 	}
-	embed, err := m.buildPostEmbed(ctx, page, mediaTarget{did: did, subjectURI: mediaSubjectURI,
-		fetchDeadline: time.Now().Add(m.directMediaBudget), imageAttempts: maxDirectPostImageAttempts}, heldImages)
+	embed, galleryIndex, sources, err := m.buildPostEmbed(ctx, page, mediaTarget{did: did, subjectURI: mediaSubjectURI,
+		fetchDeadline: time.Now().Add(m.directMediaBudget), imageAttempts: maxDirectPostImageAttempts}, held, text.placements)
 	if err != nil {
 		return nil, err
 	}
 	if embed != nil {
 		record["embed"] = embed
 	}
+	m.placeInlineImages(record, text, galleryIndex)
 	atURI := "at://" + did + "/" + CollectionPostV2 + "/" + rkey
 	return m.commitRecordWith(ctx, did, CollectionPostV2, rkey, record, page, authorDID, communityDID,
-		func(ctx context.Context, tx *sql.Tx, res *repo.CommitResult) error {
-			return sideEffect(ctx, tx, DirectCommentCommit{ATURI: atURI, AuthorDID: authorDID, CID: res.RecordCID, Record: record})
-		})
+		m.withImageSources(did, CollectionPostV2, rkey, sources,
+			func(ctx context.Context, tx *sql.Tx, res *repo.CommitResult) error {
+				return sideEffect(ctx, tx, DirectCommentCommit{ATURI: atURI, AuthorDID: authorDID, CID: res.RecordCID, Record: record})
+			}))
 }
 
 // DeleteDirectPost applies the author's delete of the direct post mapping

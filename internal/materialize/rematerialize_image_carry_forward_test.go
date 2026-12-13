@@ -243,8 +243,8 @@ func TestRematerializeCarriedImageTakesCurrentAlt(t *testing.T) {
 	}
 }
 
-// TestRematerializeDoesNotRestoreImageTombstonedAtOrigin: stored [A, B], an
-// edit sends [A, B, C], A answers 410 and B and C fail transiently. The
+// TestRematerializeDoesNotRestoreImageTombstonedAtOrigin: stored [A, B] in a
+// record stored without source rows, an edit sends [A, B, C], A answers 410 and B and C fail transiently. The
 // images no longer map by position, and A is gone at origin, so the record
 // does not fall back to the images it holds: the tombstoned A is not
 // restored, and the thumbnail does not replace them either.
@@ -260,6 +260,7 @@ func TestRematerializeDoesNotRestoreImageTombstonedAtOrigin(t *testing.T) {
 	_, err := h.m.MaterializePost(context.Background(), mustObject(t, post), groupID)
 	require.NoError(t, err)
 	require.Len(t, embedImageRefs(t, h, carryForwardPostID), 2)
+	clearRecordImageSources(t, h, carryForwardPostID)
 
 	first.Store(http.StatusGone)
 	second.Store(http.StatusBadGateway)

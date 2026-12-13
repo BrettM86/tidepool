@@ -2,6 +2,7 @@ package materialize
 
 import (
 	"context"
+	"database/sql"
 	stderrors "errors"
 	"fmt"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"tidepool/internal/ap"
 	"tidepool/internal/apobject"
 	"tidepool/internal/errors"
+	"tidepool/internal/repo"
 	"tidepool/internal/store"
 )
 
@@ -144,6 +146,10 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 	// ref resolves against the repo its record lives in, so embed media
 	// fetched anywhere else is unresolvable for every consumer.
 	var record map[string]any
+	// text is the postv2 body before its inline images are placed. A
+	// deprecated community.post record keeps every inline image a link: its
+	// embed union has no imagesWithAttachment.
+	var text postText
 	if collection == CollectionPost {
 		record = m.buildPostRecord(ctx, page, community.DID, author.DID, did)
 	} else {
@@ -159,7 +165,7 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 		if err != nil {
 			return nil, err
 		}
-		record = m.buildPostV2Record(ctx, page, community.DID, author, authorDoc, did)
+		record, text = m.postV2Record(ctx, page, community.DID, author, authorDoc)
 	}
 	// The media store counts the post as a live reference of its images
 	// only when its community has no removal of it standing, so a
@@ -167,7 +173,7 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 	// refuse them. A removed post's media is stored only where nothing
 	// withholds it. A legacy post record, or one whose community is unknown,
 	// always counts: only postv2 records and comments are removable.
-	mediaSubjectURI, err := m.postMediaSubjectURI(ctx, did, collection, rkey, boundCommunityDID)
+	mediaSubjectURI, err := m.mediaSubjectURI(ctx, did, collection, rkey, boundCommunityDID)
 	if err != nil {
 		return nil, err
 	}
@@ -176,21 +182,25 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 	// with its images rather than bridged without them. A re-materialization
 	// passes the images the stored record holds, kept when their attachments
 	// fail to fetch.
-	var heldImages []any
+	var held heldGallery
 	if existing != nil {
-		heldImages, err = m.heldEmbedImages(ctx, did, collection, rkey)
+		held, err = m.heldEmbedImages(ctx, did, collection, rkey)
 		if err != nil {
 			return nil, err
 		}
 	}
-	embed, err := m.buildPostEmbed(ctx, page, mediaTarget{did: did, subjectURI: mediaSubjectURI}, heldImages)
+	embed, galleryIndex, sources, err := m.buildPostEmbed(ctx, page, mediaTarget{did: did, subjectURI: mediaSubjectURI}, held, text.placements)
 	if err != nil {
 		return nil, err
 	}
 	if embed != nil {
 		record["embed"] = embed
 	}
-	res, err := m.commitRecord(ctx, did, collection, rkey, record, page, authorDID, community.DID)
+	if collection == CollectionPostV2 {
+		m.placeInlineImages(record, text, galleryIndex)
+	}
+	res, err := m.commitRecordWith(ctx, did, collection, rkey, record, page, authorDID, community.DID,
+		m.withImageSources(did, collection, rkey, sources, nil))
 	if err != nil {
 		return nil, err
 	}
@@ -215,22 +225,31 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 	return res, nil
 }
 
-// buildPostV2Record translates the Page per the community.postv2 lexicon:
-// the shared text fields (MaterializePost adds the embed), plus the provenance a bridged record owes its
-// readers. There is deliberately no `author` — the record's repo is the
+// buildPostV2Record is postV2Record with every inline image left a link.
+func (m *Materializer) buildPostV2Record(ctx context.Context, page *ap.Object, communityDID string, author *store.BridgedActor, authorDoc *ap.Object, _ string) map[string]any {
+	record, text := m.postV2Record(ctx, page, communityDID, author, authorDoc)
+	m.placeInlineImages(record, text, nil)
+	return record
+}
+
+// postV2Record translates the Page per the community.postv2 lexicon: the
+// shared text fields but the facets, plus the provenance a bridged record
+// owes its readers. The body's facets come back as text, for
+// placeInlineImages once the embed's gallery is known (MaterializePost adds
+// the embed). There is deliberately no `author` — the record's repo is the
 // authorship claim, and a field restating it would invite a consumer to
 // trust the field over the repo.
-func (m *Materializer) buildPostV2Record(ctx context.Context, page *ap.Object, communityDID string, author *store.BridgedActor, authorDoc *ap.Object, _ string) map[string]any {
+func (m *Materializer) postV2Record(ctx context.Context, page *ap.Object, communityDID string, author *store.BridgedActor, authorDoc *ap.Object) (map[string]any, postText) {
 	record := map[string]any{
 		"$type":     CollectionPostV2,
 		"community": communityDID,
 		"createdAt": recordDatetime(page.Published.Time),
 	}
 	platform := m.originPlatform(ctx, page)
-	m.fillPostContent(page, platform, record, apobject.MaximumPostContentGraphemes, apobject.MaximumPostContentBytes)
+	text := m.postContent(page, platform, record, apobject.MaximumPostContentGraphemes, apobject.MaximumPostContentBytes)
 	record["originalAuthor"] = originalAuthorOf(author, authorDoc)
 	record["federatedFrom"] = federatedFromOf(page, platform)
-	return record
+	return record, text
 }
 
 // originalAuthorOf names the account on the ORIGIN platform. It is provenance,
@@ -360,24 +379,43 @@ func (m *Materializer) buildPostRecord(ctx context.Context, page *ap.Object, com
 }
 
 // fillPostContent adds the text fields both post eras share — title, body
-// and facets, langs, self-labels. The body is truncated to the era's lexicon
-// limits. platform is the Page's originPlatform, which selects the markdown
-// dialect. The embed is added by MaterializePost, which can fail on it.
+// and facets, langs, self-labels — with every inline image a link. The body
+// is truncated to the era's lexicon limits. platform is the Page's
+// originPlatform, which selects the markdown dialect. The embed is added by
+// MaterializePost, which can fail on it.
 func (m *Materializer) fillPostContent(page *ap.Object, platform string, record map[string]any, maximumContentGraphemes, maximumContentBytes int) {
+	m.placeInlineImages(record, m.postContent(page, platform, record, maximumContentGraphemes, maximumContentBytes), nil)
+}
+
+// postText is a post body's rich text before its inline images are placed:
+// the converter's facets (every inline image still a link), its placements
+// in body order, and the facets it dropped. It is zero for a post with no
+// content.
+type postText struct {
+	objectID   string
+	facets     []any
+	placements []imagePlacement
+	dropped    int
+}
+
+// postContent is fillPostContent without the facets, which it returns as
+// text for placeInlineImages.
+func (m *Materializer) postContent(page *ap.Object, platform string, record map[string]any, maximumContentGraphemes, maximumContentBytes int) postText {
+	var text postText
 	if page.Name != "" {
 		record["title"] = truncateText(page.Name, 300, 3000)
 	}
 	if content := markdownFromObject(page); content != "" {
-		// bridgedRichText can reduce an HTML-only body to nothing once tags
+		// convertRichText can reduce an HTML-only body to nothing once tags
 		// are stripped; a post is still valid without content (title/embed
 		// carry it), so the field is simply omitted.
-		body, facets, dropped := bridgedRichText(content, platform, maximumContentGraphemes, maximumContentBytes)
-		m.logFacetCapDrop(page.ID, dropped, len(facets))
-		if body != "" {
-			record["content"] = body
-			if len(facets) > 0 {
-				record["facets"] = facets
-			}
+		converted := convertRichText(content, platform, maximumContentGraphemes, maximumContentBytes)
+		if converted.text != "" {
+			record["content"] = converted.text
+			text = postText{objectID: page.ID, facets: converted.facets,
+				placements: converted.placements, dropped: converted.dropped}
+		} else {
+			m.logFacetCapDrop(page.ID, converted.dropped, len(converted.facets))
 		}
 	}
 	if langs := recordLangs(page); len(langs) > 0 {
@@ -385,6 +423,19 @@ func (m *Materializer) fillPostContent(page *ap.Object, platform string, record 
 	}
 	if page.Sensitive != nil && *page.Sensitive {
 		record["labels"] = selfLabels("nsfw")
+	}
+	return text
+}
+
+// placeInlineImages sets the record's facets from text, each placement in
+// galleryIndex (placement position → gallery index) an #image facet and
+// every other one its link, and logs the facets the conversion and the
+// facet cap dropped.
+func (m *Materializer) placeInlineImages(record map[string]any, text postText, galleryIndex map[int]int) {
+	facets, resolverDropped := resolveImagePlacements(text.facets, text.placements, galleryIndex)
+	m.logFacetCapDrop(text.objectID, text.dropped+resolverDropped, len(facets))
+	if len(facets) > 0 {
+		record["facets"] = facets
 	}
 }
 
@@ -430,24 +481,251 @@ func (m *Materializer) fetchEmbedImage(ctx context.Context, target mediaTarget, 
 // when that record is not removed, or "" (see PutRecordBlob). A byte-store
 // failure for any of that media is returned as an error.
 //
-// held is the images embed of the record already stored for the Page (nil
-// on a first materialization). When an image attachment fails to fetch for
-// a reason other than removal at origin (404/401/403/410, see
-// isTransientFetchFailure), the record keeps the image it holds at the same
-// position, provided it holds one image per attachment. When it holds a
-// different number and none of the attachments fetches, it keeps every
-// image it holds, with their stored alts, unless an attachment was removed
-// at origin. The Page's thumbnail never replaces images the record holds:
-// when the attachments yield no image, the post links to its first gallery
-// file with no thumb, or the embed is dropped when it has none. The
-// thumbnail, like an unfurled one, is another file with another CID, which
-// no withhold of the original image covers.
-func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, target mediaTarget, held []any) (map[string]any, error) {
-	var imageAttachments []ap.Link
-	var externalLink *ap.Link
-	// galleryLink is the first PieFed gallery file (a Document with no
-	// mediaType): the link kept when none of the images fetch.
-	var galleryLink *ap.Link
+// placements are the body's inline images (nil for none). The gallery is
+// fetched in the D5 order: the first image attachment, then the inline
+// images in body order (see fetchInlineImages), then the remaining
+// attachments, until it holds 8 images. Image attachments are fetched under
+// target's attempt cap and deadline only. An inline image whose URL is an
+// image attachment's is not fetched inline: it is placed at that
+// attachment's index. The returned map is placement position → gallery
+// index, for resolveImagePlacements; nil when no image is placed. The
+// returned sources are the record_image_sources rows of the gallery the
+// embed holds. When the
+// post has a link and an inline image fetches, the embed is
+// social.coves.embed.imagesWithAttachment: the inline images, with the
+// external embed as its attachment. When no inline image fetches, the embed
+// is the one the Page makes without them.
+//
+// held is the gallery of the record already stored for the Page (zero on a
+// first materialization). When an image attachment fails to fetch for a
+// reason other than removal at origin (404/401/403/410, see
+// isTransientFetchFailure), the record keeps the image its source row names
+// for that attachment or, for a record stored without source rows, the image
+// it holds for that attachment in the D5 layout (see
+// heldGallery.attachmentIndex).
+// An inline image that so fails keeps the image its source row names (see
+// fetchInlineImages). When no attachment maps and none fetches, it keeps
+// every image it holds, with their stored alts, unless an attachment was
+// removed at origin, but for the images the inline uses decide (see
+// heldGallery.withoutInline), followed by the inline images it held before
+// (carried or fetched again); an inline image new to the record stays a
+// link. The Page's thumbnail never replaces images
+// the record holds: when the attachments yield no image, the post links to
+// its first gallery file with no thumb, or the embed is dropped when it has
+// none. The thumbnail, like an unfurled one, is another file with another
+// CID, which no withhold of the original image covers.
+func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, target mediaTarget, held heldGallery,
+	placements []imagePlacement) (map[string]any, map[int]int, []store.RecordImageSource, error) {
+	attachments := postAttachmentsOf(page)
+	gallery := newImageGallery()
+	var fetched attachmentFetch
+	if attachments.external == nil {
+		var err error
+		fetched, err = m.fetchPostGallery(ctx, target, gallery, attachments.images, held, placements)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if fetched.images > 0 {
+			sources, err := gallery.sources(len(gallery.images))
+			return imagesEmbed(gallery.images), gallery.placementIndex(placements), sources, err
+		}
+	} else if err := m.fetchInlineImages(ctx, target, gallery, placements, nil, held); err != nil {
+		return nil, nil, nil, err
+	}
+	kept, err := held.withoutInline(placements)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	embed, err := m.postEmbedWithoutGallery(ctx, page, target, kept.images, len(held.images) > 0, attachments, fetched,
+		len(gallery.images) > 0)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(gallery.images) == 0 {
+		images, _ := embed["images"].([]any)
+		sources, err := kept.sourcesOf(images)
+		return embed, nil, sources, err
+	}
+	switch {
+	case embed == nil:
+		sources, err := gallery.sources(len(gallery.images))
+		return imagesEmbed(gallery.images), gallery.placementIndex(placements), sources, err
+	case embed["$type"] == "social.coves.embed.external":
+		sources, err := gallery.sources(len(gallery.images))
+		return map[string]any{
+			"$type":      "social.coves.embed.imagesWithAttachment",
+			"images":     imagesEmbed(gallery.images),
+			"attachment": embed,
+		}, gallery.placementIndex(placements), sources, err
+	default:
+		// The images the record holds, kept on a transient failure, then
+		// the inline images it held before (carried or fetched again), up
+		// to the gallery cap. An inline image new to the record stays a
+		// link.
+		images, _ := embed["images"].([]any)
+		sources, err := kept.sourcesOf(images)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		inGallery := make(map[int]int)
+		for k, url := range gallery.urls {
+			if _, wasHeld := held.byURL[url]; !wasHeld || len(images) >= maxGalleryImages {
+				continue
+			}
+			image, _ := gallery.images[k].(map[string]any)
+			c, err := imageBlobCID(image)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			inGallery[k] = len(images)
+			images = append(images, image)
+			sources = append(sources, store.RecordImageSource{CID: c, URL: url})
+		}
+		index := make(map[int]int)
+		for position, k := range gallery.placementIndex(placements) {
+			if at, ok := inGallery[k]; ok {
+				index[position] = at
+			}
+		}
+		return imagesEmbed(images), index, sources, nil
+	}
+}
+
+// imagesEmbed is the social.coves.embed.images embed of images.
+func imagesEmbed(images []any) map[string]any {
+	return map[string]any{
+		"$type":  "social.coves.embed.images",
+		"images": images,
+	}
+}
+
+// postAttachments is a Page's attachments as buildPostEmbed reads them: the
+// image attachments (href resolved, with their names), the first non-image
+// link that is not the Page itself, and the first PieFed gallery file (a
+// Document with no mediaType), the link kept when none of the images fetch.
+type postAttachments struct {
+	images      []ap.Link
+	external    *ap.Link
+	galleryFile *ap.Link
+}
+
+// attachmentFetch is what fetching a post's image attachments came to: the
+// gallery images they yielded (held images included), whether one failed
+// for a reason other than removal at origin, and whether one was removed at
+// origin (404/401/403/410).
+type attachmentFetch struct {
+	images           int
+	transientFailure bool
+	removedAtOrigin  bool
+}
+
+// fetchPostGallery fills gallery in the D5 order: image attachment 0, the
+// inline images of placements, then the remaining attachments, until the
+// gallery is full. An attachment past target's attempt cap is not fetched,
+// and, like a transiently failed attachment, keeps the image its source row
+// names or, for a record stored without source rows, the image held for it
+// in the D5 layout (see heldGallery.attachmentIndex). Neither keeps a held
+// image for an href already removed at origin earlier in the pass (an
+// attachment repeated under one href).
+// The only error returned is a byte-store failure.
+func (m *Materializer) fetchPostGallery(ctx context.Context, target mediaTarget, gallery *imageGallery,
+	attachments []ap.Link, held heldGallery, placements []imagePlacement) (attachmentFetch, error) {
+	var fetched attachmentFetch
+	heldIndex := held.attachmentIndex(attachments, placements)
+	// removedHrefs are the hrefs whose fetch in this pass found them
+	// removed at origin; no later attachment carries a held image for them.
+	removedHrefs := make(map[string]bool)
+	// heldFor is the image the record holds for attachment i, or nil. A
+	// record stored with source rows carries an attachment only by the row
+	// naming its URL, wherever the layout put its image; the D5 layout
+	// position is read only for a record with none.
+	heldFor := func(i int) map[string]any {
+		if len(held.sources) > 0 {
+			return held.imageFor(attachments[i].Href)
+		}
+		if k := heldIndex(i); k >= 0 {
+			return heldImage(held.images[k])
+		}
+		return nil
+	}
+	// fetch fetches attachment i into the gallery, reporting false when the
+	// gallery takes no more attachments. Past target's attempt cap the
+	// attachment is not fetched, but keeps the image the record holds for
+	// it, as a transient failure would, unless its href was removed at
+	// origin earlier in this pass.
+	fetch := func(i int) (bool, error) {
+		if gallery.full() {
+			return false, nil
+		}
+		attachment := attachments[i]
+		var image map[string]any
+		var err error
+		if !gallery.attemptsLeft(target) {
+			if !removedHrefs[attachment.Href] {
+				image = heldFor(i)
+			}
+			if image != nil {
+				m.logger.Info("media attempt cap reached; keeping the image the post record holds",
+					"did", target.did, "url", attachment.Href)
+			}
+		} else {
+			gallery.attempts++
+			image, err = m.fetchEmbedImage(ctx, target, attachment.Href)
+			if errors.IsBlobStoreUnavailable(err) {
+				return false, err
+			}
+		}
+		if image == nil && err != nil && !isTransientFetchFailure(err) {
+			fetched.removedAtOrigin = true
+			removedHrefs[attachment.Href] = true
+		}
+		if image == nil && isTransientFetchFailure(err) {
+			fetched.transientFailure = true
+			if !removedHrefs[attachment.Href] {
+				image = heldFor(i)
+			}
+			if image != nil {
+				m.logger.Info("media fetch failed; keeping the image the post record holds",
+					"did", target.did, "url", attachment.Href)
+			}
+		}
+		if image == nil {
+			return true, nil
+		}
+		if attachment.Name != "" {
+			image["alt"] = truncateText(attachment.Name, 1000, 10000)
+		}
+		gallery.add(attachment.Href, image)
+		fetched.images++
+		return true, nil
+	}
+	if len(attachments) > 0 {
+		if _, err := fetch(0); err != nil {
+			return fetched, err
+		}
+	}
+	reserved := make(map[string]bool, len(attachments))
+	for _, attachment := range attachments {
+		reserved[attachment.Href] = true
+	}
+	if err := m.fetchInlineImages(ctx, target, gallery, placements, reserved, held); err != nil {
+		return fetched, err
+	}
+	for i := 1; i < len(attachments); i++ {
+		more, err := fetch(i)
+		if err != nil {
+			return fetched, err
+		}
+		if !more {
+			break
+		}
+	}
+	return fetched, nil
+}
+
+// postAttachmentsOf reads page's attachments for buildPostEmbed.
+func postAttachmentsOf(page *ap.Object) postAttachments {
+	var out postAttachments
 	for i := range page.Attach {
 		link := &page.Attach[i]
 		href := link.Href
@@ -458,70 +736,34 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, targ
 			continue
 		}
 		if isImageAttachment(link) {
-			imageAttachments = append(imageAttachments, ap.Link{Href: href, Name: link.Name})
-			if galleryLink == nil && link.Type == ap.TypeDocument && link.MediaType == "" &&
+			out.images = append(out.images, ap.Link{Href: href, Name: link.Name})
+			if out.galleryFile == nil && link.Type == ap.TypeDocument && link.MediaType == "" &&
 				href != page.ID && isSafeLinkScheme(href) {
-				galleryLink = &ap.Link{Href: href, Name: link.Name}
+				out.galleryFile = &ap.Link{Href: href, Name: link.Name}
 			}
-		} else if externalLink == nil && href != page.ID && isSafeLinkScheme(href) {
+		} else if out.external == nil && href != page.ID && isSafeLinkScheme(href) {
 			// Remember the resolved href (Href or the PieFed `url` fallback),
 			// not link.Href — which may be empty when only `url` was set.
-			externalLink = &ap.Link{Href: href, Name: link.Name}
+			out.external = &ap.Link{Href: href, Name: link.Name}
 		}
 	}
-	// transientImageFailure is set when an image attachment failed to fetch
-	// for a reason other than removal at origin, removedAtOrigin when one
-	// answered 404/401/403/410.
-	transientImageFailure, removedAtOrigin := false, false
-	if externalLink == nil {
-		// The record's images map onto the attachments by position only when
-		// it holds exactly one image per attachment.
-		carryForward := len(held) > 0 && len(held) == len(imageAttachments)
-		var images []any
-		for i, attachment := range imageAttachments {
-			if len(images) >= 8 {
-				break // lexicon maxLength
-			}
-			if target.imageAttempts > 0 && i >= target.imageAttempts {
-				break
-			}
-			image, err := m.fetchEmbedImage(ctx, target, attachment.Href)
-			if errors.IsBlobStoreUnavailable(err) {
-				return nil, err
-			}
-			if image == nil && err != nil && !isTransientFetchFailure(err) {
-				removedAtOrigin = true
-			}
-			if image == nil && isTransientFetchFailure(err) {
-				transientImageFailure = true
-				if carryForward {
-					image = heldImage(held[i])
-					if image != nil {
-						m.logger.Info("media fetch failed; keeping the image the post record holds",
-							"did", target.did, "url", attachment.Href)
-					}
-				}
-			}
-			if image == nil {
-				continue
-			}
-			if attachment.Name != "" {
-				image["alt"] = truncateText(attachment.Name, 1000, 10000)
-			}
-			images = append(images, image)
-		}
-		if len(images) > 0 {
-			return map[string]any{
-				"$type":  "social.coves.embed.images",
-				"images": images,
-			}, nil
-		}
-	}
+	return out
+}
 
+// postEmbedWithoutGallery is the embed of a Page whose image attachments
+// yielded no image: its external link (or `url`), the images held (kept
+// whole on a transient failure), the Page's thumbnail as an images embed
+// (not when the record holds images, holdsImages, which counts the images
+// an inline use decided too, nor when inlineImages, the post having inline
+// images of its own), its first gallery file as a link, or nil.
+func (m *Materializer) postEmbedWithoutGallery(ctx context.Context, page *ap.Object, target mediaTarget, held []any,
+	holdsImages bool, attachments postAttachments, fetched attachmentFetch, inlineImages bool) (map[string]any, error) {
+	externalLink, galleryLink, imageAttachments := attachments.external, attachments.galleryFile, attachments.images
+	transientImageFailure, removedAtOrigin := fetched.transientFailure, fetched.removedAtOrigin
 	// keepsHeldImages: the record holds images for these attachments, so
 	// the Page's thumbnail does not make an images embed when none of them
 	// fetches.
-	keepsHeldImages := len(held) > 0 && len(imageAttachments) > 0
+	keepsHeldImages := holdsImages && len(imageAttachments) > 0
 	// withoutThumb is set for a gallery link of a record that keeps held
 	// images: it takes neither the Page's thumbnail nor an unfurled one.
 	withoutThumb := false
@@ -543,25 +785,20 @@ func (m *Materializer) buildPostEmbed(ctx context.Context, page *ap.Object, targ
 			if images := heldImagesWithAlt(held); len(images) > 0 {
 				m.logger.Info("media fetch failed; keeping the images the post record holds",
 					"did", target.did, "images", len(images))
-				return map[string]any{
-					"$type":  "social.coves.embed.images",
-					"images": images,
-				}, nil
+				return imagesEmbed(images), nil
 			}
 		}
 		// No link, no images. A Lemmy thumbnail alone (image posts sometimes
 		// deliver the pictrs file in `image`) still makes an images embed,
-		// unless the record holds images for these attachments.
-		if thumbURL := imageURL(page.Image); thumbURL != "" && !keepsHeldImages {
+		// unless the record holds images for these attachments or the post
+		// has inline images of its own.
+		if thumbURL := imageURL(page.Image); thumbURL != "" && !keepsHeldImages && !inlineImages {
 			image, err := m.fetchEmbedImage(ctx, target, thumbURL)
 			if errors.IsBlobStoreUnavailable(err) {
 				return nil, err
 			}
 			if image != nil {
-				return map[string]any{
-					"$type":  "social.coves.embed.images",
-					"images": []any{image},
-				}, nil
+				return imagesEmbed([]any{image}), nil
 			}
 		}
 		// Every gallery file failed to fetch (HEIC or SVG, which no embed
@@ -647,15 +884,15 @@ func (m *Materializer) unfurlThumb(ctx context.Context, target mediaTarget, uri 
 	return blob, nil
 }
 
-// postMediaSubjectURI is the at-uri of the post record at did/collection/rkey
-// for its media store, or "" when the community the post is bound to has a
-// removal of it standing, read from that community's removal record. A
-// legacy social.coves.community.post record, or one whose community is
-// unknown (communityDID ""), always gets its at-uri: only postv2 records and
-// comments are removable.
-func (m *Materializer) postMediaSubjectURI(ctx context.Context, did, collection, rkey, communityDID string) (string, error) {
+// mediaSubjectURI is the at-uri of the post or comment record at
+// did/collection/rkey for its media store, or "" when the community the
+// record is bound to has a removal of it standing, read from that
+// community's removal record. A legacy social.coves.community.post record,
+// or one whose community is unknown (communityDID ""), always gets its
+// at-uri: only postv2 records and comments are removable.
+func (m *Materializer) mediaSubjectURI(ctx context.Context, did, collection, rkey, communityDID string) (string, error) {
 	subjectURI := "at://" + did + "/" + collection + "/" + rkey
-	if collection != CollectionPostV2 || communityDID == "" {
+	if (collection != CollectionPostV2 && collection != CollectionComment) || communityDID == "" {
 		return subjectURI, nil
 	}
 	removed, err := m.removalStands(ctx, communityDID, SubjectRKey(subjectURI))
@@ -702,24 +939,46 @@ func isImageAttachment(link *ap.Link) bool {
 	return false
 }
 
-// heldEmbedImages returns the images of the stored post record's images
-// embed, or nil when the record is gone or has none. Any other read error is
-// returned: without the held images a failed attachment fetch would let the
-// thumbnail in under a CID no withhold covers, so the post is retried.
-func (m *Materializer) heldEmbedImages(ctx context.Context, did, collection, rkey string) ([]any, error) {
+// heldEmbedImages returns the gallery of the stored post or comment record
+// (its images embed, or its imagesWithAttachment embed's images) with the
+// indices its #image facets place and its record_image_sources rows, or a
+// zero heldGallery when the record is gone or has none. Any other read
+// error is returned: without the held images a failed attachment fetch
+// would let the thumbnail in under a CID no withhold covers, so the record
+// is retried.
+func (m *Materializer) heldEmbedImages(ctx context.Context, did, collection, rkey string) (heldGallery, error) {
 	stored, _, err := m.repos.GetRecord(ctx, did, collection, rkey)
 	if errors.IsNotFound(err) {
-		return nil, nil
+		return heldGallery{}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("materialize: read post %s/%s/%s for media carry-forward: %w", did, collection, rkey, err)
+		return heldGallery{}, fmt.Errorf("materialize: read %s/%s/%s for media carry-forward: %w", did, collection, rkey, err)
 	}
-	embed, ok := stored["embed"].(map[string]any)
-	if !ok || embed["$type"] != "social.coves.embed.images" {
-		return nil, nil
+	held := heldGalleryOf(stored)
+	if len(held.images) == 0 {
+		return held, nil
 	}
-	images, _ := embed["images"].([]any)
-	return images, nil
+	rows, err := m.imageSources.List(ctx, did, collection+"/"+rkey)
+	if err != nil {
+		return heldGallery{}, fmt.Errorf("materialize: read image sources of %s/%s/%s for media carry-forward: %w", did, collection, rkey, err)
+	}
+	return held.withSources(rows)
+}
+
+// withImageSources is then preceded, in the commit's transaction, by
+// replacing the record_image_sources rows of did's collection/rkey record
+// with sources, the source URLs of the gallery the committed record holds.
+func (m *Materializer) withImageSources(did, collection, rkey string, sources []store.RecordImageSource,
+	then repo.TxSideEffect) repo.TxSideEffect {
+	return func(ctx context.Context, tx *sql.Tx, res *repo.CommitResult) error {
+		if err := m.imageSources.ReplaceTx(ctx, tx, did, collection+"/"+rkey, sources); err != nil {
+			return fmt.Errorf("materialize: record image sources of %s/%s/%s: %w", did, collection, rkey, err)
+		}
+		if then != nil {
+			return then(ctx, tx, res)
+		}
+		return nil
+	}
 }
 
 // heldImagesWithAlt copies the held entries that carry an image blob, each

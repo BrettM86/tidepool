@@ -266,7 +266,7 @@ func newHarnessWithClientMediaCap(t *testing.T, repoOptions []repo.Option, clien
 	database := testutil.DB(t)
 	testutil.Truncate(t, database,
 		"ap_objects", "bridged_actors", "communities",
-		"blocks", "repo_state", "firehose_events", "blobs", "blob_withholds", "blob_object_deletes", "record_blob_refs", "instances",
+		"blocks", "repo_state", "firehose_events", "blobs", "blob_withholds", "blob_object_deletes", "record_blob_refs", "record_image_sources", "instances",
 		"coves_labels", "coves_label_cursor")
 	t.Cleanup(func() { testutil.Truncate(t, database, "blob_object_deletes") })
 

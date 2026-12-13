@@ -1383,3 +1383,23 @@ type OutboundDeliveries interface {
 	// the blocker in tx first.
 	HoldClaimedTx(ctx context.Context, tx *sql.Tx, activityID, targetInbox, reason, subject string, claimToken time.Time) (exists, applied bool, err error)
 }
+
+// RecordImageSource is one source of a record's gallery image: the image's
+// blob CID and the URL it was fetched from.
+type RecordImageSource struct {
+	CID string
+	URL string
+}
+
+// RecordImageSources is the record_image_sources table: the source URL of
+// each gallery image a bridged post or comment record holds, keyed by the
+// record's did and "collection/rkey" path. The record does not carry its
+// images' source URLs; an edit reads them to carry an inline image forward.
+type RecordImageSources interface {
+	// ReplaceTx replaces the record's rows with sources, in tx (the record's
+	// commit transaction).
+	ReplaceTx(ctx context.Context, tx *sql.Tx, did, path string, sources []RecordImageSource) error
+	// List returns the record's rows, ordered by CID then URL; none when the
+	// record has none.
+	List(ctx context.Context, did, path string) ([]RecordImageSource, error)
+}

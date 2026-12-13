@@ -276,6 +276,7 @@ type covesCommentView struct {
 	IsDeleted      bool            `json:"isDeleted"`
 	DeletionReason *string         `json:"deletionReason"`
 	Record         json.RawMessage `json:"record"`
+	Embed          any             `json:"embed"`
 	Moderation     *struct {
 		State   string `json:"state"`
 		Sources []struct {

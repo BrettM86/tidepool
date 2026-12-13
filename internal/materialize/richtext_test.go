@@ -16,6 +16,13 @@ import (
 	"tidepool/internal/apobject"
 )
 
+// todayRichText is the pre-gallery output: convert, then resolve with no gallery.
+func todayRichText(md, platform string, maxGraphemes, maxBytes int) (string, []any, int) {
+	r := convertRichText(md, platform, maxGraphemes, maxBytes)
+	facets, resolverDropped := resolveImagePlacements(r.facets, r.placements, nil)
+	return r.text, facets, r.dropped + resolverDropped
+}
+
 // --- test helpers over the wire-form facet list ---
 
 func facetIndex(t *testing.T, f any) (int, int) {
@@ -92,7 +99,7 @@ func requireWholeLines(t *testing.T, content string, f any) {
 // level, and marker-free canonical text.
 func TestRichTextBlockConventions(t *testing.T) {
 	md := "## The Button\n\n> They said\n>\n> > Do not press\n\nUse:\n\n```go\nfmt.Println(\"hi\")\n```"
-	content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+	content, facets, _ := todayRichText(md, "", 10000, 100000)
 
 	assert.Equal(t, "The Button\n\nThey said\n\nDo not press\n\nUse:\n\nfmt.Println(\"hi\")", content)
 
@@ -124,7 +131,7 @@ func TestRichTextBlockConventions(t *testing.T) {
 func TestRichTextInlineFacets(t *testing.T) {
 	// Multibyte text before the annotations pins byte (not rune) offsets.
 	md := "héllo **bold** *ital* ~~gone~~ `x := 1` [text](https://x.example/p)"
-	content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+	content, facets, _ := todayRichText(md, "", 10000, 100000)
 
 	assert.Equal(t, "héllo bold ital gone x := 1 text", content)
 	assert.Equal(t, "bold", facetText(t, content, requireOneFacet(t, facets, "bold")))
@@ -138,7 +145,7 @@ func TestRichTextInlineFacets(t *testing.T) {
 }
 
 func TestRichTextBoldItalicShareOneFacet(t *testing.T) {
-	content, facets, _ := bridgedRichText("***both***", "", 10000, 100000)
+	content, facets, _ := todayRichText("***both***", "", 10000, 100000)
 	assert.Equal(t, "both", content)
 	require.Len(t, facets, 1, "identical ranges must merge into one facet")
 	types := []string{}
@@ -153,7 +160,7 @@ func TestRichTextBoldItalicShareOneFacet(t *testing.T) {
 // must not become link facets — the facet uri lands as a clickable in Coves
 // clients, and format:"uri" alone would let javascript: through.
 func TestRichTextUnsafeLinkSchemes(t *testing.T) {
-	content, facets, _ := bridgedRichText(
+	content, facets, _ := todayRichText(
 		"[click](javascript:alert(1)) and [rel](/local/path) and <user@x.example>", "", 10000, 100000)
 	assert.Equal(t, "click and rel and user@x.example", content)
 	assert.Empty(t, findFacets(t, facets, "link"),
@@ -161,7 +168,7 @@ func TestRichTextUnsafeLinkSchemes(t *testing.T) {
 }
 
 func TestRichTextEmptyLinkTextFallsBackToURL(t *testing.T) {
-	content, facets, _ := bridgedRichText("[](https://x.example/only)", "", 10000, 100000)
+	content, facets, _ := todayRichText("[](https://x.example/only)", "", 10000, 100000)
 	assert.Equal(t, "https://x.example/only", content)
 	link := requireOneFacet(t, facets, "link")
 	assert.Equal(t, content, facetText(t, content, link))
@@ -172,12 +179,12 @@ func TestRichTextEmptyLinkTextFallsBackToURL(t *testing.T) {
 // the separator flushes, so a b.Len()-based check would never fire and the
 // whole paragraph would vanish.
 func TestRichTextEmptyLinkMidDocument(t *testing.T) {
-	content, facets, _ := bridgedRichText("intro\n\n[](https://x.example/p)", "", 10000, 100000)
+	content, facets, _ := todayRichText("intro\n\n[](https://x.example/p)", "", 10000, 100000)
 	assert.Equal(t, "intro\n\nhttps://x.example/p", content)
 	link := requireOneFacet(t, facets, "link")
 	assert.Equal(t, "https://x.example/p", facetText(t, content, link))
 
-	content, facets, _ = bridgedRichText("intro\n\n![](https://pictrs.example/x.png)", "", 10000, 100000)
+	content, facets, _ = todayRichText("intro\n\n![](https://pictrs.example/x.png)", "", 10000, 100000)
 	assert.Equal(t, "intro\n\nimage", content)
 	link = requireOneFacet(t, facets, "link")
 	assert.Equal(t, "image", facetText(t, content, link))
@@ -189,27 +196,27 @@ func TestRichTextEmptyLinkMidDocument(t *testing.T) {
 // them verbatim — and the HTML→markdown path routinely escapes prose
 // ("2 * 3" → "2 \* 3"). The stored plaintext must show what the author saw.
 func TestRichTextUnescapesEscapesAndEntities(t *testing.T) {
-	content, facets, _ := bridgedRichText(`2 \* 3 is \*not bold\*`, "", 10000, 100000)
+	content, facets, _ := todayRichText(`2 \* 3 is \*not bold\*`, "", 10000, 100000)
 	assert.Equal(t, "2 * 3 is *not bold*", content)
 	assert.Empty(t, facets, "escaped markers must not produce facets")
 
-	content, _, _ = bridgedRichText("AT&amp;T &#x2764; ok", "", 10000, 100000)
+	content, _, _ = todayRichText("AT&amp;T &#x2764; ok", "", 10000, 100000)
 	assert.Equal(t, "AT&T ❤ ok", content)
 
 	// Destinations carry the same source-level escapes; the stored uri must
 	// be the resolved one, not the escaped bytes.
-	content, facets, _ = bridgedRichText(`[x](https://a.example/p\(q\)?a=1&amp;b=2)`, "", 10000, 100000)
+	content, facets, _ = todayRichText(`[x](https://a.example/p\(q\)?a=1&amp;b=2)`, "", 10000, 100000)
 	assert.Equal(t, "x", content)
 	link := requireOneFacet(t, facets, "link")
 	assert.Equal(t, "https://a.example/p(q)?a=1&b=2", facetFeatures(t, link)[0]["uri"])
 
 	// Code spans keep their bytes raw — escapes are content there.
-	content, _, _ = bridgedRichText("`\\*raw\\*`", "", 10000, 100000)
+	content, _, _ = todayRichText("`\\*raw\\*`", "", 10000, 100000)
 	assert.Equal(t, `\*raw\*`, content)
 }
 
 func TestRichTextAutoLink(t *testing.T) {
-	content, facets, _ := bridgedRichText("see https://lemmy.zip/post/1 now", "", 10000, 100000)
+	content, facets, _ := todayRichText("see https://lemmy.zip/post/1 now", "", 10000, 100000)
 	assert.Equal(t, "see https://lemmy.zip/post/1 now", content)
 	link := requireOneFacet(t, facets, "link")
 	assert.Equal(t, "https://lemmy.zip/post/1", facetText(t, content, link))
@@ -217,7 +224,7 @@ func TestRichTextAutoLink(t *testing.T) {
 }
 
 func TestRichTextImageDegradesToLinkedAltText(t *testing.T) {
-	content, facets, _ := bridgedRichText(
+	content, facets, _ := todayRichText(
 		"![a cat](https://img.example/cat.png) and ![](https://img.example/dog.png)", "", 10000, 100000)
 	assert.Equal(t, "a cat and image", content)
 	links := findFacets(t, facets, "link")
@@ -231,7 +238,7 @@ func TestRichTextImageDegradesToLinkedAltText(t *testing.T) {
 // nesting deeper than 6 to level 6".
 func TestRichTextQuoteDepthClamps(t *testing.T) {
 	md := "> 1\n> > 2\n> > > 3\n> > > > 4\n> > > > > 5\n> > > > > > 6\n> > > > > > > 7\n> > > > > > > > 8"
-	content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+	content, facets, _ := todayRichText(md, "", 10000, 100000)
 	assert.Equal(t, "1\n\n2\n\n3\n\n4\n\n5\n\n6\n\n7\n\n8", content)
 
 	quotes := findFacets(t, facets, "blockquote")
@@ -248,7 +255,7 @@ func TestRichTextQuoteDepthClamps(t *testing.T) {
 // resumed text must not be swallowed into either neighbor).
 func TestRichTextQuoteResumesAfterNested(t *testing.T) {
 	md := "> before\n>\n> > inner\n>\n> after"
-	content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+	content, facets, _ := todayRichText(md, "", 10000, 100000)
 	assert.Equal(t, "before\n\ninner\n\nafter", content)
 
 	quotes := findFacets(t, facets, "blockquote")
@@ -266,7 +273,7 @@ func TestRichTextQuoteResumesAfterNested(t *testing.T) {
 // the heading annotated by containment — cross-type nesting is allowed.
 func TestRichTextQuoteCoversConsecutiveBlocks(t *testing.T) {
 	md := "> ## Title\n>\n> first para\n>\n> second para"
-	content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+	content, facets, _ := todayRichText(md, "", 10000, 100000)
 	assert.Equal(t, "Title\n\nfirst para\n\nsecond para", content)
 
 	quote := requireOneFacet(t, facets, "blockquote")
@@ -283,7 +290,7 @@ func TestRichTextQuoteCoversConsecutiveBlocks(t *testing.T) {
 // range on whole lines.
 func TestRichTextQuoteThroughListStaysDisjoint(t *testing.T) {
 	md := "> before\n> - item\n>   > deep\n> after"
-	content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+	content, facets, _ := todayRichText(md, "", 10000, 100000)
 	assert.Equal(t, "before\n\n• item\n\ndeep\nafter", content)
 
 	quotes := findFacets(t, facets, "blockquote")
@@ -313,13 +320,13 @@ func TestRichTextQuoteThroughListStaysDisjoint(t *testing.T) {
 // marker to stay whole-line — readers render "• title" as a heading line,
 // which is the intended degradation.
 func TestRichTextBlockFacetsInListItems(t *testing.T) {
-	content, facets, _ := bridgedRichText("- # title", "", 10000, 100000)
+	content, facets, _ := todayRichText("- # title", "", 10000, 100000)
 	assert.Equal(t, "• title", content)
 	heading := requireOneFacet(t, facets, "heading")
 	assert.Equal(t, "• title", facetText(t, content, heading))
 	requireWholeLines(t, content, heading)
 
-	content, facets, _ = bridgedRichText("- ```\n  code\n  ```", "", 10000, 100000)
+	content, facets, _ = todayRichText("- ```\n  code\n  ```", "", 10000, 100000)
 	assert.Equal(t, "• code", content)
 	code := requireOneFacet(t, facets, "codeBlock")
 	assert.Equal(t, "• code", facetText(t, content, code))
@@ -328,7 +335,7 @@ func TestRichTextBlockFacetsInListItems(t *testing.T) {
 
 func TestRichTextLists(t *testing.T) {
 	md := "- one\n- two\n  - sub\n\n3. third\n4. fourth"
-	content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+	content, facets, _ := todayRichText(md, "", 10000, 100000)
 	assert.Equal(t, "• one\n• two\n  • sub\n\n3. third\n4. fourth", content,
 		"list markers are normalized into the text (ordinals keep the source start)")
 	assert.Empty(t, facets, "lists carry no facet by design")
@@ -336,7 +343,7 @@ func TestRichTextLists(t *testing.T) {
 
 func TestRichTextTableDegradesToCodeBlock(t *testing.T) {
 	md := "| Name | Age |\n|------|-----|\n| **Bob** | 42 |"
-	content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+	content, facets, _ := todayRichText(md, "", 10000, 100000)
 	assert.Equal(t, "Name | Age\n--- | ---\nBob | 42", content)
 
 	require.Len(t, facets, 1, "a table is exactly one codeBlock facet, no inline facets inside")
@@ -347,7 +354,7 @@ func TestRichTextTableDegradesToCodeBlock(t *testing.T) {
 
 func TestRichTextHeadingIsSingleLine(t *testing.T) {
 	// Setext headings may span source lines; the facet must cover one line.
-	content, facets, _ := bridgedRichText("Two\nLines\n===", "", 10000, 100000)
+	content, facets, _ := todayRichText("Two\nLines\n===", "", 10000, 100000)
 	assert.Equal(t, "Two Lines", content)
 	heading := requireOneFacet(t, facets, "heading")
 	assert.Equal(t, "Two Lines", facetText(t, content, heading))
@@ -356,7 +363,7 @@ func TestRichTextHeadingIsSingleLine(t *testing.T) {
 
 func TestRichTextCodeLanguageOverCapDropped(t *testing.T) {
 	lang := strings.Repeat("x", maxCodeLanguageBytes+1)
-	content, facets, _ := bridgedRichText("```"+lang+"\ncode\n```", "", 10000, 100000)
+	content, facets, _ := todayRichText("```"+lang+"\ncode\n```", "", 10000, 100000)
 	assert.Equal(t, "code", content)
 	code := requireOneFacet(t, facets, "codeBlock")
 	_, hasLang := facetFeatures(t, code)[0]["language"]
@@ -365,14 +372,14 @@ func TestRichTextCodeLanguageOverCapDropped(t *testing.T) {
 }
 
 func TestRichTextHardBreaksAndRules(t *testing.T) {
-	content, _, _ := bridgedRichText("one  \ntwo<br>three\n\n---\n\nfour", "", 10000, 100000)
+	content, _, _ := todayRichText("one  \ntwo<br>three\n\n---\n\nfour", "", 10000, 100000)
 	assert.Equal(t, "one\ntwo\nthree\n\n———\n\nfour", content)
 }
 
 // TestRichTextPlainTextPassesThrough: a body with no markup at all converts
 // to itself with no facets — the overwhelmingly common case.
 func TestRichTextPlainTextPassesThrough(t *testing.T) {
-	content, facets, _ := bridgedRichText("just words, 5 > 3, nothing else", "", 10000, 100000)
+	content, facets, _ := todayRichText("just words, 5 > 3, nothing else", "", 10000, 100000)
 	assert.Equal(t, "just words, 5 > 3, nothing else", content)
 	assert.Nil(t, facets)
 }
@@ -382,15 +389,15 @@ func TestRichTextPlainTextPassesThrough(t *testing.T) {
 // in a field clients treat as plaintext — so the fallback can come out
 // empty, and callers treat "" as no content.
 func TestRichTextHTMLOnlyBodyFallsBack(t *testing.T) {
-	content, facets, _ := bridgedRichText("<details></details>", "", 10000, 100000)
+	content, facets, _ := todayRichText("<details></details>", "", 10000, 100000)
 	assert.Equal(t, "", content)
 	assert.Nil(t, facets)
 
-	content, facets, _ = bridgedRichText("<details>visible</details>", "", 10000, 100000)
+	content, facets, _ = todayRichText("<details>visible</details>", "", 10000, 100000)
 	assert.Equal(t, "visible", content)
 	assert.Nil(t, facets)
 
-	content, _, _ = bridgedRichText("<img onerror=alert(1) src=x>", "", 10000, 100000)
+	content, _, _ = todayRichText("<img onerror=alert(1) src=x>", "", 10000, 100000)
 	assert.Equal(t, "", content, "a lone active tag must not survive the fallback")
 }
 
@@ -400,17 +407,17 @@ func TestRichTextHTMLOnlyBodyFallsBack(t *testing.T) {
 // dropping it silently would be a regression). <br> variants beyond the bare
 // tag must still break the line, and unsafe anchor schemes get no facet.
 func TestRichTextRawHTMLAnchorsAndBreaks(t *testing.T) {
-	content, facets, _ := bridgedRichText(
+	content, facets, _ := todayRichText(
 		`before <a href="https://keep.example/x">linked words</a> after`, "", 10000, 100000)
 	assert.Equal(t, "before linked words after", content)
 	link := requireOneFacet(t, facets, "link")
 	assert.Equal(t, "linked words", facetText(t, content, link))
 	assert.Equal(t, "https://keep.example/x", facetFeatures(t, link)[0]["uri"])
 
-	content, _, _ = bridgedRichText(`two<br clear="all">three`, "", 10000, 100000)
+	content, _, _ = todayRichText(`two<br clear="all">three`, "", 10000, 100000)
 	assert.Equal(t, "two\nthree", content)
 
-	content, facets, _ = bridgedRichText(`<a href="javascript:alert(1)">x</a>`, "", 10000, 100000)
+	content, facets, _ = todayRichText(`<a href="javascript:alert(1)">x</a>`, "", 10000, 100000)
 	assert.Equal(t, "x", content)
 	assert.Empty(t, findFacets(t, facets, "link"),
 		"an unsafe anchor scheme keeps the text but gets no facet")
@@ -418,7 +425,7 @@ func TestRichTextRawHTMLAnchorsAndBreaks(t *testing.T) {
 
 // TestRichTextCRLFCodeBlock: \r\n line endings must never leak into records.
 func TestRichTextCRLFCodeBlock(t *testing.T) {
-	content, facets, _ := bridgedRichText("```\nline1\r\nline2\r\n```", "", 10000, 100000)
+	content, facets, _ := todayRichText("```\nline1\r\nline2\r\n```", "", 10000, 100000)
 	assert.Equal(t, "line1\nline2", content)
 	assert.NotContains(t, content, "\r")
 	code := requireOneFacet(t, facets, "codeBlock")
@@ -426,7 +433,7 @@ func TestRichTextCRLFCodeBlock(t *testing.T) {
 }
 
 func TestRichTextHTMLBlockKeepsVisibleText(t *testing.T) {
-	content, _, _ := bridgedRichText("<div>kept text</div>\n\nafter", "", 10000, 100000)
+	content, _, _ := todayRichText("<div>kept text</div>\n\nafter", "", 10000, 100000)
 	assert.Contains(t, content, "kept text")
 	assert.Contains(t, content, "after")
 	assert.NotContains(t, content, "<div>")
@@ -438,7 +445,7 @@ func TestRichTextHTMLBlockKeepsVisibleText(t *testing.T) {
 func TestRichTextTruncationClampsFacets(t *testing.T) {
 	md := "aaaa **bbbb** cccc **dddd**"
 	// A grapheme cap of 12 keeps 11 clusters plus the ellipsis.
-	content, facets, _ := bridgedRichText(md, "", 12, 100000)
+	content, facets, _ := todayRichText(md, "", 12, 100000)
 	assert.Equal(t, "aaaa bbbb c…", content)
 
 	bolds := findFacets(t, facets, "bold")
@@ -446,7 +453,7 @@ func TestRichTextTruncationClampsFacets(t *testing.T) {
 	assert.Equal(t, "bbbb", facetText(t, content, bolds[0]))
 
 	// A facet straddling the cut clamps to the kept prefix.
-	content, facets, _ = bridgedRichText("aaaa **bbbb**", "", 8, 100000)
+	content, facets, _ = todayRichText("aaaa **bbbb**", "", 8, 100000)
 	assert.Equal(t, "aaaa bb…", content)
 	bolds = findFacets(t, facets, "bold")
 	require.Len(t, bolds, 1)
@@ -461,7 +468,7 @@ func TestRichTextTruncationClampsFacets(t *testing.T) {
 func TestRichTextTruncationMidRuneClamp(t *testing.T) {
 	for _, punct := range []string{"’", "™"} {
 		// The grapheme cap cuts right where the next original char is punct.
-		content, facets, _ := bridgedRichText("aaaa **bb"+punct+"x** more", "", 8, 100000)
+		content, facets, _ := todayRichText("aaaa **bb"+punct+"x** more", "", 8, 100000)
 		assert.Equal(t, "aaaa bb…", content)
 		require.True(t, utf8.ValidString(content))
 		for _, f := range facets {
@@ -481,7 +488,7 @@ func TestRichTextTruncationMidRuneClamp(t *testing.T) {
 // newline the convention forbids.
 func TestRichTextByteCapTruncation(t *testing.T) {
 	md := "line one\n\n> quoted line\n\nmore text here"
-	content, facets, _ := bridgedRichText(md, "", 100000, 23)
+	content, facets, _ := todayRichText(md, "", 100000, 23)
 	assert.Equal(t, "line one\n\nquoted line", content)
 	assert.False(t, strings.HasSuffix(content, "\n"))
 	for _, f := range facets {
@@ -496,14 +503,14 @@ func TestRichTextByteCapTruncation(t *testing.T) {
 // nesting bomb converts quickly and without panic. Below the guard the
 // emitted levels still clamp at the lexicon's 6.
 func TestRichTextDeepQuoteNestingBounded(t *testing.T) {
-	content, facets, _ := bridgedRichText(strings.Repeat("> ", 60)+"deep", "", 10000, 100000)
+	content, facets, _ := todayRichText(strings.Repeat("> ", 60)+"deep", "", 10000, 100000)
 	assert.Equal(t, "deep", content)
 	quote := requireOneFacet(t, facets, "blockquote")
 	assert.Equal(t, maxQuoteLevel, facetFeatures(t, quote)[0]["level"])
 
 	// 500 levels sails past maxRenderDepth: whatever comes out, it must come
 	// out fast, panic-free, and with every facet in bounds.
-	content, facets, _ = bridgedRichText(strings.Repeat("> ", 500)+"deep", "", 10000, 100000)
+	content, facets, _ = todayRichText(strings.Repeat("> ", 500)+"deep", "", 10000, 100000)
 	for _, f := range facets {
 		facetText(t, content, f)
 	}
@@ -514,7 +521,7 @@ func TestRichTextDeepQuoteNestingBounded(t *testing.T) {
 // rune boundary.
 func TestRichTextOverCapInputTruncated(t *testing.T) {
 	md := strings.Repeat("wörd ", 3000) // 18000 bytes, far past 1000+parseSlack
-	content, _, _ := bridgedRichText(md, "", 100000, 1000)
+	content, _, _ := todayRichText(md, "", 100000, 1000)
 	assert.LessOrEqual(t, len(content), 1000)
 	assert.True(t, utf8.ValidString(content))
 	assert.True(t, strings.HasPrefix(content, "wörd wörd"))
@@ -525,8 +532,8 @@ func TestRichTextFacetCap(t *testing.T) {
 	for range 250 {
 		sb.WriteString("**b** ")
 	}
-	content, facets, dropped := bridgedRichText(sb.String(), "", 10000, 100000)
-	assert.Len(t, facets, maxFacets, "facet list must cap at the lexicon's 200")
+	content, facets, dropped := todayRichText(sb.String(), "", 10000, 100000)
+	require.Len(t, facets, maxFacets, "facet list must cap at the lexicon's 200")
 	assert.Equal(t, 50, dropped, "250 bold facets less the 200 kept")
 	// The kept facets are the EARLIEST ones: the first facet sits at the
 	// first span's offset and starts strictly increase from there.
@@ -544,7 +551,7 @@ func TestRichTextFacetCap(t *testing.T) {
 // TestRichTextDuplicateFeatureDeduped: ****x**** parses as nested bolds on
 // one range; a repeated $type on a merged facet adds nothing.
 func TestRichTextDuplicateFeatureDeduped(t *testing.T) {
-	content, facets, dropped := bridgedRichText("****x****", "", 10000, 100000)
+	content, facets, dropped := todayRichText("****x****", "", 10000, 100000)
 	assert.Equal(t, "x", content)
 	require.Len(t, facets, 1)
 	assert.Equal(t, 0, dropped, "a merged duplicate is not a cap drop")
@@ -554,7 +561,7 @@ func TestRichTextDuplicateFeatureDeduped(t *testing.T) {
 }
 
 func TestRichTextEmptyAndBlank(t *testing.T) {
-	content, facets, _ := bridgedRichText("", "", 10000, 100000)
+	content, facets, _ := todayRichText("", "", 10000, 100000)
 	assert.Equal(t, "", content)
 	assert.Nil(t, facets)
 }
@@ -603,7 +610,7 @@ func TestRichTextKitchenSinkInBounds(t *testing.T) {
 		"> > 1. press\n> > 2. wait\n\n" +
 		"| a | b |\n|---|---|\n| é | 🚀 |\n\n" +
 		"```rust\nfn main() {}\n```\n\n- • weird\n- \\*escaped\\*\n\n---\n\ndone `x` ~~y~~"
-	content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+	content, facets, _ := todayRichText(md, "", 10000, 100000)
 	require.NotEmpty(t, facets)
 	for _, f := range facets {
 		facetText(t, content, f) // asserts bounds
@@ -705,7 +712,7 @@ func TestMaterializeCommentTelegramSpoilerOnlyFromPyLova(t *testing.T) {
 // literal ":::" lines and the hidden content rendered revealed.
 func TestRichTextSpoilerContainer(t *testing.T) {
 	md := "before\n\n::: spoiler Bonus Panel\nthe **hidden** thing\n:::\n\nafter"
-	content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+	content, facets, _ := todayRichText(md, "", 10000, 100000)
 
 	assert.Equal(t, "before\n\nthe hidden thing\n\nafter", content)
 	assert.NotContains(t, content, ":::")
@@ -721,7 +728,7 @@ func TestRichTextSpoilerContainer(t *testing.T) {
 }
 
 func TestRichTextSpoilerWithoutTitle(t *testing.T) {
-	content, facets, _ := bridgedRichText("::: spoiler\nhidden\n:::", "", 10000, 100000)
+	content, facets, _ := todayRichText("::: spoiler\nhidden\n:::", "", 10000, 100000)
 	assert.Equal(t, "hidden", content)
 	feature := facetFeatures(t, requireOneFacet(t, facets, "spoiler"))[0]
 	_, hasReason := feature["reason"]
@@ -733,7 +740,7 @@ func TestRichTextSpoilerWithoutTitle(t *testing.T) {
 // truncated to the lexicon's 32 graphemes rather than discarded.
 func TestRichTextSpoilerReasonTruncated(t *testing.T) {
 	title := strings.Repeat("ő", 60)
-	content, facets, _ := bridgedRichText("::: spoiler "+title+"\nhidden\n:::", "", 10000, 100000)
+	content, facets, _ := todayRichText("::: spoiler "+title+"\nhidden\n:::", "", 10000, 100000)
 	assert.Equal(t, "hidden", content)
 
 	reason, ok := facetFeatures(t, requireOneFacet(t, facets, "spoiler"))[0]["reason"].(string)
@@ -745,7 +752,7 @@ func TestRichTextSpoilerReasonTruncated(t *testing.T) {
 // TestRichTextSpoilerUnclosed: markdown-it closes an open container at end of
 // input; so must we, or a missing fence would swallow the facet entirely.
 func TestRichTextSpoilerUnclosed(t *testing.T) {
-	content, facets, _ := bridgedRichText("::: spoiler Ending\nhidden", "", 10000, 100000)
+	content, facets, _ := todayRichText("::: spoiler Ending\nhidden", "", 10000, 100000)
 	assert.Equal(t, "hidden", content)
 	assert.Equal(t, "hidden", facetText(t, content, requireOneFacet(t, facets, "spoiler")))
 }
@@ -754,7 +761,7 @@ func TestRichTextSpoilerUnclosed(t *testing.T) {
 // three sibling containers, each its own range.
 func TestRichTextSpoilerSiblingsStayDisjoint(t *testing.T) {
 	md := "::: spoiler One\nfirst\n:::\n\n::: spoiler Two\nsecond\n:::"
-	content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+	content, facets, _ := todayRichText(md, "", 10000, 100000)
 	assert.Equal(t, "first\n\nsecond", content)
 
 	spoilers := findFacets(t, facets, "spoiler")
@@ -777,7 +784,7 @@ func TestRichTextNonSpoilerContainerStaysText(t *testing.T) {
 		"::: warning Careful\nbody\n:::",
 		":::spoilered Nope\nbody\n:::",
 	} {
-		content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+		content, facets, _ := todayRichText(md, "", 10000, 100000)
 		assert.Contains(t, content, "body")
 		assert.Empty(t, findFacets(t, facets, "spoiler"), "input %q must not open a spoiler", md)
 	}
@@ -802,7 +809,7 @@ func requireNoSpoilerReason(t *testing.T, spoiler any) {
 }
 
 func TestRichTextRedditSpoilerInline(t *testing.T) {
-	content, facets, _ := bridgedRichText("a >!secret!< b", "", 10000, 100000)
+	content, facets, _ := todayRichText("a >!secret!< b", "", 10000, 100000)
 
 	assert.Equal(t, "a secret b", content)
 	spoiler := requireOneFacet(t, facets, "spoiler")
@@ -826,7 +833,7 @@ func TestRichTextRedditSpoilerTrimAndMultiple(t *testing.T) {
 		{"empty pair stays literal", ">! !< and >!x!<", ">! !< and x", []string{"x"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			content, facets, _ := bridgedRichText(tc.md, "", 10000, 100000)
+			content, facets, _ := todayRichText(tc.md, "", 10000, 100000)
 
 			assert.Equal(t, tc.wantContent, content)
 			spoilers := findFacets(t, facets, "spoiler")
@@ -855,7 +862,7 @@ func TestRichTextRedditSpoilerAtLineStart(t *testing.T) {
 		{"inside a real quote", "> quoted >!x!<", "quoted x", "x", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			content, facets, _ := bridgedRichText(tc.md, "", 10000, 100000)
+			content, facets, _ := todayRichText(tc.md, "", 10000, 100000)
 
 			assert.Equal(t, tc.wantContent, content)
 			spoiler := requireOneFacet(t, facets, "spoiler")
@@ -873,7 +880,7 @@ func TestRichTextRedditSpoilerAtLineStart(t *testing.T) {
 // TestRichTextRedditSpoilerInlineMarkup: PyLova's <tg-spoiler> wraps the raw
 // text before markdown, so markup inside the spoiler still renders.
 func TestRichTextRedditSpoilerInlineMarkup(t *testing.T) {
-	content, facets, _ := bridgedRichText(">!the **hidden** thing!<", "", 10000, 100000)
+	content, facets, _ := todayRichText(">!the **hidden** thing!<", "", 10000, 100000)
 
 	assert.Equal(t, "the hidden thing", content)
 	assert.Equal(t, "the hidden thing", facetText(t, content, requireOneFacet(t, facets, "spoiler")))
@@ -900,7 +907,7 @@ func TestRichTextRedditSpoilerStaysLiteral(t *testing.T) {
 		{"empty between delimiters", "a >!!< b", "a >!!< b", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			content, facets, _ := bridgedRichText(tc.md, "", 10000, 100000)
+			content, facets, _ := todayRichText(tc.md, "", 10000, 100000)
 
 			if tc.wantContent != "" {
 				assert.Equal(t, tc.wantContent, content)
@@ -940,7 +947,7 @@ func TestRichTextRedditSpoilerQuoteContinuation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var content string
 			var facets []any
-			require.NotPanics(t, func() { content, facets, _ = bridgedRichText(tc.md, "", 10000, 100000) })
+			require.NotPanics(t, func() { content, facets, _ = todayRichText(tc.md, "", 10000, 100000) })
 
 			assert.Equal(t, tc.wantContent, content)
 			assert.Equal(t, tc.wantContent, facetText(t, content, requireOneFacet(t, facets, "blockquote")))
@@ -976,7 +983,7 @@ func TestRichTextTelegramSpoiler(t *testing.T) {
 		{"!< does not close it", "x ||a!< y", "x ||a!< y", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			content, facets, _ := bridgedRichText(tc.md, pylovaPlatform, 10000, 100000)
+			content, facets, _ := todayRichText(tc.md, pylovaPlatform, 10000, 100000)
 
 			assert.Equal(t, tc.wantContent, content)
 			spoilers := findFacets(t, facets, "spoiler")
@@ -996,7 +1003,7 @@ func TestRichTextTelegramSpoiler(t *testing.T) {
 func TestRichTextTelegramSpoilerOnlyForPyLova(t *testing.T) {
 	for _, platform := range []string{"", "lemmy", "piefed", "mbin"} {
 		t.Run("platform "+platform, func(t *testing.T) {
-			content, facets, _ := bridgedRichText("use a || b || c in shell", platform, 10000, 100000)
+			content, facets, _ := todayRichText("use a || b || c in shell", platform, 10000, 100000)
 
 			assert.Equal(t, "use a || b || c in shell", content)
 			assert.Empty(t, facets)
@@ -1041,7 +1048,7 @@ func TestRedditSpoilerOpenerRecordsLineEnd(t *testing.T) {
 // BenchmarkRichTextRedditSpoilerPendingOpener: while an opener waits for its
 // closer, every later `>` or `!` on the line asks whether the pair can still
 // close. These are the adversarial single-line inputs at the post size
-// bridgedRichText parses (the content byte cap plus parseSlack, as
+// convertRichText parses (the content byte cap plus parseSlack, as
 // fillPostContent calls it); TestRedditSpoilerOpenerOnLine pins the O(1)
 // check that keeps them linear.
 func BenchmarkRichTextRedditSpoilerPendingOpener(b *testing.B) {
@@ -1056,7 +1063,7 @@ func BenchmarkRichTextRedditSpoilerPendingOpener(b *testing.B) {
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			for b.Loop() {
-				bridgedRichText(tc.md, "", apobject.MaximumPostContentGraphemes, apobject.MaximumPostContentBytes)
+				todayRichText(tc.md, "", apobject.MaximumPostContentGraphemes, apobject.MaximumPostContentBytes)
 			}
 		})
 	}
@@ -1070,7 +1077,7 @@ func BenchmarkRichTextRedditSpoilerPendingOpener(b *testing.B) {
 // render time — so without the plaintext post-pass the stored text reads as a
 // URL and carries no facet at all.
 func TestRichTextEscapedURLStillLinks(t *testing.T) {
-	content, facets, _ := bridgedRichText(`see https\://piefed.social/post/1258520 now`, "", 10000, 100000)
+	content, facets, _ := todayRichText(`see https\://piefed.social/post/1258520 now`, "", 10000, 100000)
 	assert.Equal(t, "see https://piefed.social/post/1258520 now", content)
 
 	link := requireOneFacet(t, facets, "link")
@@ -1082,7 +1089,7 @@ func TestRichTextEscapedURLStillLinks(t *testing.T) {
 // pick up a post-pass facet — two identical ranges would merge into one facet
 // carrying the same feature twice.
 func TestRichTextAutoLinkNotDoubled(t *testing.T) {
-	content, facets, _ := bridgedRichText("go to https://example.com/p now", "", 10000, 100000)
+	content, facets, _ := todayRichText("go to https://example.com/p now", "", 10000, 100000)
 	require.Len(t, findFacets(t, facets, "link"), 1)
 	assert.Equal(t, "https://example.com/p", facetText(t, content, facets[0]))
 }
@@ -1095,7 +1102,7 @@ func TestRichTextURLInCodeNotLinkified(t *testing.T) {
 		"```\nhttps://example.com/p\n```",
 		"    https://example.com/p",
 	} {
-		content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+		content, facets, _ := todayRichText(md, "", 10000, 100000)
 		assert.Contains(t, content, "https://example.com/p")
 		assert.Empty(t, findFacets(t, facets, "link"), "code must not linkify: %q", md)
 	}
@@ -1105,7 +1112,7 @@ func TestRichTextURLInCodeNotLinkified(t *testing.T) {
 // URL-ish, the author's chosen destination wins — the post-pass must not
 // re-point it at the text.
 func TestRichTextURLTextKeepsAuthorDestination(t *testing.T) {
-	content, facets, _ := bridgedRichText("[https://decoy.example](https://real.example/p)", "", 10000, 100000)
+	content, facets, _ := todayRichText("[https://decoy.example](https://real.example/p)", "", 10000, 100000)
 	assert.Equal(t, "https://decoy.example", content)
 
 	links := findFacets(t, facets, "link")
@@ -1123,7 +1130,7 @@ func TestRichTextBareURLTailTrimmed(t *testing.T) {
 		{`(see https\://example.com/p)`, "https://example.com/p"},
 		{`see https\://en.wikipedia.org/wiki/Foo_(bar)`, "https://en.wikipedia.org/wiki/Foo_(bar)"},
 	} {
-		content, facets, _ := bridgedRichText(tc.md, "", 10000, 100000)
+		content, facets, _ := todayRichText(tc.md, "", 10000, 100000)
 		link := requireOneFacet(t, facets, "link")
 		assert.Equal(t, tc.want, facetText(t, content, link), "input %q", tc.md)
 		assert.Equal(t, tc.want, facetFeatures(t, link)[0]["uri"], "input %q", tc.md)
@@ -1135,7 +1142,7 @@ func TestRichTextBareURLTailTrimmed(t *testing.T) {
 // than exhaust the stack, and every surviving facet must stay in bounds.
 func TestRichTextDeepSpoilerNestingBounded(t *testing.T) {
 	md := strings.Repeat("::: spoiler x\n", 5000) + "deep"
-	content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+	content, facets, _ := todayRichText(md, "", 10000, 100000)
 	for _, f := range facets {
 		facetText(t, content, f) // asserts bounds
 	}
@@ -1146,7 +1153,7 @@ func TestRichTextDeepSpoilerNestingBounded(t *testing.T) {
 // still gets exactly one facet.
 func TestRichTextManyURLsAroundCode(t *testing.T) {
 	md := strings.Repeat("`https://code.example/x` https\\://bare.example/y\n\n", 500)
-	content, facets, _ := bridgedRichText(md, "", 10000, 100000)
+	content, facets, _ := todayRichText(md, "", 10000, 100000)
 	for _, f := range facets {
 		facetText(t, content, f) // asserts bounds
 	}
@@ -1182,4 +1189,27 @@ func TestMaterializePostStoresSpoilerFacet(t *testing.T) {
 	// the converter-level tests already pin.
 	spoiler := requireOneFacet(t, facets, "spoiler")
 	assert.Equal(t, "Transcript", facetFeatures(t, spoiler)[0]["reason"])
+}
+
+// TestRichTextNoImageBodiesHaveNoPlacements: a body with no inline image
+// converts to today's text and returns no image placement.
+func TestRichTextNoImageBodiesHaveNoPlacements(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		md       string
+		wantText string
+	}{
+		{"plain", "just words", "just words"},
+		{"bold and italic", "**b** and *i*", "b and i"},
+		{"link", "see [text](https://x.example/p)", "see text"},
+		{"spoiler", "::: spoiler T\nhidden\n:::", "hidden"},
+		{"code block", "```\ncode\n```", "code"},
+		{"table", "| a | b |\n|---|---|\n| c | d |", "a | b\n--- | ---\nc | d"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := convertRichText(tc.md, "", 10000, 100000)
+			assert.Equal(t, tc.wantText, r.text)
+			assert.Empty(t, r.placements)
+		})
+	}
 }

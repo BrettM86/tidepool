@@ -48,8 +48,8 @@ var (
 // onlyCIDs is not nil, the only blob CIDs to store: media whose final bytes
 // have another CID is not stored and yields no blob. A direct post's media
 // is also bounded: fetchDeadline, when set, ends every origin download (not
-// the store), and imageAttempts, when positive, caps the image attachments
-// fetched, failures included.
+// the store), and imageAttempts, when positive, caps the images fetched
+// (attachments and inline images together), failures included.
 type mediaTarget struct {
 	did           string
 	subjectURI    string

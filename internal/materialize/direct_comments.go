@@ -6,6 +6,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"math"
+	"time"
 
 	"tidepool/internal/ap"
 	"tidepool/internal/apobject"
@@ -25,8 +26,8 @@ var (
 	// a record holds facets; storing it would cut its text at the first
 	// spoiler that does not fit.
 	ErrTooManySpoilers = stderrors.New("materialize: comment has more spoilers than a record holds facets")
-	// ErrCommentEmpty: the comment converts to no text (an image-only
-	// reply, say); a comment record needs content.
+	// ErrCommentEmpty: the comment converts to no text and no inline image
+	// (an attachment-only reply, say); a comment record needs content.
 	ErrCommentEmpty = stderrors.New("materialize: comment has no text")
 	// ErrCommentUndated: the Note has no usable published time, which the
 	// record key is derived from.
@@ -63,8 +64,11 @@ type DirectCommentSideEffect func(ctx context.Context, tx *sql.Tx, commit Direct
 // published time ErrCommentUndated. An author EnsureActor skips is
 // ErrAuthorNotBridgeable (still a skip). The author is bridged through
 // EnsureActor (and so through the mint gate) outside any transaction; then
-// the record, its ap_objects mapping and sideEffect commit in one
-// transaction.
+// the comment's inline images are fetched into the author's repo under the
+// comment's media subject URI, bounded like a direct post's media (the
+// direct media budget and attempt cap), and a byte-store failure fails the
+// comment. Last, the record, its ap_objects mapping and sideEffect commit
+// in one transaction.
 func (m *Materializer) WriteDirectComment(ctx context.Context, note *ap.Object, reply map[string]any, communityDID string,
 	sideEffect DirectCommentSideEffect) (*Result, error) {
 	rkey, err := recordRKey(note)
@@ -87,7 +91,8 @@ func (m *Materializer) WriteDirectComment(ctx context.Context, note *ap.Object, 
 	}
 	// No caps: the whole text is converted, so the bounds are checked on all
 	// of it and the only cut left is the spoiler overflow's.
-	body, whole, facets, dropped := bridgedRichTextUncut(content, m.originPlatform(ctx, note), math.MaxInt32, math.MaxInt32)
+	converted := convertRichText(content, m.originPlatform(ctx, note), math.MaxInt32, math.MaxInt32)
+	body, whole := converted.text, converted.uncut
 	switch {
 	case whole == "":
 		return nil, ErrCommentEmpty
@@ -96,7 +101,6 @@ func (m *Materializer) WriteDirectComment(ctx context.Context, note *ap.Object, 
 	case body != whole:
 		return nil, ErrTooManySpoilers
 	}
-	m.logFacetCapDrop(note.ID, dropped, len(facets))
 
 	existing, err := m.objects.GetByAPID(ctx, note.ID)
 	switch {
@@ -119,6 +123,20 @@ func (m *Materializer) WriteDirectComment(ctx context.Context, note *ap.Object, 
 			authorDID = existing.AuthorDID
 		}
 	}
+	subjectURI, err := m.mediaSubjectURI(ctx, did, CollectionComment, rkey, communityDID)
+	if err != nil {
+		return nil, err
+	}
+	held, err := m.heldCommentImages(ctx, existing, did, rkey)
+	if err != nil {
+		return nil, err
+	}
+	facets, embed, sources, err := m.placeHeldCommentImages(ctx, note.ID, mediaTarget{did: did, subjectURI: subjectURI,
+		fetchDeadline: time.Now().Add(m.directMediaBudget), imageAttempts: maxDirectPostImageAttempts}, held,
+		converted.facets, converted.placements, converted.dropped)
+	if err != nil {
+		return nil, err
+	}
 	record := map[string]any{
 		"$type":     CollectionComment,
 		"reply":     reply,
@@ -128,6 +146,9 @@ func (m *Materializer) WriteDirectComment(ctx context.Context, note *ap.Object, 
 	if len(facets) > 0 {
 		record["facets"] = facets
 	}
+	if embed != nil {
+		record["embed"] = embed
+	}
 	if langs := recordLangs(note); len(langs) > 0 {
 		record["langs"] = langs
 	}
@@ -136,9 +157,10 @@ func (m *Materializer) WriteDirectComment(ctx context.Context, note *ap.Object, 
 	}
 	atURI := "at://" + did + "/" + CollectionComment + "/" + rkey
 	return m.commitRecordWith(ctx, did, CollectionComment, rkey, record, note, authorDID, communityDID,
-		func(ctx context.Context, tx *sql.Tx, res *repo.CommitResult) error {
-			return sideEffect(ctx, tx, DirectCommentCommit{ATURI: atURI, AuthorDID: authorDID, CID: res.RecordCID, Record: record})
-		})
+		m.withImageSources(did, CollectionComment, rkey, sources,
+			func(ctx context.Context, tx *sql.Tx, res *repo.CommitResult) error {
+				return sideEffect(ctx, tx, DirectCommentCommit{ATURI: atURI, AuthorDID: authorDID, CID: res.RecordCID, Record: record})
+			}))
 }
 
 // DeleteDirectComment applies the author's delete of the direct comment

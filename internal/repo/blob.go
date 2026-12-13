@@ -9,6 +9,7 @@ import (
 	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/ipfs/go-cid"
+	"github.com/lib/pq"
 	"github.com/multiformats/go-multihash"
 
 	"tidepool/internal/blobstore"
@@ -106,7 +107,8 @@ func (m *Manager) PutRecordBlob(ctx context.Context, did, subjectURI, mimeType s
 }
 
 // IndexBlobRefs rebuilds did's blob reference index from its current
-// records, under the commit lock so no commit of did lands in between. It
+// records, under the commit lock so no commit of did lands in between, and
+// clears the record_image_sources rows of records no longer in the repo. It
 // serves records committed before commits kept the index. A DID with no repo
 // is a no-op.
 func (m *Manager) IndexBlobRefs(ctx context.Context, did string) error {
@@ -124,10 +126,21 @@ func (m *Manager) IndexBlobRefs(ctx context.Context, did string) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM record_blob_refs WHERE did = $1`, did); err != nil {
 			return fmt.Errorf("repo: clear blob refs of %s: %w", did, err)
 		}
+		paths := make([]string, 0, len(entries))
 		for _, entry := range entries {
-			if err := insertRecordBlobRefs(ctx, tx, did, entry.Collection+"/"+entry.Rkey, entry.Value); err != nil {
+			path := entry.Collection + "/" + entry.Rkey
+			paths = append(paths, path)
+			if err := insertRecordBlobRefs(ctx, tx, did, path, entry.Value); err != nil {
 				return err
 			}
+		}
+		// Image source rows cannot be rebuilt from the records (a record
+		// does not carry its source URLs), so only those of records gone
+		// from the repo are cleared.
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM record_image_sources WHERE did = $1 AND NOT (path = ANY($2))`,
+			did, pq.Array(paths)); err != nil {
+			return fmt.Errorf("repo: clear image sources of gone records of %s: %w", did, err)
 		}
 		return nil
 	})
@@ -330,7 +343,7 @@ func (m *Manager) objectMissing(ctx context.Context, did, cidStr string, missing
 
 // writeRecordBlobRefs replaces, in the commit's transaction, the indexed blob
 // references of every record path the commit's ops touch: a delete leaves the
-// path with none, and a create or update indexes the blob CIDs of the new
+// path with none (and clears its record_image_sources rows), and a create or update indexes the blob CIDs of the new
 // record (its pending record block, matched by the op's CID).
 func writeRecordBlobRefs(ctx context.Context, tx *sql.Tx, did string, records []pendingRecord, ops []Op) error {
 	recordBytes := make(map[string][]byte, len(records))
@@ -343,6 +356,10 @@ func writeRecordBlobRefs(ctx context.Context, tx *sql.Tx, did string, records []
 			return fmt.Errorf("repo: clear blob refs of %s/%s: %w", did, op.Path, err)
 		}
 		if op.Action == OpActionDelete {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM record_image_sources WHERE did = $1 AND path = $2`, did, op.Path); err != nil {
+				return fmt.Errorf("repo: clear image sources of %s/%s: %w", did, op.Path, err)
+			}
 			continue
 		}
 		data, ok := recordBytes[op.CID]

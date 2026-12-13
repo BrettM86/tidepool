@@ -138,6 +138,9 @@ type richTextConverter struct {
 	b      strings.Builder
 	sep    string // pending separator, flushed before the next content write
 	facets []facetSpan
+	// placements are the inline images that may become #image facets, in
+	// body order (renderImage).
+	placements []imagePlacement
 
 	// lineStart is the byte offset where the buffer's current line began —
 	// what re-anchors a block facet that starts mid-line (after a list-item
@@ -214,25 +217,50 @@ func linkFeature(uri string) (map[string]any, bool) {
 	return f, true
 }
 
-// bridgedRichText converts a markdown body into the (content, facets) pair a
-// record stores, applying the lexicon's grapheme/byte caps to the text and
-// clamping facets against the truncated result — a byte range that slices
-// outside the content would be dropped by Coves' ingest sanitizer. When
-// conversion yields no visible text at all (a body that was only raw HTML),
-// the markdown is stored tag-stripped (modulo the same caps) with no facets:
-// degraded rendering beats dropped content, but live tags never land in a
-// field clients treat as plaintext — so the result can be empty, and callers
-// must treat "" as no content. platform is the origin host's nodeinfo
-// platform label ("" when unknown); it selects the markdown dialect.
-func bridgedRichText(md, platform string, maxGraphemes, maxBytes int) (string, []any, int) {
-	text, _, facets, dropped := bridgedRichTextUncut(md, platform, maxGraphemes, maxBytes)
-	return text, facets, dropped
+// imagePlacement is an inline markdown image the converter kept as a
+// candidate for an #image facet. start/end are byte offsets into the
+// converted text of the covered text (the alt text, or "image" when the alt is
+// empty). url is the image destination after unescapeMarkdown, already
+// through the http(s) gate. alt is the alt plaintext the converter wrote (""
+// when the author gave none).
+type imagePlacement struct {
+	url        string
+	alt        string
+	start, end int
 }
 
-// bridgedRichTextUncut is bridgedRichText that also returns the text as it
-// stood before the spoiler-overflow cut (equal to text when nothing was cut):
-// a caller that must refuse rather than cut compares the two.
-func bridgedRichTextUncut(md, platform string, maxGraphemes, maxBytes int) (text, uncut string, facets []any, dropped int) {
+// richTextConversion is the converter's result. text is the content after the
+// caps and the spoiler-overflow cut; uncut is the text before that cut (equal
+// to text when nothing was cut), so a caller that must refuse rather than cut
+// compares the two. facets are the finalized wire facets with every placement
+// still carrying its image link, so resolving with no gallery changes
+// nothing. placements are in body order and only those whose link facet
+// survived intact. dropped counts the facets lost to the spoiler cut and the
+// facet cap.
+type richTextConversion struct {
+	text       string
+	uncut      string
+	facets     []any
+	placements []imagePlacement
+	dropped    int
+}
+
+// convertRichText converts a markdown body into the content, facets and image
+// placements a record is built from, applying the lexicon's grapheme/byte
+// caps to the text and clamping facets against the truncated result — a byte
+// range that slices outside the content would be dropped by Coves' ingest
+// sanitizer. When conversion yields no visible text at all (a body that was
+// only raw HTML), the markdown is stored tag-stripped (modulo the same caps)
+// with no facets: degraded rendering beats dropped content, but live tags
+// never land in a field clients treat as plaintext — so the text can be
+// empty, and callers must treat "" as no content. platform is the origin
+// host's nodeinfo platform label ("" when unknown); it selects the markdown
+// dialect.
+//
+// An image stops being a placement (keeping only its link fallback, or
+// nothing) when it lies inside a code or spoiler range, when truncation
+// shortens or removes its text, or when the facet caps discard its link.
+func convertRichText(md, platform string, maxGraphemes, maxBytes int) richTextConversion {
 	// Bound attacker-controlled parse work at the storage cap: the plaintext
 	// is truncated to maxBytes anyway, so parsing beyond the cap (plus slack)
 	// is pure waste. Cut on a rune boundary; truncateText re-caps precisely.
@@ -248,11 +276,12 @@ func bridgedRichTextUncut(md, platform string, maxGraphemes, maxBytes int) (text
 	if platform == pylovaPlatform {
 		markdown = pylovaRichTextMarkdown
 	}
-	plain, spans := richTextFromMarkdown(markdown, md)
+	plain, spans, placements := richTextFromMarkdown(markdown, md)
 	if strings.TrimSpace(plain) == "" {
 		stripped := truncateText(strings.TrimSpace(stripTags(md)), maxGraphemes, maxBytes)
-		return stripped, stripped, nil, 0
+		return richTextConversion{text: stripped, uncut: stripped}
 	}
+	placements = placementsOutsideHiddenRanges(placements, spans)
 	truncated := truncateText(plain, maxGraphemes, maxBytes)
 	if truncated != plain {
 		// The byte-cap path cuts without trimming, so the prefix can end in
@@ -275,20 +304,131 @@ func bridgedRichTextUncut(md, platform string, maxGraphemes, maxBytes int) (text
 			kept--
 		}
 		spans = clampSpans(spans, kept)
+		placements = placementsBefore(placements, kept)
 	}
 	// More distinct spoiler ranges than the facet cap: no selection can keep
 	// them all, and a spoiler's text stored without its facet is shown to
 	// every reader. Cut the text where the first spoiler that cannot fit
 	// begins, so everything left is covered by a kept spoiler facet.
-	uncut = truncated
+	uncut := truncated
+	dropped := 0
 	if cut, over := spoilerOverflowCut(spans); over {
 		before := countFacetRanges(spans)
 		truncated = strings.TrimRight(truncated[:cut], " \n\t")
 		spans = clampSpans(spans, len(truncated))
+		placements = placementsBefore(placements, len(truncated))
 		dropped = before - countFacetRanges(spans)
 	}
 	facets, capped := finalizeFacets(spans)
-	return truncated, uncut, facets, dropped + capped
+	return richTextConversion{
+		text:       truncated,
+		uncut:      uncut,
+		facets:     facets,
+		placements: placementsWithLinkFacet(placements, facets),
+		dropped:    dropped + capped,
+	}
+}
+
+// placementsOutsideHiddenRanges drops the placements inside a #code or
+// #codeBlock range, and those touching a spoiler range. Coves rejects an
+// #image inside a #code range, and a code span as the whole alt
+// (![`x`](url)) renders a #code facet over exactly the image's range, its
+// link intact. An image inside a spoiler would show unhidden, and a
+// spoiler inside an image's alt would move its text into the gallery image's
+// alt with nothing left to hide. Such an image keeps its link.
+func placementsOutsideHiddenRanges(placements []imagePlacement, spans []facetSpan) []imagePlacement {
+	if len(placements) == 0 {
+		return nil
+	}
+	var code, spoiler [][2]int
+	for _, s := range spans {
+		switch s.feature["$type"] {
+		case facetTypePrefix + "code", facetTypePrefix + "codeBlock":
+			code = append(code, [2]int{s.start, s.end})
+		case facetTypePrefix + "spoiler":
+			spoiler = append(spoiler, [2]int{s.start, s.end})
+		}
+	}
+	if len(code) == 0 && len(spoiler) == 0 {
+		return placements
+	}
+	code, spoiler = mergeRanges(code), mergeRanges(spoiler)
+	kept := placements[:0]
+	for _, p := range placements {
+		// Code: the placement lies wholly inside one merged interval. These
+		// ranges come from a tree walk, so they nest or are disjoint: a
+		// placement inside a merged interval is inside one of its ranges.
+		i := sort.Search(len(code), func(i int) bool { return code[i][1] > p.start })
+		if i < len(code) && code[i][0] <= p.start && p.end <= code[i][1] {
+			continue
+		}
+		// Spoiler: the first merged interval ending after the placement's
+		// start intersects it if it starts before the placement's end;
+		// merging keeps intersection with any one range.
+		j := sort.Search(len(spoiler), func(j int) bool { return spoiler[j][1] > p.start })
+		if j < len(spoiler) && spoiler[j][0] < p.end {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	return kept
+}
+
+// mergeRanges sorts the ranges by start and merges the overlapping ones into
+// disjoint intervals.
+func mergeRanges(ranges [][2]int) [][2]int {
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i][0] < ranges[j][0] })
+	var merged [][2]int
+	for _, r := range ranges {
+		if n := len(merged); n > 0 && r[0] < merged[n-1][1] {
+			merged[n-1][1] = max(merged[n-1][1], r[1])
+		} else {
+			merged = append(merged, r)
+		}
+	}
+	return merged
+}
+
+// placementsBefore keeps the placements wholly inside the first kept bytes:
+// one that truncation shortened falls back to its clamped link facet, and
+// one it removed is gone with its link.
+func placementsBefore(placements []imagePlacement, kept int) []imagePlacement {
+	out := placements[:0]
+	for _, p := range placements {
+		if p.end <= kept {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// placementsWithLinkFacet keeps the placements whose link still stands in
+// the finalized facets: a placement whose facet the 200-facet cap discarded,
+// or whose link the 20-feature cap discarded, has nothing to resolve.
+func placementsWithLinkFacet(placements []imagePlacement, facets []any) []imagePlacement {
+	if len(placements) == 0 {
+		return nil
+	}
+	links := make(map[[2]int]any, len(facets))
+	for _, entry := range facets {
+		facet := entry.(map[string]any)
+		for _, feature := range facet["features"].([]any) {
+			if f := feature.(map[string]any); f["$type"] == facetTypePrefix+"link" {
+				links[wireFacetRange(facet)] = f["uri"]
+			}
+		}
+	}
+	var kept []imagePlacement
+	for _, p := range placements {
+		r := [2]int{p.start, p.end}
+		if uri, ok := links[r]; ok && uri == p.url {
+			kept = append(kept, p)
+			// One placement per range: a second would place two images
+			// over the same text.
+			delete(links, r)
+		}
+	}
+	return kept
 }
 
 // clampSpans drops the spans starting at or past kept and shortens the rest
@@ -349,15 +489,16 @@ func countFacetRanges(spans []facetSpan) int {
 }
 
 // richTextFromMarkdown parses markdown and renders it to plaintext plus raw
-// facet spans (unmerged, unsorted — finalizeFacets produces the wire form).
-func richTextFromMarkdown(markdown goldmark.Markdown, md string) (string, []facetSpan) {
+// facet spans (unmerged, unsorted — finalizeFacets produces the wire form)
+// and the inline images' placements in body order.
+func richTextFromMarkdown(markdown goldmark.Markdown, md string) (string, []facetSpan, []imagePlacement) {
 	source := []byte(md)
 	root := markdown.Parser().Parse(text.NewReader(source))
 	c := &richTextConverter{source: source}
 	c.renderBlocks(root, 0)
 	rendered := c.b.String()
 	spans := splitContainingQuotes(rendered, c.facets)
-	return rendered, append(spans, bareURLSpans(rendered, spans)...)
+	return rendered, append(spans, bareURLSpans(rendered, spans)...), c.placements
 }
 
 // bareURLSpans linkifies http(s) URLs that goldmark's Linkify extension never
@@ -822,7 +963,9 @@ func (c *richTextConverter) renderCodeSpan(cs *ast.CodeSpan) {
 
 // renderLink emits the link text (or the URL itself for []() links with no
 // text) with a link facet. Non-http(s) destinations keep their text but get
-// no facet (linkFeature's fail-closed scheme rule).
+// no facet (linkFeature's fail-closed scheme rule). A link whose text is
+// exactly one image placement gets no facet either: the image keeps its own
+// link, and a placed image carries no link at all.
 func (c *richTextConverter) renderLink(l *ast.Link) {
 	// Destinations carry source-level backslash escapes and entities just
 	// like text segments; resolve them before the scheme check and storage
@@ -832,6 +975,9 @@ func (c *richTextConverter) renderLink(l *ast.Link) {
 	c.renderInlines(l)
 	if c.nextPos() == start {
 		c.writeText(uri)
+	}
+	if n := len(c.placements); n > 0 && c.placements[n-1].start == start && c.placements[n-1].end == c.b.Len() {
+		return
 	}
 	if feature, ok := linkFeature(uri); ok {
 		c.addFacet(start, c.b.Len(), feature)
@@ -850,18 +996,30 @@ func (c *richTextConverter) renderAutoLink(al *ast.AutoLink) {
 }
 
 // renderImage degrades an inline image to its alt text ("image" when the
-// author gave none) linked to the image URL — the closest plaintext
-// rendering; the record-level embed path handles actual image display.
+// author gave none) linked to the image URL, and records it as a placement
+// that resolveImagePlacements can turn into an #image facet. An image outside
+// facets (in a table) or failing the http(s) gate is no placement, and an
+// image inside another image's alt text is not one either: the outer image
+// replaces it.
 func (c *richTextConverter) renderImage(img *ast.Image) {
 	uri := unescapeMarkdown(string(img.Destination))
 	start := c.nextPos()
 	c.renderInlines(img)
+	alt := ""
 	if c.nextPos() == start {
 		c.writeText("image")
+	} else {
+		alt = c.b.String()[start:]
 	}
-	if feature, ok := linkFeature(uri); ok {
-		c.addFacet(start, c.b.Len(), feature)
+	feature, ok := linkFeature(uri)
+	if !ok || c.facetsOff {
+		return
 	}
+	c.addFacet(start, c.b.Len(), feature)
+	for n := len(c.placements); n > 0 && c.placements[n-1].start >= start; n-- {
+		c.placements = c.placements[:n-1]
+	}
+	c.placements = append(c.placements, imagePlacement{url: uri, alt: alt, start: start, end: c.b.Len()})
 }
 
 // renderRawHTML drops inline tags (their inner text arrives as sibling Text
@@ -992,8 +1150,14 @@ func finalizeFacets(spans []facetSpan) ([]any, int) {
 		return valid[i].end > valid[j].end
 	})
 
-	var out []any
-	var spoiler []bool
+	out, spoiler := groupFacets(valid)
+	return capFacets(out, spoiler)
+}
+
+// groupFacets merges sorted valid spans with identical ranges into wire
+// facets with stacked features (at most maxFeaturesPerFacet), reporting for
+// each facet whether it carries a spoiler.
+func groupFacets(valid []facetSpan) (out []any, spoiler []bool) {
 	for i := 0; i < len(valid); {
 		j := i
 		var features []any
@@ -1016,16 +1180,17 @@ func finalizeFacets(spans []facetSpan) ([]any, int) {
 				hasSpoiler = hasSpoiler || isSpoilerFeature(valid[j].feature)
 			}
 		}
-		out = append(out, map[string]any{
-			"index": map[string]any{
-				"byteStart": valid[i].start,
-				"byteEnd":   valid[i].end,
-			},
-			"features": features,
-		})
+		out = append(out, wireFacet(valid[i].start, valid[i].end, features))
 		spoiler = append(spoiler, hasSpoiler)
 		i = j
 	}
+	return out, spoiler
+}
+
+// capFacets applies the facet cap to facets in start order: spoiler facets
+// are kept first, then the earliest others, and the output keeps start order.
+// Returns the kept facets and how many the cap dropped.
+func capFacets(out []any, spoiler []bool) ([]any, int) {
 	if len(out) <= maxFacets {
 		return out, 0
 	}
@@ -1046,6 +1211,144 @@ func finalizeFacets(spans []facetSpan) ([]any, int) {
 		}
 	}
 	return kept, len(out) - len(kept)
+}
+
+// resolveImagePlacements turns the placements that received a gallery image
+// into #image facets. galleryIndex maps a position in placements to its
+// image's index in the record's gallery; a placement missing from it keeps
+// today's link facet. A placed image's facet carries
+// {"$type":"social.coves.richtext.facet#image","index":i} as its only
+// feature, replacing the image's link. Bold, italic and strikethrough are
+// removed from every byte of a placed image (a covering span is split around
+// it); any other feature on exactly the image's range (a heading or quote)
+// is kept on its own facet over that range. The output is sorted as
+// finalizeFacets sorts, the #image facet first among equal ranges, and capped
+// at maxFacets: spoiler and #image facets are kept first, then the earliest
+// others, so a split drops the latest other facet. The split only adds bold,
+// italic, strikethrough, heading or quote facets, each #image replaces a link
+// facet already within the conversion's cap, and no spoiler sits on a placed
+// image, so spoilers and #image facets always fit and a placed image is never
+// dropped. Returns the facets and how many the cap dropped. With no gallery
+// the facets are returned unchanged.
+func resolveImagePlacements(facets []any, placements []imagePlacement, galleryIndex map[int]int) ([]any, int) {
+	if len(galleryIndex) == 0 {
+		return facets, 0
+	}
+	type entry struct {
+		facet          any
+		start, end     int
+		spoiler, image bool
+	}
+	placed := make(map[[2]int]string)
+	var holes [][2]int // placed ranges in body order, disjoint
+	var entries []entry
+	for i, p := range placements {
+		index, ok := galleryIndex[i]
+		if !ok {
+			continue
+		}
+		feature := featureOf("image")
+		feature["index"] = index
+		placed[[2]int{p.start, p.end}] = p.url
+		holes = append(holes, [2]int{p.start, p.end})
+		entries = append(entries, entry{facet: wireFacet(p.start, p.end, []any{feature}), start: p.start, end: p.end, image: true})
+	}
+	if len(entries) == 0 {
+		return facets, 0
+	}
+
+	var spans []facetSpan
+	for _, raw := range facets {
+		facet := raw.(map[string]any)
+		r := wireFacetRange(facet)
+		imageURL, isPlaced := placed[r]
+		for _, f := range facet["features"].([]any) {
+			feature := f.(map[string]any)
+			switch {
+			case isPlaced && feature["$type"] == facetTypePrefix+"link" && feature["uri"] == imageURL:
+				// The image's own link: its #image facet replaces it.
+			case isFormattingFeature(feature):
+				for _, piece := range rangeOutside(r, holes) {
+					spans = append(spans, facetSpan{start: piece[0], end: piece[1], feature: feature})
+				}
+			default:
+				spans = append(spans, facetSpan{start: r[0], end: r[1], feature: feature})
+			}
+		}
+	}
+	sort.SliceStable(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
+	grouped, spoiler := groupFacets(spans)
+	for k, facet := range grouped {
+		r := wireFacetRange(facet.(map[string]any))
+		entries = append(entries, entry{facet: facet, start: r[0], end: r[1], spoiler: spoiler[k]})
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].start != entries[j].start {
+			return entries[i].start < entries[j].start
+		}
+		if entries[i].end != entries[j].end {
+			return entries[i].end > entries[j].end
+		}
+		return entries[i].image && !entries[j].image
+	})
+	out := make([]any, len(entries))
+	keepFirst := make([]bool, len(entries))
+	for k, e := range entries {
+		out[k], keepFirst[k] = e.facet, e.spoiler || e.image
+	}
+	return capFacets(out, keepFirst)
+}
+
+// isFormattingFeature reports whether a feature is bold, italic or
+// strikethrough — the formatting a placed image never carries.
+func isFormattingFeature(feature map[string]any) bool {
+	switch feature["$type"] {
+	case facetTypePrefix + "bold", facetTypePrefix + "italic", facetTypePrefix + "strikethrough":
+		return true
+	}
+	return false
+}
+
+// rangeOutside returns the pieces of r that no hole covers; holes are
+// disjoint and in ascending order.
+func rangeOutside(r [2]int, holes [][2]int) [][2]int {
+	var pieces [][2]int
+	start := r[0]
+	for _, h := range holes {
+		if h[1] <= start || h[0] >= r[1] {
+			continue
+		}
+		if h[0] > start {
+			pieces = append(pieces, [2]int{start, h[0]})
+		}
+		start = h[1]
+	}
+	if start < r[1] {
+		pieces = append(pieces, [2]int{start, r[1]})
+	}
+	return pieces
+}
+
+// wireFacet builds a wire-form facet over [start, end).
+func wireFacet(start, end int, features []any) map[string]any {
+	return map[string]any{
+		"index": map[string]any{
+			"byteStart": start,
+			"byteEnd":   end,
+		},
+		"features": features,
+	}
+}
+
+// wireFacetRange returns a wire facet's [byteStart, byteEnd).
+func wireFacetRange(facet map[string]any) [2]int {
+	index := facet["index"].(map[string]any)
+	return [2]int{index["byteStart"].(int), index["byteEnd"].(int)}
 }
 
 // commonPrefixLen returns the length in bytes of the longest common prefix

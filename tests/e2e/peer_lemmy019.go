@@ -524,6 +524,19 @@ func lemmyHostname(t *testing.T) string {
 // exact shape Lemmy's own clients embed (…/pictrs/image/<alias>).
 func (c *lemmyClient) uploadImage(t *testing.T, filename string, data []byte) string {
 	t.Helper()
+	return c.uploadDeletableImage(t, filename, data).URL
+}
+
+// lemmyUpload is one pictrs upload: the compose-internal image URL, the
+// pictrs alias (file) and the delete token pictrs issued for it.
+type lemmyUpload struct {
+	URL, File, DeleteToken string
+}
+
+// uploadDeletableImage is uploadImage keeping pictrs's delete token, for a
+// scenario that later deletes the image at the origin (deleteImage).
+func (c *lemmyClient) uploadDeletableImage(t *testing.T, filename string, data []byte) lemmyUpload {
+	t.Helper()
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	part, err := mw.CreateFormFile("images[]", filename)
@@ -557,7 +570,8 @@ func (c *lemmyClient) uploadImage(t *testing.T, filename string, data []byte) st
 	var out struct {
 		Msg   string `json:"msg"`
 		Files []struct {
-			File string `json:"file"`
+			File        string `json:"file"`
+			DeleteToken string `json:"delete_token"`
 		} `json:"files"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
@@ -566,7 +580,44 @@ func (c *lemmyClient) uploadImage(t *testing.T, filename string, data []byte) st
 	if out.Msg != "ok" || len(out.Files) == 0 || out.Files[0].File == "" {
 		t.Fatalf("upload image: pictrs refused: %s", truncate(raw, 300))
 	}
-	return lemmyInternalOrigin() + "/pictrs/image/" + out.Files[0].File
+	file := out.Files[0].File
+	return lemmyUpload{
+		URL:         lemmyInternalOrigin() + "/pictrs/image/" + file,
+		File:        file,
+		DeleteToken: out.Files[0].DeleteToken,
+	}
+}
+
+// deleteImage deletes an upload from pictrs through Lemmy 0.19's proxy
+// (GET /pictrs/image/delete/{token}/{file}, the uploader's auth) and polls
+// until Lemmy answers the image with 404, since pict-rs may finish the
+// delete after it answers.
+func (c *lemmyClient) deleteImage(t *testing.T, upload lemmyUpload) {
+	t.Helper()
+	if upload.DeleteToken == "" {
+		t.Fatalf("delete image %s: the upload carried no delete_token", upload.File)
+	}
+	if err := c.do(http.MethodGet, "/pictrs/image/delete/"+upload.DeleteToken+"/"+upload.File, nil, nil); err != nil {
+		t.Fatalf("delete image %s: %v", upload.File, err)
+	}
+	deadline := time.Now().Add(eventTimeout)
+	var last string
+	for {
+		resp, err := c.h.http.Get(c.base() + "/pictrs/image/" + upload.File)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusNotFound {
+				return
+			}
+			last = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		} else {
+			last = "error: " + err.Error()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("lemmy still serves deleted image %s after %s (last: %s)", upload.File, eventTimeout, last)
+		}
+		time.Sleep(time.Second)
+	}
 }
 
 // createImagePost creates a post whose url is an (already uploaded) image,

@@ -19,7 +19,7 @@ import (
 // lists, blockquotes, and — security-relevant here — drops <script>/<style>
 // elements entirely during conversion. For post and comment bodies the
 // markdown is an intermediate form: those builders pass it through
-// bridgedRichText (richtext.go), which strips the markers and emits canonical
+// convertRichText (richtext.go), which strips the markers and emits canonical
 // plaintext + social.coves.richtext.facet annotations — the model Coves
 // clients actually render. Profile bios and community descriptions
 // (actors.go) currently store the markdown directly, with no facet pass.

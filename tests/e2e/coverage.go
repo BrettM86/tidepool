@@ -38,6 +38,12 @@ const (
 	// Remote reports in hosted Groups run end to
 	// end on the Lemmy 0.19 lane only.
 	reportsLemmy019NA = "The remote-report scenario runs on the Lemmy 0.19.20 lane only (docs/PEER_SUPPORT.md); Flag intake is covered by internal/ingest integration tests from the Lemmy 0.19 Flag shape"
+	// The inline-image e2e runs on the lemmy019 and piefed lanes only.
+	inlineImagesLanesNA = "The inline-image e2e runs on the Lemmy 0.19.20 and PieFed lanes only (PRD_INLINE_IMAGES task 02 definition of done: make e2e and make e2e PEER=piefed); gallery assembly and #image placement are peer-independent and owned by the internal/materialize integration tests (post_gallery_test.go)"
+	// The inline-image comment e2e runs on the lemmy019 lane only.
+	inlineImageCommentLanesNA = "The inline-image comment e2e runs on the Lemmy 0.19.20 lane only (PRD_INLINE_IMAGES task 03 definition of done: make e2e); comment image placement and the removal withhold of a comment's image are peer-independent and owned by the internal/materialize integration tests (comment_images*_test.go)"
+	// The inline-image carry-forward e2e runs on the lemmy019 lane only.
+	inlineCarryForwardLanesNA = "The inline-image carry-forward e2e runs on the Lemmy 0.19.20 lane only (PRD_INLINE_IMAGES task 04 definition of done: make e2e); it deletes the image through Lemmy 0.19's pictrs delete token, and carry-forward and the drop to a link on removal at origin are peer-independent and owned by the internal/materialize integration tests (inline_carry_forward_test.go)"
 )
 
 // coverage is the reviewed scenario × peer table, keyed by top-level test name
@@ -70,6 +76,21 @@ var coverage = map[string]map[string]coverageCell{
 	"TestRename_FetchesMissingUsernameFromLiveLemmyActor":           {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": coverageCell{na: mbinUserIdentityNA}},
 	"TestRename_ResumesAfterRestartMidRun":                          {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": coverageCell{na: mbinUserIdentityNA}},
 	"TestDNS_BridgedHandleAndTombstone":                             {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": coverageCell{na: mbinUserIdentityNA}},
+
+	// Inline images (PRD_INLINE_IMAGES task 02): a peer user's post whose
+	// markdown body references uploaded images, read back from the Coves
+	// AppView. The plan runs it on one Lemmy and one PieFed lane; the
+	// materializer behaviour is the same for every peer and is owned by the
+	// internal/materialize integration tests.
+	"TestInlineImagePost_GalleryAndPlacementsInAppView": {"lemmy019": run, "lemmy10": coverageCell{na: inlineImagesLanesNA}, "piefed": run, "pylova": coverageCell{na: inlineImagesLanesNA}, "mbin": coverageCell{na: mbinUserPostsNA}},
+	// Inline images in a peer user's comment (PRD_INLINE_IMAGES task 03):
+	// placement in the AppView comment view, then the withhold a moderator's
+	// removal of the comment puts on its image. Lemmy 0.19 only.
+	"TestInlineImageComment_PlacedInAppViewAndWithheldOnRemoval": {"lemmy019": run, "lemmy10": coverageCell{na: inlineImageCommentLanesNA}, "piefed": coverageCell{na: inlineImageCommentLanesNA}, "pylova": coverageCell{na: inlineImageCommentLanesNA}, "mbin": coverageCell{na: mbinUserModerationNA}},
+	// An edit moving a peer post's inline image keeps its blob; once the
+	// image is deleted at the peer, the next edit leaves it a link
+	// (PRD_INLINE_IMAGES task 04). Lemmy 0.19 only.
+	"TestInlineImagePost_EditCarriesBlobAndOriginDeleteDropsToLink": {"lemmy019": run, "lemmy10": coverageCell{na: inlineCarryForwardLanesNA}, "piefed": coverageCell{na: inlineCarryForwardLanesNA}, "pylova": coverageCell{na: inlineCarryForwardLanesNA}, "mbin": coverageCell{na: mbinUserPostsNA}},
 
 	// Lemmy-family: these drive the lemmyPeer interface (Lemmy admin,
 	// moderation, purge and community endpoints, or Lemmy's stored post

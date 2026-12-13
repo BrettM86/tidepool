@@ -10,8 +10,8 @@
 # exists in it with the same meaning.
 #
 # Differences from upstream, all for the lane:
-# - The source is cloned in a stage of its own, and the clone is checked
-#   against the pinned commit, so a moved tag fails the build.
+# - The source is fetched by its pinned commit in a stage of its own, never by
+#   tag, so an upstream tag move cannot change or break the build.
 # - curl, for the compose healthcheck and TestEgress_PeerContainerHasNoRouteOut
 #   (getent is musl's, part of the base image), and tini, which reaps the
 #   children of the compose command.
@@ -35,9 +35,13 @@ FROM python:3.13-alpine AS source
 
 RUN apk add --no-cache git
 
-ARG PYLOVA_VERSION=v0.3.0
+# PyLova v0.3.0, fetched by commit, not by tag: upstream re-pointed v0.3.0
+# in December 2026 from e8a7b77 to 56716d5, and the conformance fixtures
+# under internal/ap/testdata/pylova-0.3.0 record e8a7b77's behaviour.
 ARG PYLOVA_COMMIT=e8a7b77282d590276ac541c3510fca9c36e878c2
-RUN git clone --depth 1 --branch ${PYLOVA_VERSION} https://codeberg.org/quokkau/PyLova.git /src \
+RUN git init -q /src \
+    && git -C /src fetch -q --depth 1 https://codeberg.org/quokkau/PyLova.git ${PYLOVA_COMMIT} \
+    && git -C /src checkout -q FETCH_HEAD \
     && test "$(git -C /src rev-parse HEAD)" = "${PYLOVA_COMMIT}" \
     && rm -rf /src/.git
 

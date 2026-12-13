@@ -5,8 +5,8 @@
 # to /app and owned by the `python` user.
 #
 # Differences from upstream, all for the lane:
-# - The source is cloned here (the build context is this directory), and the
-#   clone is checked against the pinned commit, so a moved tag fails the build.
+# - The source is fetched here by its pinned commit, never by tag (the build
+#   context is this directory), so an upstream tag move cannot affect the build.
 # - No supercronic download: the lane runs no cron (CRON=false upstream too),
 #   and nothing at runtime may reach the internet anyway.
 # - No gunicorn: the lane runs the Flask development server (FLASK_DEBUG=1,
@@ -26,9 +26,12 @@ FROM python:3.13-slim AS source
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-ARG PIEFED_VERSION=v1.8.8
+# PieFed v1.8.8, fetched by commit, not by tag, so an upstream tag move
+# cannot change or break the build.
 ARG PIEFED_COMMIT=c30e4e518a1653a28b0db103f131d8305b047655
-RUN git clone --depth 1 --branch ${PIEFED_VERSION} https://codeberg.org/rimu/pyfedi.git /src \
+RUN git init -q /src \
+    && git -C /src fetch -q --depth 1 https://codeberg.org/rimu/pyfedi.git ${PIEFED_COMMIT} \
+    && git -C /src checkout -q FETCH_HEAD \
     && test "$(git -C /src rev-parse HEAD)" = "${PIEFED_COMMIT}" \
     && rm -rf /src/.git
 

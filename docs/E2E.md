@@ -244,8 +244,8 @@ is `workflow_dispatch` only. The default `make e2e` stays on `lemmy019`.
 The compose profile `lemmy10` starts `lemmy10`, `lemmy10-postgres`,
 `pictrs10` and `inbox-capture`, all on `tidepool-e2e-peers` only. The host
 reaches the API through handle-tls on `127.0.0.1:${LEMMY10_E2E_PORT:-8543}`,
-and the AP host is `lemmy10`. `e2e/lemmy10/` builds Lemmy from the
-`1.0.0-beta.3` tag in debug mode, for the same plain-HTTP reason as 0.19. A
+and the AP host is `lemmy10`. `e2e/lemmy10/` builds Lemmy
+`1.0.0-beta.3` (commit `dff7956`, fetched by SHA) in debug mode, for the same plain-HTTP reason as 0.19. A
 cold build took about 15 minutes on the development machine; warm runs reuse
 the cargo cache mount (id `lemmy10-target`).
 
@@ -332,9 +332,9 @@ demand, not on every run (Q8); in CI it is the `e2e-piefed` job, which is
 
 The compose profile `piefed` starts `piefed`, `piefed-postgres` (postgres:17)
 and `piefed-redis` (redis:6.2, upstream's pairing), all on
-`tidepool-e2e-peers` only. `e2e/piefed/Dockerfile` builds PieFed from the
-`v1.8.8` tag, follows upstream's Dockerfile, and fails the build unless the
-clone is commit `c30e4e5`. The AP host is `piefed.test`, over HTTPS:
+`tidepool-e2e-peers` only. `e2e/piefed/Dockerfile` builds PieFed
+`v1.8.8` from commit `c30e4e5`, fetched by SHA rather than by tag, and follows
+upstream's Dockerfile. The AP host is `piefed.test`, over HTTPS:
 `handle-tls` terminates the TLS (alias `piefed.test` on both networks) and
 proxies to `piefed:5000`.
 
@@ -582,9 +582,9 @@ The compose profile `pylova` starts `pylova`, `pylova-postgres`
 `tidepool-e2e-peers` only. `pylova-postgres` keeps its data in the named
 volume `pylova-pgdata`, not upstream's `./pgdata` bind mount (pylova
 compose.yaml:44), so `make e2e-down` removes it with `-v`.
-`e2e/pylova/Dockerfile` builds PyLova from the `v0.3.0` tag, follows
-upstream's builder recipe on python:3.13-alpine, and fails the build unless
-the clone is commit `e8a7b77`. Its build context is `e2e/`, so the image
+`e2e/pylova/Dockerfile` builds PyLova v0.3.0 from commit
+`e8a7b77`, fetched by SHA (upstream later re-pointed the `v0.3.0` tag to
+`56716d5`), and follows upstream's builder recipe on python:3.13-alpine. Its build context is `e2e/`, so the image
 copies the piefed lane's seeder `e2e/piefed/e2e_piefed.py` and
 `e2e/piefed/entrypoint.sh` unchanged: every model and function the script
 uses exists in PyLova with the same meaning. The AP host is `pylova.test`,

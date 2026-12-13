@@ -22,7 +22,7 @@
 # toolchain image (Rosetta emulation on Apple Silicon — very slow), so this
 # Dockerfile builds natively for whatever platform docker runs on instead.
 # First build is a full Rust compile (~15 min); the target-dir cache mount
-# and the clone layer make rebuilds cheap.
+# and the source fetch layer make rebuilds cheap.
 
 FROM rust:1.81-bookworm AS builder
 
@@ -30,11 +30,15 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libssl-dev libpq-dev pkg-config git \
     && rm -rf /var/lib/apt/lists/*
 
-# Pin the Lemmy release. lemmy-translations is a git submodule required to
-# compile (crates/utils embeds it).
-ARG LEMMY_VERSION=0.19.20
-RUN git clone --depth 1 --branch ${LEMMY_VERSION} https://github.com/LemmyNet/lemmy.git /lemmy \
+# Pin the Lemmy release (0.19.20) by commit, not by tag, so an upstream tag
+# move cannot change or break the build. lemmy-translations is a git
+# submodule required to compile (crates/utils embeds it).
+ARG LEMMY_COMMIT=e9d49b7b49f4751b924263fdebfc1af2a387eda9
+RUN git init -q /lemmy \
     && cd /lemmy \
+    && git fetch -q --depth 1 https://github.com/LemmyNet/lemmy.git ${LEMMY_COMMIT} \
+    && git checkout -q FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "${LEMMY_COMMIT}" \
     && git submodule update --init --recursive --depth 1
 
 WORKDIR /lemmy

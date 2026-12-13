@@ -12,22 +12,26 @@
 # Like the 0.19 build, this builds natively for whatever platform docker runs
 # on instead of upstream's cargo-chef image. The toolchain is the one
 # lemmy-1.0 rust-toolchain.toml pins (1.98). The first build is a full Rust
-# compile; the clone layer and the target-dir cache mount (its own cache id,
+# compile; the source fetch layer and the target-dir cache mount (its own cache id,
 # so it never shares a target dir with the 0.19 build) make rebuilds cheap.
 
 FROM rust:1.98-trixie AS builder
 
-# libpq for diesel's pq-sys, pkg-config to find it, git for the clone.
+# libpq for diesel's pq-sys, pkg-config to find it, git to fetch the source.
 # Lemmy 1.0's TLS is rustls (no openssl-sys in its Cargo.lock).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libpq-dev pkg-config git \
     && rm -rf /var/lib/apt/lists/*
 
-# Pin the Lemmy release. lemmy-translations is a git submodule required to
-# compile (crates/email embeds it).
-ARG LEMMY_VERSION=1.0.0-beta.3
-RUN git clone --depth 1 --branch ${LEMMY_VERSION} https://github.com/LemmyNet/lemmy.git /lemmy \
+# Pin the Lemmy release (1.0.0-beta.3) by commit, not by tag, so an upstream tag
+# move cannot change or break the build. lemmy-translations is a git
+# submodule required to compile (crates/email embeds it).
+ARG LEMMY_COMMIT=dff7956e6aa580c80c446bdeedb664255b072bc9
+RUN git init -q /lemmy \
     && cd /lemmy \
+    && git fetch -q --depth 1 https://github.com/LemmyNet/lemmy.git ${LEMMY_COMMIT} \
+    && git checkout -q FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "${LEMMY_COMMIT}" \
     && git submodule update --init --recursive --depth 1
 
 WORKDIR /lemmy

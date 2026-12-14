@@ -1,0 +1,49 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.community.bridgedStats",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Counts that a community's home instance, on a platform outside atproto, reports for the community. Stored in the community's own repository by the service that bridges it. Nothing in the record is verifiable: an AppView must only accept it from community repositories controlled by a bridge it trusts.",
+      "key": "literal:self",
+      "record": {
+        "type": "object",
+        "required": [
+          "subscribers",
+          "asOf"
+        ],
+        "properties": {
+          "subscribers": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000000,
+            "description": "Subscriptions to the community that its home instance reports, counting followers from every instance on that platform. Does not include atproto subscriptions."
+          },
+          "posts": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000000,
+            "description": "Posts in the community that its home instance reports. Absent when the home instance does not report it."
+          },
+          "comments": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000000,
+            "description": "Comments in the community that its home instance reports. Absent when the home instance does not report it."
+          },
+          "activeUsersMonth": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000000,
+            "description": "Users active in the community over the last month, as its home instance defines and reports it. Absent when the home instance does not report it."
+          },
+          "asOf": {
+            "type": "string",
+            "format": "datetime",
+            "description": "When the counts were read from the home instance."
+          }
+        }
+      }
+    }
+  }
+}

@@ -40,7 +40,7 @@ func e2eClassifier(t *testing.T, database *sql.DB, objects store.APObjects) *ech
 var _ ingest.VoteAggregator = (*Aggregator)(nil)
 
 // The seeder is what backfill's optional hook expects.
-var _ ingest.CountSeeder = (*LemmySeeder)(nil)
+var _ ingest.CountSeeder = (*PostCountSeeder)(nil)
 
 const (
 	e2eGroupID   = "https://lemmy.world/c/technology"

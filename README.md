@@ -112,7 +112,7 @@ and mirrored on [GitHub](https://github.com/BrettM86/tidepool).
 
 | Path | Contents |
 | --- | --- |
-| `cmd/tidepool/` | Bridge server entrypoint and CLI subcommands (`migrate`, `rotate-kek`, `migrate-blobs`) |
+| `cmd/tidepool/` | Bridge server entrypoint and CLI subcommands (`migrate`, `rotate-kek`, `migrate-blobs`, `reseed-counts`) |
 | `internal/ap/`, `internal/apobject/` | ActivityPub vocabulary, HTTP signature verification, SSRF-guarded client, and outbound object rendering |
 | `internal/ingest/`, `internal/materialize/` | Inbox queue, FEP-1b12 dispatcher, backfills, instance listing, consent enforcement, and `social.coves.*` record materializer |
 | `internal/repo/`, `internal/sync/`, `internal/blobstore/` | Virtual PDS MST commits, CAR/firehose serving (`subscribeRepos`), Postgres/S3 blob storage, and blob withholding |

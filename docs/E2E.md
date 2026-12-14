@@ -475,6 +475,8 @@ passes the host check as a wrong id. Production refuses an http
 hidden-community step, since PieFed 1.8.8 has no working community hide route, and
 `ignore_sticky=true` keeps the featured post in date order (piefed
 app/api/alpha/utils/post.py:456-458), so its community is not returned.
+`TestBackfill_PreexistingPosts` runs on `piefed` in full: the pre-subscribe
+votes are seeded (2 up / 0 down) from PieFed's `/api/alpha/resolve_object`.
 
 These scenarios run on `piefed` as P pins, each asserting today's
 behaviour and naming its gap:
@@ -484,10 +486,6 @@ behaviour and naming its gap:
   with `endTime`/`expires` 2100-01-01 (piefed app/shared/tasks/blocks.py:97-98,
   :125-126), and Tidepool copies it into the ban record's `expiresAt`. The
   unban half is unchanged.
-- `TestBackfill_PreexistingPosts` pins
-  piefed-vote-seed-friendly-ids-never-seeded (Q12: no). Vote counts are
-  seeded from Lemmy hosts only (`internal/votes/seed.go:188-191`), so the
-  post's aggregate is 0 up / 0 down after the backfill.
 - `TestPiefed_PostCapNewPersona` pins
   piefed-new-persona-post-cap-silent-drop,
   `TestPiefed_DownvoteMembersMode` pins
@@ -678,17 +676,15 @@ PyLova reports `piefed` in nodeinfo, so Tidepool lists it through
 `/api/alpha`, and the instance listing, community removal sweep and post
 walk scenarios run on `pylova` as on `piefed`: the post walk in full, the
 other two as the direct-lister check and the
-http-bridge-instance-listing-https-peer pin. These scenarios run on
+http-bridge-instance-listing-https-peer pin. `TestBackfill_PreexistingPosts`
+runs on `pylova` in full: the pre-subscribe votes are seeded (2 up / 0 down)
+from PyLova's `/api/alpha/resolve_object`. These scenarios run on
 `pylova` as P pins:
 
 - `TestModeration_CommunityBanAndUnbanWriteBanRecords` pins
   pylova-permanent-ban-as-2100-expiry: PyLova federates a permanent ban with
   a 2100-01-01 expiry (pylova app/shared/tasks/blocks.py:97-98, :126-127),
   which Tidepool copies into the ban record's `expiresAt`.
-- `TestBackfill_PreexistingPosts` pins pylova-vote-seeding-noop-or-error:
-  vote counts are seeded from Lemmy hosts only
-  (`internal/votes/seed.go:188-191`), so the post's aggregate is 0 up / 0
-  down after the backfill.
 - The PieFed-only scenarios that run on `pylova` name the PyLova gap:
   `TestPiefed_PostCapNewPersona` pins
   pylova-new-persona-post-cap-silent-drop (pylova app/utils.py:1853,

@@ -257,7 +257,6 @@ downgrading a cell:
   - `Move` is skipped (`piefed-move-post-ignored`).
   - Outbound markdown follows PieFed's parser differences
     (`piefed-markdown-dialect-outbound`).
-  - Vote seeding is Lemmy-only (`piefed-vote-seed-friendly-ids-never-seeded`).
 - **PyLova**:
   - Community deletion is not honoured (`pylova-community-delete-not-honoured`).
   - A permanent ban is stored as a `2100` expiry

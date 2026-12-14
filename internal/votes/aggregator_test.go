@@ -3,12 +3,14 @@ package votes
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"tidepool/internal/ap"
 	"tidepool/internal/materialize"
+	"tidepool/internal/store"
 )
 
 // Fixtures for announced-vote community binding.
@@ -484,6 +486,38 @@ func TestSeedAggregatesUnbridgedSubjectDropped(t *testing.T) {
 		"https://lemmy.world/post/999", 7, 2))
 	_, _, found := counts(t, database, "https://lemmy.world/post/999")
 	assert.False(t, found)
+}
+
+// TestSeedAggregatesRefusesANativeSubject: a subject whose mapping has
+// origin 'bridge' is native Coves content (here a native post in a bridged
+// Lemmy community). Its tally is Coves' own; there is no external total to
+// seed, so SeedAggregates refuses it with an error and writes no
+// vote_aggregates row, whatever the caller's URL-shape checks let through.
+func TestSeedAggregatesRefusesANativeSubject(t *testing.T) {
+	database := testDB(t)
+	agg, objects := testAggregator(t, database)
+	followCommunity(t, database, testGroupIRI, testDID)
+	native := "https://coves.social/ap/object/did:plc:44ybard66vv44zksje25o7dz/social.coves.community.postv2/3lznative0001"
+	publishedAt := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	_, err := objects.PutMapping(context.Background(), store.APObjectMapping{
+		APID:           native,
+		APType:         "Page",
+		OriginInstance: "coves.social",
+		Origin:         store.OriginBridge,
+		DID:            "did:plc:44ybard66vv44zksje25o7dz",
+		AuthorDID:      "did:plc:44ybard66vv44zksje25o7dz",
+		CommunityDID:   testDID,
+		Collection:     "social.coves.community.postv2",
+		RKey:           "3lznative0001",
+		CID:            testCID,
+		PublishedAt:    &publishedAt,
+	})
+	require.NoError(t, err)
+
+	assert.Error(t, agg.SeedAggregates(context.Background(), native, 7, 2),
+		"a native subject has no external total to seed")
+	_, _, found := counts(t, database, native)
+	assert.False(t, found, "no vote_aggregates row is written for a native subject")
 }
 
 // --- Announced-vote community binding ---

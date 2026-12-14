@@ -124,8 +124,17 @@ func dispatch(logger *slog.Logger, args []string) error {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return runMigrateBlobs(ctx, logger, concurrency, nil)
+	case args[0] == "reseed-counts":
+		options, err := parseReseedCountsArgs(args[1:])
+		if err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return reseedCountsCommand(ctx, logger, options)
 	default:
-		return fmt.Errorf("usage: tidepool [migrate|rotate-kek|migrate-blobs [--concurrency N]]")
+		return fmt.Errorf("usage: tidepool [migrate|rotate-kek|migrate-blobs [--concurrency N]] " +
+			"or tidepool reseed-counts --host H [--host H...] [--rps N] [--after-id N] [--dry-run]")
 	}
 }
 
@@ -712,12 +721,12 @@ func run(logger *slog.Logger) error {
 		if err != nil {
 			return err
 		}
-		lemmySeeder, err := votes.NewLemmySeeder(voteAggregator, seedSoftware,
+		postCountSeeder, err := votes.NewPostCountSeeder(voteAggregator, seedSoftware,
 			ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second), cfg.UserAgent, logger, apClient)
 		if err != nil {
 			return err
 		}
-		seeder = lemmySeeder
+		seeder = postCountSeeder
 	}
 
 	// A restored community's kept objects are reconciled with their origins

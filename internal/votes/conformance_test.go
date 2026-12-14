@@ -288,25 +288,11 @@ func (r *recordingTransport) requested() []string {
 // piefedVotesSeedFriendlyID (V3, P). PieFed mints a local post's AP id in the
 // friendly form /c/<community>@<host>/p/<id>/<slug> whenever the community's
 // post_url_type is unset or "friendly" (app/models.py:2488-2496), so a bridged
-// PieFed post can carry that id. Tidepool's seeder only parses
-// Lemmy's /post/<n> scheme (internal/votes/seed.go:147-150), so a friendly id
-// is a silent no-op: no HTTP call, nil error, no aggregate seeded. This pins
-// today's behaviour; seeding through PieFed's own API (G9b) was decided out of
-// scope (Q12: no), gap piefed-vote-seed-friendly-ids-never-seeded.
+// PieFed post can carry that id. A PieFed community host is asked about every
+// post through /api/alpha/resolve_object, so the friendly id is seeded the
+// same way as a /post/<n> one.
 func piefedVotesSeedFriendlyID(t *testing.T) {
-	const friendlyID = "https://piefed.test/c/tidetest@piefed.test/p/42/slug"
-	database := testDB(t)
-	agg, objects := testAggregator(t, database)
-	bridgeSubject(t, objects, friendlyID, piefedPostRKey)
-
-	transport := &recordingTransport{}
-	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"), &http.Client{Transport: transport}, "tidepool-test/0", nil, permitAllHosts{})
-	require.NoError(t, err)
-
-	require.NoError(t, seeder.SeedPostCounts(context.Background(), friendlyID, piefedGroupID))
-	assert.Empty(t, transport.requested(), "a friendly id makes no HTTP call")
-	_, _, found := counts(t, database, friendlyID)
-	assert.False(t, found, "and seeds no aggregate")
+	requireSeedFromAlpha(t, "piefed.test", "https://piefed.test/c/tidetest@piefed.test/p/42/slug", piefedPostRKey, piefedGroupID)
 }
 
 // newMbinVoteHandler is newPeerVoteHandler with the Mbin magazine /m/tech
@@ -427,7 +413,7 @@ func mbinVotesSeedMbinID(t *testing.T) {
 	bridgeSubject(t, objects, mbinEntry, mbinEntryRKey)
 
 	transport := &recordingTransport{}
-	seeder, err := NewLemmySeeder(agg, fixedSoftware("lemmy"), &http.Client{Transport: transport}, "tidepool-test/0", nil, permitAllHosts{})
+	seeder, err := NewPostCountSeeder(agg, fixedSoftware("lemmy"), &http.Client{Transport: transport}, "tidepool-test/0", nil, permitAllHosts{})
 	require.NoError(t, err)
 
 	// Both checks run whatever the other says: recordingTransport fails every
@@ -584,7 +570,7 @@ func lemmy10VotesUndoBareID(t *testing.T) {
 	requireSubjectTally(t, database, lemmy10Comment, 1, 0, "synthetic bare-id Undo: after the bare-id Undo")
 }
 
-// seedGateRig is a LemmySeeder whose software lookup is the REAL
+// seedGateRig is a PostCountSeeder whose software lookup is the REAL
 // nodeinfo.Cache over the instances table. newSeedGateRig stores every
 // host's row fresh so the cache answers without discovery;
 // newDiscoveringSeedGateRig stores none, so the cache runs discovery through
@@ -596,7 +582,7 @@ type seedGateRig struct {
 	objects   store.APObjects
 	transport *answeringTransport
 	logs      *capturingHandler
-	seeder    *LemmySeeder
+	seeder    *PostCountSeeder
 }
 
 func newSeedGateRig(t *testing.T, software map[string]string, answer func(*http.Request) (int, string)) *seedGateRig {
@@ -639,7 +625,7 @@ func buildSeedGateRig(t *testing.T, database *sql.DB, agg *Aggregator, objects s
 	require.NoError(t, err)
 	cache, err := nodeinfo.NewCache(nodeinfo.CacheOptions{Fetcher: fetcher, Store: store.NewInstances(database)})
 	require.NoError(t, err)
-	rig.seeder, err = NewLemmySeeder(agg, cache, &http.Client{Transport: rig.transport}, "tidepool-test/0", slog.New(rig.logs), permitAllHosts{})
+	rig.seeder, err = NewPostCountSeeder(agg, cache, &http.Client{Transport: rig.transport}, "tidepool-test/0", slog.New(rig.logs), permitAllHosts{})
 	require.NoError(t, err)
 	return rig
 }
@@ -677,30 +663,38 @@ func v3Absent(req *http.Request) (int, string) {
 	return http.StatusNotFound, ""
 }
 
-// requireSeedSkipped seeds postID in communityIRI on a host whose stored
-// software is "piefed" and requires the quiet skip: nil error, no request,
-// no aggregate, nothing logged at Warn or above.
-func requireSeedSkipped(t *testing.T, host, postID, rkey, communityIRI string) {
+// requireSeedFromAlpha seeds postID in communityIRI on a host whose stored
+// software is "piefed": the community host is asked once, through PieFed's
+// GET /api/alpha/resolve_object?q=<post AP id> (it serves no Lemmy /api/v3),
+// and its 4/1 counts are seeded with nil error and nothing logged at Warn or
+// above.
+func requireSeedFromAlpha(t *testing.T, host, postID, rkey, communityIRI string) {
 	t.Helper()
-	rig := newSeedGateRig(t, map[string]string{host: "piefed"}, v3Absent)
+	rig := newSeedGateRig(t, map[string]string{host: "piefed"}, func(req *http.Request) (int, string) {
+		if req.Method == http.MethodGet && req.URL.Path == "/api/alpha/resolve_object" && req.URL.Query().Get("q") == postID {
+			return http.StatusOK, `{"post":{"counts":{"upvotes":4,"downvotes":1}}}`
+		}
+		return v3Absent(req)
+	})
 	bridgeSubject(t, rig.objects, postID, rkey)
 
 	seedErr := rig.seeder.SeedPostCounts(context.Background(), postID, communityIRI)
-	assert.NoError(t, seedErr, "a non-Lemmy community host is a quiet skip")
-	assert.Empty(t, rig.transport.requested(), "no Lemmy API request goes to a non-Lemmy host")
-	_, _, found := counts(t, rig.database, postID)
-	assert.False(t, found, "and no aggregate is seeded")
+	assert.Equal(t, []string{host + " /api/alpha/resolve_object q=" + postID}, requestedCounts(t, rig.transport.requested()),
+		"the PieFed community host is asked through /api/alpha, never /api/v3")
+	assert.NoError(t, seedErr)
+	up, down, found := counts(t, rig.database, postID)
+	require.True(t, found, "the post's counts are seeded")
+	assert.Equal(t, 4, up)
+	assert.Equal(t, 1, down)
 	assert.Equal(t, 0, rig.warnOrAbove(), "and nothing is logged at Warn or above")
 }
 
-// piefedVotesSeedV3Absent (G9, acceptance). PieFed 1.8.8 serves no Lemmy
-// /api/v3 (its API is /api/alpha), so a /post/<n> post in a PieFed community
-// must not be seeded through /api/v3/post: the request 404s and every
-// backfilled PieFed post logged a seeding failure in production. The seeder
-// asks the community host's stored nodeinfo software ("piefed") first and
-// skips quietly.
+// piefedVotesSeedV3Absent (G9, acceptance). PieFed serves no Lemmy /api/v3
+// (its API is /api/alpha), so a /post/<n> post in a PieFed community is
+// seeded through the community host's anonymous /api/alpha/resolve_object,
+// chosen from the host's stored nodeinfo software ("piefed").
 func piefedVotesSeedV3Absent(t *testing.T) {
-	requireSeedSkipped(t, "piefed.test", piefedPost, piefedPostRKey, piefedGroupID)
+	requireSeedFromAlpha(t, "piefed.test", piefedPost, piefedPostRKey, piefedGroupID)
 }
 
 // PyLova 0.3.0 ids (testdata/pylova-0.3.0/MANIFEST.md): community gardening.
@@ -715,9 +709,9 @@ const (
 
 // pylovaVotesSeed (G9). PyLova reports nodeinfo software "piefed"
 // (pylova app/activitypub/routes.py:181, :208) and serves no Lemmy /api/v3,
-// so seeding is the same quiet skip as PieFed's.
+// so it is seeded through /api/alpha/resolve_object like PieFed.
 func pylovaVotesSeed(t *testing.T) {
-	requireSeedSkipped(t, "pylova.test", pylovaPost, pylovaPostRKey, pylovaGroupID)
+	requireSeedFromAlpha(t, "pylova.test", pylovaPost, pylovaPostRKey, pylovaGroupID)
 }
 
 // lemmy10VotesResolveFailed (G9). Lemmy 1.0 answers an anonymous

@@ -199,7 +199,8 @@ git history, not here.
 - Nothing re-seeds vote counts on a schedule. `SeedPostCounts` runs only behind
   `SEED_COUNTS_FROM_API`, and is skipped within a 1h window unless an admin
   forces a backfill. Drift that "heals on the next re-seed" may never heal in a
-  quiet community.
+  quiet community unless an operator runs `tidepool reseed-counts` for its
+  host (`DEPLOY.md`), the manual heal.
 - The re-seed baseline clamp (`GREATEST(0, …)`) fires only when the deficit is
   larger than the subject's whole fediverse tally. It does not detect Lemmy
   discarding our votes. Compare `tidepool_vote_seed_ours_subtracted` with a

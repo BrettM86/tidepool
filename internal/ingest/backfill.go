@@ -65,7 +65,7 @@ type HostProber interface {
 }
 
 // CountSeeder imports a backfilled post's historical vote counts from its
-// community host's public API (task 07's votes.LemmySeeder; AP alone cannot
+// community host's public API (task 07's votes.PostCountSeeder; AP alone cannot
 // provide them — outboxes announce historical Likes only sparsely). The
 // community IRI passed must be the community the post is stored under: the
 // seeder trusts that host for the post's counts and does not verify the

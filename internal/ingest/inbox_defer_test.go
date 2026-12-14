@@ -171,7 +171,7 @@ func TestInboxDefersUnreachableContent(t *testing.T) {
 				map[string]error{unreachableHost: connectionRefused()},
 				map[string]probeAnswer{unreachableHost: probeJSON},
 				func(opts *BackfillOptions) {
-					seeder, err := votes.NewLemmySeeder(aggregator, fixedSoftware("lemmy"),
+					seeder, err := votes.NewPostCountSeeder(aggregator, fixedSoftware("lemmy"),
 						&http.Client{Transport: rewriteTransport{target: h.fixtures.Listener.Addr().String()}},
 						"tidepool-test/1.0", nil, permitAllLimiter{})
 					require.NoError(t, err)

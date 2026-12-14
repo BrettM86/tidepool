@@ -698,17 +698,33 @@ func (refusingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return nil, fmt.Errorf("refusing outbound request to %s: this test never touches a network", req.URL)
 }
 
-// recordingSeedStore captures whether the seeder reached the arithmetic at all.
+// recordingSeedStore captures whether the seeder reached the arithmetic at
+// all, and with which counts.
 type recordingSeedStore struct {
 	mu       sync.Mutex
 	subjects []string
+	seeds    []recordedSeed
 }
 
-func (r *recordingSeedStore) SeedAggregates(_ context.Context, subjectAPID string, _, _ int) error {
+// recordedSeed is one SeedAggregates call.
+type recordedSeed struct {
+	subject            string
+	upvotes, downvotes int
+}
+
+func (r *recordingSeedStore) SeedAggregates(_ context.Context, subjectAPID string, upvotes, downvotes int) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.subjects = append(r.subjects, subjectAPID)
+	r.seeds = append(r.seeds, recordedSeed{subject: subjectAPID, upvotes: upvotes, downvotes: downvotes})
 	return nil
+}
+
+// seeded returns every recorded SeedAggregates call.
+func (r *recordingSeedStore) seeded() []recordedSeed {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]recordedSeed(nil), r.seeds...)
 }
 
 func (r *recordingSeedStore) count() int {
@@ -722,9 +738,9 @@ func (r *recordingSeedStore) count() int {
 // stop the seeder before SeedAggregates is reached, and before any request is
 // made.
 //
-// It matters because the refusal is the only thing standing between a native
-// post and a subtraction that would corrupt a total nobody seeded — there is no
-// check downstream.
+// The URL-shape refusal is the first barrier; the second is SeedAggregates'
+// origin check, which refuses any subject whose mapping has origin 'bridge'
+// (native Coves content) — see TestSeedAggregatesRefusesANativeSubject.
 func TestSeedingNeverInvokesTheArithmeticForRefusedSubjects(t *testing.T) {
 	refused := []struct{ apID, communityIRI string }{
 		{"https://coves.social/ap/object/did:plc:ewvi7nxzyoun6zhxrhs64oiz/social.coves.community.postv2/3lznative0001",
@@ -736,14 +752,14 @@ func TestSeedingNeverInvokesTheArithmeticForRefusedSubjects(t *testing.T) {
 	// deliberately relaxed parser: the assertion is that the guard holds BEFORE
 	// any request is made.
 	recorder := &recordingSeedStore{}
-	seeder, err := NewLemmySeeder(recorder, fixedSoftware("lemmy"), &http.Client{Transport: refusingTransport{}}, "tidepool-test/0", nil, permitAllHosts{})
+	seeder, err := NewPostCountSeeder(recorder, fixedSoftware("lemmy"), &http.Client{Transport: refusingTransport{}}, "tidepool-test/0", nil, permitAllHosts{})
 	require.NoError(t, err)
 	for _, subject := range refused {
 		require.NoError(t, seeder.SeedPostCounts(context.Background(), subject.apID, subject.communityIRI))
 	}
 	assert.Zero(t, recorder.count(),
 		"SeedAggregates must never be invoked for a subject with no external total: the "+
-			"guard is the URL shape, and it has to hold before the first packet")
+			"URL-shape guard has to hold before the first packet")
 }
 
 // ---------------------------------------------------------------------------

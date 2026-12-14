@@ -1423,10 +1423,43 @@ is safe. If a sweep is implicated in an incident (lock pressure, or a long
 scan: two of its legs scan `outbound_activities` in full, per `FOLLOWUPS.md`),
 raise the interval and restart.
 
+### Re-seeding vote counts (`reseed-counts`)
+
+`tidepool reseed-counts` re-seeds the vote counts of posts already bridged
+from communities on the named hosts. For each post it asks the community's
+host for the counts (`FetchPostCounts`, the same request the backfill makes)
+and writes them with `SeedAggregates`. It walks live bridged posts (no
+comments) whose community's AP id is on a named host, lowest `ap_objects.id`
+first, and writes only `vote_aggregates`. A named host whose nodeinfo
+software is not PieFed/PyLova (`piefed`) or Lemmy, or could not be read, is
+refused before any counts request; the run reports it as an error and still
+walks the other hosts. The running server's stats refresher then puts
+the new counts on the records. It paces itself at `--rps` requests a second
+per host (default 1), walks hosts in parallel, and does not share the
+server's limiter, so the server's own traffic to a host adds to it.
+
+```sh
+# Look first: fetches and prints "<id> <ap id> up=N down=N", writes no vote
+# counts (the nodeinfo cache may still record the host's software in `instances`).
+docker compose -f docker-compose.prod.yml run --rm tidepool reseed-counts --host quokk.au --dry-run
+# Real run; --host repeats.
+docker compose -f docker-compose.prod.yml run --rm tidepool reseed-counts --host piefed.social --host feddit.online
+```
+
+Progress is logged every 500 posts. The run ends with
+`msg="reseed-counts summary" seeded=… missed=… failed=… last_id=…` and exits
+non-zero when any post failed, a host was refused, or the run was
+interrupted. A miss (the host answers that it no longer has the post) leaves
+the old aggregate alone. Running it twice is safe. `--after-id N` with the
+summary's `last_id` resumes past the posts already completed and never past a
+failed or interrupted one, so it also retries the failures. A wrong baseline
+is corrected by re-running.
+
 ### Periodic vote re-seed
 
-Nothing re-seeds vote aggregates on a schedule. `SeedPostCounts` has one
-caller, on the community-backfill path (`internal/ingest/backfill.go`).
+Nothing re-seeds vote aggregates on a schedule. `SeedPostCounts` is called on
+the community-backfill path (`internal/ingest/backfill.go`); the manual
+`reseed-counts` command above fetches and seeds the same counts.
 
 Baseline-only voters can drift when a later flip or clear has no per-voter
 baseline row to retract. `FOLLOWUPS.md` (*Votes*) says a re-seed heals the
@@ -1435,7 +1468,9 @@ ever runs. The drift is permanent and nothing reports it: the divergence sweep
 compares atproto state with outbound state, not vote aggregates with the origin
 instance.
 
-The manual fix is a backfill of the affected community
+The targeted manual fix is `tidepool reseed-counts --host <host>` (above),
+which re-seeds every bridged post of that host's communities and does nothing
+else. The alternative is a backfill of the affected community
 (`POST /admin/communities/backfill`), which re-seeds as a side effect and also
 does other work.
 

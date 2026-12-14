@@ -726,7 +726,8 @@ func (a *Aggregator) retractVote(ctx context.Context, vote *ap.Object, community
 //     are recorded in FOLLOWUPS.md so it is not re-proposed.
 //
 // Subjects not present in ap_objects are dropped and logged at debug, like
-// ApplyVote.
+// ApplyVote. A subject whose mapping has origin 'bridge' (native Coves
+// content) is refused with an error and nothing is written.
 func (a *Aggregator) SeedAggregates(ctx context.Context, subjectAPID string, upvotes, downvotes int) error {
 	if subjectAPID == "" {
 		return errors.NewValidationError("subject_ap_id", "must not be empty")
@@ -746,6 +747,12 @@ func (a *Aggregator) SeedAggregates(ctx context.Context, subjectAPID string, upv
 	if mapping == nil {
 		a.logger.Debug("vote seed dropped: subject not bridged", "subject", subjectAPID)
 		return nil
+	}
+	// A bridge-origin subject is native Coves content: its tally is Coves'
+	// own and no peer holds an external total to seed it from.
+	if mapping.Origin == store.OriginBridge {
+		return errors.NewValidationError("subject_ap_id",
+			fmt.Sprintf("%s is native Coves content (origin %s) and has no external total to seed", subjectAPID, mapping.Origin))
 	}
 	atURI := mapping.ATURI
 

@@ -621,22 +621,12 @@ func assertVoteOriginCheck(t *testing.T, db *sql.DB, voterActor string, want vot
 	}
 }
 
-// voteSeedingGap names, per lane whose pre-subscribe votes are never seeded,
-// the gap the unseeded 0/0 aggregate pins. A lane missing here is seeded.
-var voteSeedingGap = map[string]string{
-	"piefed": "piefed-vote-seed-friendly-ids-never-seeded",
-	"pylova": "pylova-vote-seeding-noop-or-error",
-}
-
 // Scenario 6: backfill — posts that existed BEFORE the bridge subscribed
 // appear on the firehose after the Follow is accepted (outbox walk), with
 // the community profile first and every post's author profile before the
-// post itself; pre-existing vote counts are seeded from Lemmy's API
-// (SEED_COUNTS_FROM_API, on in the e2e compose). On piefed and pylova, which
-// are never seeded (a host whose nodeinfo names other software than Lemmy is
-// skipped, internal/votes/seed.go:188-191), it pins the unseeded 0/0 aggregate
-// (gaps piefed-vote-seed-friendly-ids-never-seeded and
-// pylova-vote-seeding-noop-or-error, voteSeedingGap).
+// post itself; pre-existing vote counts are seeded from the community host's
+// API (SEED_COUNTS_FROM_API, on in the e2e compose): Lemmy's /api/v3, and
+// PieFed's /api/alpha on the piefed and pylova lanes.
 func TestBackfill_PreexistingPosts(t *testing.T) {
 	if !peerRunsScenario(t) {
 		return
@@ -725,38 +715,9 @@ func TestBackfill_PreexistingPosts(t *testing.T) {
 	if votedURI == "" {
 		t.Fatal("the voted pre-existing post never appeared on the firehose")
 	}
-	gap, unseeded := voteSeedingGap[h.peer.Name()]
-	if !unseeded {
-		// The seeded baseline shows through the side channel: 2 up (author
-		// auto-like + the pre-subscribe vote), 0 down.
-		awaitAggregates(t, h, votedURI, 2, 0)
-		return
-	}
-
-	// P pin (voteSeedingGap; Q12 no): vote counts
-	// are seeded from Lemmy hosts only. A community host whose nodeinfo names
-	// other software is skipped (internal/votes/seed.go:188-191), and neither
-	// pre-subscribe vote ever federates, so once the backfill has finished
-	// (seeding runs inside it) the post's aggregate is 0 up / 0 down.
-	handle := "!" + name + "@" + h.peer.Host(t)
-	backfillDeadline := time.Now().Add(eventTimeout)
-	for {
-		state, found := h.findCommunity(t, handle, sub.Community)
-		if found && state.LastBackfillAt != "" {
-			break
-		}
-		if time.Now().After(backfillDeadline) {
-			t.Fatalf("the backfill of %s never completed within %s: last_backfill_at is empty", handle, eventTimeout)
-		}
-		time.Sleep(time.Second)
-	}
-	// getVoteAggregates leaves never-voted uris out (docs/PROTOCOL.md), so a
-	// missing key is the expected outcome here and its zero value reads as
-	// 0/0; only an entry with counts means PieFed votes were seeded.
-	if got := h.getVoteAggregates(t, votedURI)[votedURI]; got.Upvotes != 0 || got.Downvotes != 0 {
-		t.Errorf("P pin (%s): aggregates for %s = %d up / %d down, want 0/0 (no seeding from %s)",
-			gap, votedURI, got.Upvotes, got.Downvotes, h.peer.Name())
-	}
+	// The seeded baseline shows through the side channel: 2 up (author
+	// auto-like + the pre-subscribe vote), 0 down.
+	awaitAggregates(t, h, votedURI, 2, 0)
 }
 
 // Scenario 7: recovery across restart — bounce the Tidepool container and

@@ -19,8 +19,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"tidepool/internal/ap"
 	"tidepool/internal/errors"
+	"tidepool/internal/hostgate"
 	"tidepool/internal/identity"
 	"tidepool/internal/materialize"
 	"tidepool/internal/store"
@@ -313,7 +313,7 @@ func parseInstanceEntries(docs []*instanceEntryDoc) ([]InstanceEntry, error) {
 
 // parseInstanceRequestsPerSecond reads an instance entry's requests_per_second.
 // A missing key is 0 (unset). Otherwise it must be a YAML number from
-// ap.MinimumPerHostRPS to ap.DefaultPerHostRPS: the override only ever slows a
+// hostgate.MinimumPerHostRPS to hostgate.MaximumPerHostRPS: the override only ever slows a
 // host down, and a quoted string, null or other non-number is an error rather
 // than a guess.
 func parseInstanceRequestsPerSecond(node yaml.Node) (float64, error) {
@@ -327,8 +327,8 @@ func parseInstanceRequestsPerSecond(node yaml.Node) (float64, error) {
 	if err := node.Decode(&value); err != nil {
 		return 0, fmt.Errorf("requests_per_second: %w", err)
 	}
-	if math.IsNaN(value) || value < ap.MinimumPerHostRPS || value > ap.DefaultPerHostRPS {
-		return 0, fmt.Errorf("requests_per_second must be from %g to %d", ap.MinimumPerHostRPS, ap.DefaultPerHostRPS)
+	if math.IsNaN(value) || value < hostgate.MinimumPerHostRPS || value > hostgate.MaximumPerHostRPS {
+		return 0, fmt.Errorf("requests_per_second must be from %g to %g", hostgate.MinimumPerHostRPS, hostgate.MaximumPerHostRPS)
 	}
 	return value, nil
 }

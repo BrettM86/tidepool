@@ -2,11 +2,13 @@ package ingest
 
 import (
 	"context"
+	stderrors "errors"
 	"log/slog"
 	"time"
 
 	"tidepool/internal/ap"
 	"tidepool/internal/errors"
+	"tidepool/internal/hostgate"
 	"tidepool/internal/store"
 )
 
@@ -215,6 +217,13 @@ func (r *FollowRetrier) resend(ctx context.Context, community *store.Community) 
 
 	group, err := r.client.FetchActor(ctx, community.APGroupID)
 	if err != nil {
+		// A fetch answered 429 or refused by a host gate hold sent no Follow
+		// or Undo of this claim.
+		var retryAt *hostgate.RetryAtError
+		if stderrors.As(err, &retryAt) {
+			r.refundClaim(ctx, community, logger, "fetch group actor answered 429 or refused by a host hold", err)
+			return
+		}
 		giveUpOrRetry("fetch group actor failed", "error", err)
 		return
 	}
@@ -259,6 +268,10 @@ func (r *FollowRetrier) resend(ctx context.Context, community *store.Community) 
 		return
 	}
 	if err := sendFollowActivity(ctx, r.client, inbox, follow); err != nil {
+		if refusedBeforeSend(err) {
+			r.refundClaim(ctx, community, logger, "deliver follow refused by a host hold", err)
+			return
+		}
 		giveUpOrRetry("deliver follow failed", "error", err)
 		return
 	}
@@ -321,10 +334,45 @@ func (r *FollowRetrier) withdraw(ctx context.Context, community *store.Community
 		return
 	}
 	if err := sendFollowActivity(ctx, r.client, inbox, undo); err != nil {
+		if refusedBeforeSend(err) {
+			r.refundClaim(ctx, community, logger, "deliver undo follow refused by a host hold", err)
+			return
+		}
 		logger.Warn("follow retrier: deliver undo follow failed; the next claim follows anyway", "error", err)
 		return
 	}
 	logger.Info("follow withdrawn for stale pending subscription; the next claim follows", "activity_id", undo.ID)
+}
+
+// refusedBeforeSend reports whether a request's err is a host gate hold that
+// refused it before anything was sent: a *hostgate.RetryAtError that is not
+// also an ap.HTTPError (a request answered 429 was sent; a POST so answered
+// spends its attempt).
+func refusedBeforeSend(err error) bool {
+	var retryAt *hostgate.RetryAtError
+	var httpErr ap.HTTPError
+	return stderrors.As(err, &retryAt) && !stderrors.As(err, &httpErr)
+}
+
+// refundClaim gives back the attempt of a claim that a host gate hold ended
+// before any Follow or Undo of it was sent, so the next claim repeats the same
+// step and a hold cannot spend the budget, and restores the Follow the row
+// waited on before the claim's own write, unless a later write replaced it:
+// an unsent Undo withdrew nothing, so an Accept or Reject of that Follow
+// still counts. The write is fenced by the claim
+// (store.Communities.RefundClaimedFollowAttempt): a claim a later pending
+// write superseded gives nothing back.
+func (r *FollowRetrier) refundClaim(ctx context.Context, community *store.Community, logger *slog.Logger, what string, cause error) {
+	refunded, err := r.communities.RefundClaimedFollowAttempt(ctx, community)
+	if err != nil {
+		logger.Error("follow retrier: "+what+"; giving the claim's attempt back failed", "cause", cause, "error", err)
+		return
+	}
+	if !refunded {
+		logger.Info("follow retrier: "+what+"; claim superseded since, attempt not given back", "error", cause)
+		return
+	}
+	logger.Info("follow retrier: "+what+"; attempt given back, will retry after threshold", "error", cause)
 }
 
 // markUnfollowOwed records the Undo{Follow} taking back the Follow followID as

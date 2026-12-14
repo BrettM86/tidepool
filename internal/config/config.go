@@ -209,11 +209,15 @@ type Config struct {
 	// gate transaction — state accumulates and nothing is POSTed, so raising
 	// workers later drains the backlog rather than starting from empty.
 	OutboundWorkers int
-	// OutboundHostConcurrency caps how many Group fan-out POSTs are open to one
-	// host at once (OUTBOUND_HOST_CONCURRENCY, default 2).
+	// OutboundHostConcurrency caps how many delivery POSTs are open to one host
+	// at once: hosted-Group fan-out, legacy bridged deliveries and the service
+	// actor's Follow and Undo{Follow} together (OUTBOUND_HOST_CONCURRENCY,
+	// default 2).
 	OutboundHostConcurrency int
-	// OutboundHostRate paces Group fan-out to one host, in deliveries a second
-	// (OUTBOUND_HOST_RATE, default 10).
+	// OutboundHostRate paces delivery POSTs to one host, in POSTs a second with
+	// no burst: hosted-Group fan-out, legacy bridged deliveries and the service
+	// actor's Follow and Undo{Follow} share the one pace (OUTBOUND_HOST_RATE,
+	// default 10). Its interval, 1/rate, must lie between 1ns and 1 hour.
 	OutboundHostRate float64
 	// AdmissionMaxPerAuthorPerCommunity caps how many posts one native author may
 	// have accepted into one bridged community — the acceptance engine's flood
@@ -789,6 +793,9 @@ func Load(logger *slog.Logger) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !hostRateIntervalInBounds(cfg.OutboundHostRate) {
+		return nil, fmt.Errorf("config: OUTBOUND_HOST_RATE %v gives an interval outside 1ns to 1h: want a rate between 1/3600 and 1e9 a second", cfg.OutboundHostRate)
+	}
 	// The acceptance engine's per-author-per-community flood cap. Generous by
 	// default so a legitimate poster is never throttled; 0 disables it entirely.
 	cfg.AdmissionMaxPerAuthorPerCommunity, err = intVarNonNegative(logger, "ADMISSION_MAX_PER_AUTHOR_PER_COMMUNITY", 50)
@@ -1081,6 +1088,26 @@ func positiveFloatVar(logger *slog.Logger, name string, fallback float64) (float
 		return 0, fmt.Errorf("config: %s must be a positive number, got %q", name, raw)
 	}
 	return parsed, nil
+}
+
+// maxHostRateInterval is the longest pace interval the host gate accepts.
+// It must equal hostgate's maxHold. hostgate.validRate is unexported, so
+// hostRateIntervalInBounds mirrors it here and the two are kept in step by
+// hand.
+const maxHostRateInterval = time.Hour
+
+// hostRateIntervalInBounds reports whether rate is finite and positive and
+// gives an interval in [1ns, maxHostRateInterval], so a rate Load accepts
+// never fails hostgate.New at startup. It checks the unrounded interval,
+// where hostgate.validRate rounds it to whole nanoseconds first: a rate
+// above 1e9 and up to 2e9 a second (an interval under 1ns that rounds up to it)
+// is refused here though the gate would take it.
+func hostRateIntervalInBounds(rate float64) bool {
+	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 {
+		return false
+	}
+	interval := float64(time.Second) / rate
+	return interval >= 1 && interval <= float64(maxHostRateInterval)
 }
 
 // intVar returns a positive-integer environment variable, falling back to a

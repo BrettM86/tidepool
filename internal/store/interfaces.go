@@ -599,8 +599,21 @@ type Communities interface {
 	// while the row still carries the claim's follow_attempts and
 	// follow_requested_at, so it reports false for a claim that a later
 	// pending write (a re-subscribe, or another claim) superseded, and the
-	// retrier sends nothing for it.
+	// retrier sends nothing for it. On success it records on claim what it
+	// wrote and the id it replaced, for RefundClaimedFollowAttempt.
 	SetClaimedFollowActivity(ctx context.Context, claim *Community, followActivityID string) (bool, error)
+
+	// RefundClaimedFollowAttempt gives a follow retrier claim's attempt back
+	// (follow_attempts minus one, follow_requested_at kept) when the claim
+	// ended before any of its Follow or Undo was sent. When the claim's
+	// SetClaimedFollowActivity changed follow_activity_id (an Undo claim
+	// cleared it, a Follow claim replaced it), it restores the id that write
+	// replaced, but only while the row still carries what the claim wrote:
+	// a later SetPendingFollowActivity keeps its id. It is fenced as
+	// SetClaimedFollowActivity is: it applies only while the row is pending
+	// and still carries the claim's follow_attempts and follow_requested_at,
+	// and reports whether the row changed.
+	RefundClaimedFollowAttempt(ctx context.Context, claim *Community) (bool, error)
 
 	// AcceptFollow moves a pending subscription to accepted when
 	// followActivityID is the Follow it waits on, stamping FollowedAt. An

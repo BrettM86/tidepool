@@ -41,12 +41,14 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	stderrors "errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"tidepool/internal/errors"
+	"tidepool/internal/hostgate"
 )
 
 // ServiceKeyBits is the RSA modulus size for generated AP keys, matching
@@ -393,9 +395,17 @@ func (v *Verifier) Verify(ctx context.Context, req *http.Request, body []byte) (
 	// fetched fresh from the network moments ago cannot be stale, and
 	// re-fetching it would just let forged deliveries amplify outbound
 	// traffic. We also only re-verify when the fresh key actually differs, so
-	// a forged signature does not gain extra verification attempts.
+	// a forged signature does not gain extra verification attempts. A
+	// refresh the host gate refused (a hold or a pacing wait) sent nothing,
+	// and a refresh answered 429 obtained no key: either way the signature
+	// is untested against the current key, so the error is returned, not a
+	// SignatureError.
 	if fresh, ok := v.resolver.(freshKeyResolver); ok && fromCache {
 		freshKey, freshOwner, ferr := fresh.ResolveKeyFresh(ctx, keyID)
+		var retryAt *hostgate.RetryAtError
+		if ferr != nil && (isGateRefusal(ferr) || stderrors.As(ferr, &retryAt)) {
+			return "", fmt.Errorf("ap: refresh signing key %q: %w", keyID, ferr)
+		}
 		if ferr == nil && !freshKey.Equal(key) &&
 			rsa.VerifyPKCS1v15(freshKey, crypto.SHA256, hashed[:], signature) == nil {
 			return freshOwner, nil

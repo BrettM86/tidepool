@@ -11,6 +11,7 @@ import (
 	"tidepool/internal/ap"
 	"tidepool/internal/covesreports"
 	"tidepool/internal/errors"
+	"tidepool/internal/hostgate"
 	"tidepool/internal/identity"
 	"tidepool/internal/materialize"
 	"tidepool/internal/store"
@@ -246,8 +247,9 @@ func (q *Queue) processNext(ctx context.Context) bool {
 	token := claimToken(event)
 
 	// Bound processing by the lease: a worker must not outlive its claim,
-	// or a second worker could process the same event concurrently.
-	procCtx, cancel := context.WithTimeout(ctx, q.lease)
+	// or a second worker could process the same event concurrently. Its
+	// fetches take InboundFetch turns from the host gate.
+	procCtx, cancel := context.WithTimeout(hostgate.WithClass(ctx, hostgate.InboundFetch), q.lease)
 	err = q.processor.Process(procCtx, event)
 	cancel()
 
@@ -270,6 +272,7 @@ func (q *Queue) processNext(ctx context.Context) bool {
 	// cannot spend that write's time.
 	detached := context.WithoutCancel(ctx)
 
+	var retryAt *hostgate.RetryAtError
 	switch {
 	case err == nil:
 		q.finish(detached, event, token)
@@ -283,6 +286,8 @@ func (q *Queue) processNext(ctx context.Context) bool {
 		q.logger.Warn("inbox event poisoned (invalid payload)",
 			"activity_id", event.ActivityID, "type", event.Type, "error", err)
 		q.poison(detached, event, token, err.Error())
+	case stderrors.As(err, &retryAt):
+		q.handleHeld(detached, event, token, retryAt, err)
 	case isThrottled(err):
 		// Throttling says nothing about the event, so it waits without
 		// spending an attempt. This case sits above the attempt cap so a
@@ -309,6 +314,53 @@ func (q *Queue) processNext(ctx context.Context) bool {
 		q.handleFailure(detached, event, token, err)
 	}
 	return true
+}
+
+// handleHeld records an attempt a host gate hold refused: the hold says when
+// the host may be asked again, not that the event is bad. Announced content
+// the deferrer takes leaves the queue, due when the hold ends, so the
+// community's later events go on; anything else (a vote, delete or undo, or
+// content the deferrer refuses, cannot write, or there is no deferrer for) is
+// parked until the hold ends with its attempt handed back, and so is never
+// poisoned for the hold.
+//
+// An Announce of a bare IRI is the exception: its type is unknown until the
+// fetch the hold refused, and the deferred retry drops whatever turns out not
+// to be content (a vote, Delete or Undo). Decision: when the hold ends within
+// the park delay (INGEST_PARK_DELAY) it is parked like non-content, so a short
+// hold loses nothing; a longer hold defers it as content, keeping the
+// community's line moving and accepting that a bare-IRI non-content activity
+// is lost (see docs/PROTOCOL.md, "Requests to peer hosts").
+func (q *Queue) handleHeld(detached context.Context, event *store.InboxEvent, token time.Time, retryAt *hostgate.RetryAtError, err error) {
+	parkBare := announcesBareIRI(event) && !retryAt.At.After(q.now().Add(q.parkDelay))
+	if !parkBare {
+		if deferred, _ := q.deferEvent(detached, event, err); deferred {
+			q.finish(detached, event, token)
+			return
+		}
+	}
+	q.logger.Info("inbox event refused by a host hold; parking",
+		"activity_id", event.ActivityID, "type", event.Type,
+		"attempt", event.Attempts, "host", retryAt.Host, "retry_at", retryAt.At, "error", err)
+	bookCtx, bookCancel := bookkeeping(detached)
+	defer bookCancel()
+	applied, rerr := q.events.ReleaseParked(bookCtx, event.ActivityID, err.Error(), retryAt.At, token)
+	if rerr != nil {
+		q.logger.Error("park inbox event", "activity_id", event.ActivityID, "error", rerr)
+	} else if !applied {
+		q.logger.Warn("stale claim; park discarded", "activity_id", event.ActivityID)
+	}
+}
+
+// announcesBareIRI reports whether event is an Announce whose object is a
+// bare IRI, so what it announces is unknown until that IRI is fetched.
+func announcesBareIRI(event *store.InboxEvent) bool {
+	activity, err := ap.ParseObject(event.Payload)
+	if err != nil {
+		return false
+	}
+	return activity.Type == ap.TypeAnnounce && activity.Object != nil &&
+		activity.Object.Type == "" && activity.Object.ID != ""
 }
 
 // handleFailure records the outcome of a failed attempt that is not a skip,

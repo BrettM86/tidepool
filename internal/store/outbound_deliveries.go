@@ -72,8 +72,9 @@ const (
 	// and no replay revives it: sending it again will not change the host's
 	// answer.
 	CancelClassHostRefused = "host_refused"
-	// DeliveryClassHostPaced labels a Group delivery sent back to the queue
-	// by its host's fan-out pace or cap; nothing was sent.
+	// DeliveryClassHostPaced labels a delivery (Group or legacy) the host
+	// gate refused a turn and sent back to the queue: the host's pace, its
+	// cap or a delivery 429 hold; nothing was sent.
 	DeliveryClassHostPaced = "host_paced"
 )
 

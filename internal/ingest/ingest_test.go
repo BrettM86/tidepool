@@ -26,6 +26,7 @@ import (
 	"tidepool/internal/accept"
 	"tidepool/internal/ap"
 	"tidepool/internal/echo"
+	"tidepool/internal/hostgate"
 	"tidepool/internal/identity"
 	"tidepool/internal/linkpreview"
 	"tidepool/internal/materialize"
@@ -457,14 +458,7 @@ func newHarnessWithRepoOptions(t *testing.T, repoOptions []repo.Option, options 
 	for _, option := range options {
 		option(h.service)
 	}
-	h.client = ap.NewClient(ap.ClientOptions{
-		HTTPClient:            &http.Client{Transport: rewriteTransport{target: h.fixtures.Listener.Addr().String()}},
-		Signer:                h.service.Signer(),
-		AllowPrivateAddresses: true,
-		PerHostRPS:            100000,
-		PerHostBurst:          100000,
-		MaxAttempts:           1,
-	})
+	h.client = h.newClient(nil)
 
 	h.minter = &fakeMinter{custodian: custodian}
 	h.materializerOptions = materialize.Options{
@@ -551,6 +545,29 @@ func newHarnessWithRepoOptions(t *testing.T, repoOptions []repo.Option, options 
 
 	h.rebuildRouter()
 	return h
+}
+
+// newClient builds the harness's ap client against the fixture server; gate,
+// when set, is the per-host gate the client takes its turns from.
+func (h *harness) newClient(gate *hostgate.Gate) *ap.Client {
+	return ap.NewClient(ap.ClientOptions{
+		HTTPClient:            &http.Client{Transport: rewriteTransport{target: h.fixtures.Listener.Addr().String()}},
+		Signer:                h.service.Signer(),
+		AllowPrivateAddresses: true,
+		PerHostRPS:            100000,
+		PerHostBurst:          100000,
+		MaxAttempts:           1,
+		Gate:                  gate,
+	})
+}
+
+// useGate rebuilds the harness client over gate and the Inbox (verifier and
+// tombstone-confirmation fetcher) over that client. Call it before any
+// delivery.
+func (h *harness) useGate(gate *hostgate.Gate) {
+	h.t.Helper()
+	h.client = h.newClient(gate)
+	h.rebuildInbox(nil)
 }
 
 // inboxOptions is the harness's Inbox wiring, shared by newHarness and by

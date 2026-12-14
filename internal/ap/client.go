@@ -23,9 +23,9 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
-	"golang.org/x/time/rate"
 
 	"tidepool/internal/errors"
+	"tidepool/internal/hostgate"
 )
 
 // Client defaults. All are overridable through ClientOptions.
@@ -34,11 +34,13 @@ const (
 	// few KB; a 50-item outbox page is a few hundred KB. Anything past a few
 	// MB is either abuse or a collection we should be paging through.
 	DefaultMaxResponseBytes = 5 << 20 // 5 MiB
-	// DefaultPerHostRPS rate-limits outbound requests per remote host.
+	// DefaultPerHostRPS is the fetch rate per remote host of the gate a
+	// client without one builds.
 	DefaultPerHostRPS = 5
-	// DefaultPerHostBurst allows short bursts (ancestor-chain fetches).
+	// DefaultPerHostBurst is that gate's fetch burst (ancestor-chain
+	// fetches).
 	DefaultPerHostBurst = 10
-	// DefaultMaxAttempts bounds retries for transient failures (5xx, 429,
+	// DefaultMaxAttempts bounds retries for transient failures (5xx and
 	// network errors): initial request plus two retries.
 	DefaultMaxAttempts = 3
 	// DefaultRetryBaseDelay is the first backoff step (doubles per attempt,
@@ -59,9 +61,6 @@ const (
 	// defaultMaxKeyCacheEntries bounds the resolved-key cache so unique,
 	// attacker-controlled keyIds cannot grow it without limit.
 	defaultMaxKeyCacheEntries = 4096
-	// defaultMaxLimiters bounds the per-host rate-limiter map for the same
-	// reason (unique hostnames).
-	defaultMaxLimiters = 4096
 )
 
 // ErrStop can be returned by a FetchCollection visit callback to stop paging
@@ -73,9 +72,10 @@ var ErrStop = stderrors.New("ap: stop iteration")
 // it repeats an earlier observation, it is not a new one.
 var ErrCachedHostVerdict = stderrors.New("ap: cached unreachable host verdict")
 
-// ErrRateLimitWait marks a fetch refused by this client's per-host rate
-// limiter: the wait was canceled or would run past ctx's deadline. It is a
-// local failure, saying nothing about the remote host.
+// ErrRateLimitWait marks a request refused while waiting for its host's pace
+// on the gate: the wait was canceled or would run past ctx's deadline. It is
+// a local failure, saying nothing about the remote host. A 429 hold's refusal
+// is a *hostgate.RetryAtError instead.
 var ErrRateLimitWait = stderrors.New("ap: rate limit wait refused")
 
 // RedirectHopRefusedError marks a redirect target that the URL check or the
@@ -109,7 +109,7 @@ type unreachableHostCache struct {
 // FetchCollectionSameAuthority and their pages) made with the returned ctx,
 // or one derived from it, record connection-level host-gone verdicts (DNS, connect timeout,
 // refused, reset, no route, TLS) and answer later fetches to that host from
-// the cache, without network or rate-limiter work, with the same verdict
+// the cache, without network work or a gate turn, with the same verdict
 // wrapping ErrCachedHostVerdict. Any successful response from the host
 // (object fetch, FetchMedia, ProbeNodeInfo) drops its entry. Pinned-authority
 // fetches (FetchObjectSameAuthority, FetchActorSameAuthority) bypass the
@@ -370,7 +370,8 @@ type ClientOptions struct {
 	// back to MaxResponseBytes' effective value — the pre-task-11 behavior,
 	// where the object cap silently clamped media.
 	MaxMediaBytes int64
-	// PerHostRPS / PerHostBurst configure per-host rate limiting.
+	// PerHostRPS / PerHostBurst are the fetch rate and burst of the
+	// in-memory gate a client built without Gate makes for itself.
 	PerHostRPS   float64
 	PerHostBurst int
 	// MaxAttempts bounds attempts per request (1 = no retries).
@@ -390,13 +391,15 @@ type ClientOptions struct {
 	// included) refuse every redirect, same-authority hops included, without
 	// requesting the target. Media fetches are unaffected.
 	NoRedirects bool
-	// HostLimits holds per-host request-rate overrides shared by every client
-	// built with the same registry. Nil means no overrides.
-	HostLimits *HostLimits
+	// Gate is the per-host gate every request takes a turn from, except
+	// SendActivityAs, whose caller holds the turn. Nil makes
+	// an in-memory gate of the client's own from PerHostRPS and
+	// PerHostBurst.
+	Gate *hostgate.Gate
 }
 
-// Client fetches ActivityPub objects with signed GETs, per-host rate
-// limiting, retries, response-size caps, and in-flight dedupe. It also sends
+// Client fetches ActivityPub objects with signed GETs, a turn from the
+// per-host gate for every request but SendActivityAs, retries, response-size caps, and in-flight dedupe. It also sends
 // signed POSTs (task 06 uses this for Follow) and implements KeyResolver for
 // signature verification.
 type Client struct {
@@ -406,15 +409,14 @@ type Client struct {
 	signer              *Signer
 	maxResponseBytes    int64
 	maxMediaBytes       int64
-	perHostRPS          rate.Limit
-	perHostBurst        int
 	maxAttempts         int
 	retryBaseDelay      time.Duration
 	maxCollectionPages  int
 	keyCacheTTL         time.Duration
 	guard               *egressGuard
 	noRedirects         bool
-	hostLimits          *HostLimits
+	// gate is where every request takes its turn.
+	gate *hostgate.Gate
 	// requestBudget bounds a deduped fetch's detached lifetime (see
 	// getDedupedMode): the shared request outlives the initiating caller's
 	// context, so it needs its own upper bound.
@@ -423,13 +425,10 @@ type Client struct {
 	inflight singleflight.Group
 
 	mu       sync.Mutex
-	limiters map[string]*limiterEntry
 	keyCache map[string]cachedKey
-	// maxKeyCacheEntries / maxLimiters bound the per-keyID and per-host maps
-	// so an attacker minting unique keyIds/hosts cannot grow them without
-	// limit. Overridable in tests.
+	// maxKeyCacheEntries bounds the per-keyID map so an attacker minting
+	// unique keyIds cannot grow it without limit. Overridable in tests.
 	maxKeyCacheEntries int
-	maxLimiters        int
 
 	// sleep is stubbed in tests to avoid real backoff waits.
 	sleep func(ctx context.Context, d time.Duration) error
@@ -441,11 +440,6 @@ type cachedKey struct {
 	key       *rsa.PublicKey
 	ownerID   string
 	expiresAt time.Time
-}
-
-type limiterEntry struct {
-	limiter  *rate.Limiter
-	lastUsed time.Time
 }
 
 // NewClient creates a Client with the given options.
@@ -477,19 +471,15 @@ func NewClient(opts ClientOptions) *Client {
 		signer:              opts.Signer,
 		maxResponseBytes:    opts.MaxResponseBytes,
 		maxMediaBytes:       opts.MaxMediaBytes,
-		perHostRPS:          rate.Limit(opts.PerHostRPS),
-		perHostBurst:        opts.PerHostBurst,
 		maxAttempts:         opts.MaxAttempts,
 		retryBaseDelay:      opts.RetryBaseDelay,
 		maxCollectionPages:  opts.MaxCollectionPages,
 		keyCacheTTL:         opts.KeyCacheTTL,
 		guard:               guard,
 		noRedirects:         opts.NoRedirects,
-		hostLimits:          opts.HostLimits,
-		limiters:            make(map[string]*limiterEntry),
+		gate:                opts.Gate,
 		keyCache:            make(map[string]cachedKey),
 		maxKeyCacheEntries:  defaultMaxKeyCacheEntries,
-		maxLimiters:         defaultMaxLimiters,
 		now:                 time.Now,
 		sleep: func(ctx context.Context, d time.Duration) error {
 			timer := time.NewTimer(d)
@@ -514,11 +504,8 @@ func NewClient(opts ClientOptions) *Client {
 	if c.maxMediaBytes <= 0 {
 		c.maxMediaBytes = c.maxResponseBytes
 	}
-	if c.perHostRPS <= 0 {
-		c.perHostRPS = DefaultPerHostRPS
-	}
-	if c.perHostBurst <= 0 {
-		c.perHostBurst = DefaultPerHostBurst
+	if c.gate == nil {
+		c.gate = newMemoryGate(opts.PerHostRPS, opts.PerHostBurst)
 	}
 	if c.maxAttempts <= 0 {
 		c.maxAttempts = DefaultMaxAttempts
@@ -539,10 +526,31 @@ func NewClient(opts ClientOptions) *Client {
 	return c
 }
 
+// newMemoryGate builds an in-memory gate whose fetch bucket is fetchRate a
+// second with burst fetchBurst (the defaults when not positive). A rate or
+// burst the gate refuses falls back to the defaults.
+func newMemoryGate(fetchRate float64, fetchBurst int) *hostgate.Gate {
+	if fetchRate <= 0 {
+		fetchRate = DefaultPerHostRPS
+	}
+	if fetchBurst <= 0 {
+		fetchBurst = DefaultPerHostBurst
+	}
+	// The in-memory store loads nothing, so only the options can fail.
+	gate, err := hostgate.New(context.Background(), hostgate.Options{FetchRate: fetchRate, FetchBurst: fetchBurst})
+	if err != nil {
+		gate, err = hostgate.New(context.Background(), hostgate.Options{FetchRate: DefaultPerHostRPS, FetchBurst: DefaultPerHostBurst})
+	}
+	if err != nil {
+		panic(fmt.Sprintf("ap: default in-memory gate: %v", err))
+	}
+	return gate
+}
+
 // guardedTransport returns a RoundTripper that validates the resolved IP at
 // dial time. When base is a *http.Transport (the common case, including the
 // default and httptest clients) it clones it and wraps DialContext; any other
-// RoundTripper is returned unchanged (URL-level checks in waitForHost still
+// RoundTripper is returned unchanged (URL-level checks before each turn still
 // apply, but such transports are only used in bespoke tests).
 func guardedTransport(base http.RoundTripper, guard *egressGuard) http.RoundTripper {
 	if base == nil {
@@ -873,6 +881,10 @@ func (c *Client) FetchMedia(ctx context.Context, iri string, maxBytes int64) (da
 			unreachableHostCacheFrom(ctx).drop(iri)
 			return data, contentType, nil
 		}
+		if lastErr != nil && isGateRefusal(err) {
+			// A sent attempt's failure stands over our own refusal.
+			return nil, "", lastErr
+		}
 		if !retryable {
 			return nil, "", err
 		}
@@ -882,13 +894,21 @@ func (c *Client) FetchMedia(ctx context.Context, iri string, maxBytes int64) (da
 }
 
 // fetchMediaOnce performs one media GET, following up to maxRedirects
-// manually (re-signing each hop, like getOnce).
+// manually (re-signing each hop, like getOnce). Every hop takes a turn of the
+// context's class, without leave to create the host's stored row.
 func (c *Client) fetchMediaOnce(ctx context.Context, iri string, maxBytes int64) (data []byte, contentType string, retryable bool, err error) {
+	class := hostgate.ClassFrom(ctx)
+	var turn *hostgate.Turn
+	outcome := hostgate.Local
+	defer func() { finishTurn(ctx, turn, outcome) }()
 	target := iri
 	for redirects := 0; ; redirects++ {
-		if err := c.waitForHost(ctx, target); err != nil {
+		finishTurn(ctx, turn, outcome)
+		turn, err = c.takeTurn(ctx, target, class)
+		if err != nil {
 			return nil, "", false, err
 		}
+		outcome = hostgate.Local
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 		if err != nil {
@@ -904,8 +924,10 @@ func (c *Client) fetchMediaOnce(ctx context.Context, iri string, maxBytes int64)
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
+			outcome = transportOutcome(ctx, err)
 			return nil, "", true, fmt.Errorf("ap: GET %s: %w", target, err)
 		}
+		outcome = statusOutcome(resp.StatusCode)
 
 		if isRedirect(resp.StatusCode) {
 			location := resp.Header.Get("Location")
@@ -927,6 +949,14 @@ func (c *Client) fetchMediaOnce(ctx context.Context, iri string, maxBytes int64)
 			}
 			target = resolved.String()
 			continue
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			_ = resp.Body.Close()
+			err := finishRateLimited(ctx, turn, retryAfter, HTTPError{URL: iri, StatusCode: resp.StatusCode})
+			turn = nil
+			return nil, "", false, err
 		}
 
 		body, readErr := func() ([]byte, error) {
@@ -953,7 +983,7 @@ func (c *Client) fetchMediaOnce(ctx context.Context, iri string, maxBytes int64)
 			resp.StatusCode == http.StatusUnauthorized,
 			resp.StatusCode == http.StatusForbidden:
 			return nil, "", false, errors.NewNotFoundError("ap_media", iri)
-		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		case resp.StatusCode >= 500:
 			return nil, "", true, HTTPError{URL: iri, StatusCode: resp.StatusCode}
 		default:
 			return nil, "", false, HTTPError{URL: iri, StatusCode: resp.StatusCode}
@@ -963,7 +993,15 @@ func (c *Client) fetchMediaOnce(ctx context.Context, iri string, maxBytes int64)
 
 // SendActivity signed-POSTs an activity to a remote inbox (task 06 uses this
 // for Follow/Undo). The activity is JSON-encoded as-is; a Signer must be
-// configured.
+// configured. Every POST takes a Delivery turn, whatever ctx's class.
+//
+// A 429 is not retried as such: its turn sets the host's delivery hold. When
+// a delivery hold (that one, or one already set) ends at or before ctx's
+// deadline, SendActivity waits it out and POSTs again, inside its attempt
+// limit; otherwise it returns at once. The POST answered 429 returns an error
+// matching both HTTPError (status 429) and *hostgate.RetryAtError (the hold's
+// end); a hold refusing the first POST returns *hostgate.RetryAtError alone,
+// and one refusing a later POST returns the earlier POST's error.
 func (c *Client) SendActivity(ctx context.Context, inboxURL string, activity any) error {
 	if c.signer == nil {
 		return errors.NewValidationError("signer", "SendActivity requires a configured Signer")
@@ -985,6 +1023,11 @@ func (c *Client) SendActivity(ctx context.Context, inboxURL string, activity any
 // returned as an HTTPError carrying the status AND a bounded body excerpt, so
 // the worker can read Lemmy's dedupe body; a transport failure is any other
 // error.
+//
+// It takes no turn, makes no pacing wait and reports no outcome: the worker
+// holds the POST's Delivery turn and reports it. The egress guard's URL check
+// still runs. A 429 is an HTTPError with RetryAfter, never a
+// *hostgate.RetryAtError.
 func (c *Client) SendActivityAs(ctx context.Context, signer *Signer, inboxURL string, activity any) error {
 	if signer == nil {
 		return errors.NewValidationError("signer", "SendActivityAs requires a per-actor Signer")
@@ -993,7 +1036,7 @@ func (c *Client) SendActivityAs(ctx context.Context, signer *Signer, inboxURL st
 	if err != nil {
 		return fmt.Errorf("ap: encode activity: %w", err)
 	}
-	if err := c.waitForHost(ctx, inboxURL); err != nil {
+	if _, err := c.checkURL(inboxURL); err != nil {
 		return err
 	}
 
@@ -1064,39 +1107,108 @@ func (c *Client) sendActivityWith(ctx context.Context, signer *Signer, inboxURL 
 		if err := c.backoff(ctx, attempt); err != nil {
 			return err
 		}
-		if err := c.waitForHost(ctx, inboxURL); err != nil {
+		turn, err := c.deliveryTurn(ctx, inboxURL)
+		if err != nil {
+			if lastErr != nil && isGateRefusal(err) {
+				// A sent POST's failure stands over our own refusal.
+				return lastErr
+			}
 			return err
 		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, inboxURL, bytes.NewReader(payload))
-		if err != nil {
-			return fmt.Errorf("ap: build POST %s: %w", inboxURL, err)
-		}
-		req.Header.Set("User-Agent", c.userAgent)
-		req.Header.Set("Content-Type", ContentTypeActivityJSON)
-		if err := signer.SignRequest(req, payload); err != nil {
-			return err
-		}
-
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("ap: POST %s: %w", inboxURL, err)
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-
-		switch {
-		case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		sent, retryAfter, err := c.postOnce(ctx, turn, signer, inboxURL, payload)
+		if err == nil {
 			return nil
-		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
-			lastErr = HTTPError{URL: inboxURL, StatusCode: resp.StatusCode, Body: string(body), Method: http.MethodPost}
-			continue
+		}
+		var httpErr HTTPError
+		switch {
+		case !sent:
+			return err
+		case !stderrors.As(err, &httpErr):
+			lastErr = err
+		case httpErr.StatusCode == http.StatusTooManyRequests:
+			lastErr = finishRateLimited(ctx, turn, retryAfter, err)
+			var held *hostgate.RetryAtError
+			if !stderrors.As(lastErr, &held) || !endsByDeadline(ctx, held.At) {
+				return lastErr
+			}
+		case httpErr.StatusCode >= 500:
+			lastErr = err
 		default:
-			return HTTPError{URL: inboxURL, StatusCode: resp.StatusCode, Body: string(body), Method: http.MethodPost}
+			return err
 		}
 	}
 	return lastErr
+}
+
+// deliveryTurn takes a Delivery turn for inboxURL, allowed to create the
+// host's stored row. A delivery hold that ends at or before ctx's deadline is
+// waited out once; any other refusal is returned.
+func (c *Client) deliveryTurn(ctx context.Context, inboxURL string) (*hostgate.Turn, error) {
+	waited := false
+	for {
+		turn, err := c.takeTurn(ctx, inboxURL, hostgate.Delivery, hostgate.MayCreateRow())
+		var held *hostgate.RetryAtError
+		if err == nil || waited || !stderrors.As(err, &held) || !endsByDeadline(ctx, held.At) {
+			return turn, err
+		}
+		if err := c.sleep(ctx, time.Until(held.At)); err != nil {
+			return nil, err
+		}
+		waited = true
+	}
+}
+
+// endsByDeadline reports whether at is at or before ctx's deadline; false
+// when ctx has none.
+func endsByDeadline(ctx context.Context, at time.Time) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && !at.After(deadline)
+}
+
+// postOnce sends one signed POST on turn and reports its outcome, except a
+// 429's, which the caller reports (finishRateLimited) with the returned
+// Retry-After. sent is false when the request failed before it was sent
+// (build or signing); a transport failure counts as sent. A non-2xx answer
+// is an HTTPError.
+func (c *Client) postOnce(ctx context.Context, turn *hostgate.Turn, signer *Signer, inboxURL string, payload []byte) (sent bool, retryAfter time.Duration, err error) {
+	outcome := hostgate.Local
+	// callerReports is set for a 429, whose turn the caller reports.
+	callerReports := false
+	defer func() {
+		if !callerReports {
+			finishTurn(ctx, turn, outcome)
+		}
+	}()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, inboxURL, bytes.NewReader(payload))
+	if err != nil {
+		return false, 0, fmt.Errorf("ap: build POST %s: %w", inboxURL, err)
+	}
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Content-Type", ContentTypeActivityJSON)
+	if err := signer.SignRequest(req, payload); err != nil {
+		return false, 0, err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		outcome = transportOutcome(ctx, err)
+		return true, 0, fmt.Errorf("ap: POST %s: %w", inboxURL, err)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		outcome = hostgate.Success
+		return true, 0, nil
+	}
+	httpErr := HTTPError{URL: inboxURL, StatusCode: resp.StatusCode, Body: string(body), Method: http.MethodPost}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		callerReports = true
+		httpErr.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+		return true, httpErr.RetryAfter, httpErr
+	}
+	outcome = hostgate.Answered
+	return true, 0, httpErr
 }
 
 // ResolveKey implements KeyResolver: it resolves a signature keyId to the
@@ -1265,8 +1377,11 @@ func sameAuthority(a, b string) bool {
 func (c *Client) getDedupedMode(ctx context.Context, iri string, mode fetchMode) ([]byte, error) {
 	// The dedupe key includes the mode: a pinned-authority fetch must never
 	// share the result of a plain fetch for the same IRI (the plain fetch may
-	// have followed a cross-authority redirect the pinned one forbids).
-	ch := c.inflight.DoChan(fmt.Sprintf("%d\x00%s", mode, iri), func() (any, error) {
+	// have followed a cross-authority redirect the pinned one forbids). It
+	// includes the class too, so a higher class never waits on a lower
+	// class's turn.
+	key := fmt.Sprintf("%d\x00%d\x00%s", hostgate.ClassFrom(ctx), mode, iri)
+	ch := c.inflight.DoChan(key, func() (any, error) {
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.requestBudget)
 		defer cancel()
 		return c.get(fetchCtx, iri, mode)
@@ -1319,14 +1434,15 @@ func (mode fetchMode) pinsAuthority() bool {
 	return mode == fetchModeObjectPinnedAuthority || mode == fetchModeActorPinnedAuthority
 }
 
-// get performs a signed GET with retries, redirects, rate limiting, and the
-// response-size cap, returning the response body. ctx is the request budget:
-// it bounds the limiter waits and backoffs, and a sent request runs past it
-// by the time spent waiting (see sendContext). A failure getOnce attributes
-// to the IRI's own host is wrapped as errors.HostGoneError only once it is
-// final: after the last attempt for a retryable class, at once for a
-// non-retryable one, or when a later attempt's limiter wait is refused. A
-// refused wait after a remote failure returns that failure, not the refusal.
+// get performs a signed GET with retries, redirects, a gate turn per hop,
+// and the response-size cap, returning the response body. ctx is the request
+// budget: it bounds the turn waits and backoffs, and a sent request runs past
+// it by the time spent waiting (see sendContext). A failure getOnce
+// attributes to the IRI's own host is wrapped as errors.HostGoneError only
+// once it is final: after the last attempt for a retryable class, at once for
+// a non-retryable one, or when a later attempt's turn is refused. A refused
+// turn after a remote failure returns that failure, not the refusal. A 429 is
+// not retried.
 func (c *Client) get(ctx context.Context, iri string, mode fetchMode) ([]byte, error) {
 	var lastErr error
 	var lastReason string
@@ -1348,7 +1464,7 @@ func (c *Client) get(ctx context.Context, iri string, mode fetchMode) ([]byte, e
 		if attributed, ok := err.(hostAttributedError); ok {
 			reason, err = attributed.reason, attributed.err
 		}
-		if lastErr != nil && stderrors.Is(err, ErrRateLimitWait) {
+		if lastErr != nil && isGateRefusal(err) {
 			return nil, hostGoneVerdict(iri, lastReason, lastErr)
 		}
 		if !retryable {
@@ -1403,7 +1519,7 @@ func (c *Client) getOnce(ctx context.Context, iri string, mode fetchMode) (body 
 
 // sendContext returns the context one sent request runs on: ctx's deadline
 // (the request budget) moved later by waited, the time this fetch has spent
-// in limiter waits, capped at one request timeout. Waits on a slow host bucket
+// in turn waits, capped at one request timeout. Waits on a slow host bucket
 // so cannot cut short a request once it is sent. Without a deadline it is ctx.
 func (c *Client) sendContext(ctx context.Context, waited time.Duration) (context.Context, context.CancelFunc) {
 	deadline, ok := ctx.Deadline()
@@ -1413,9 +1529,20 @@ func (c *Client) sendContext(ctx context.Context, waited time.Duration) (context
 	return context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(min(waited, c.httpClient.Timeout)))
 }
 
-// getAttempt is getOnce, adding the time it spends in limiter waits to
-// *waited, the running total across get's attempts.
+// getAttempt is getOnce, adding the time it spends in turn waits to
+// *waited, the running total across get's attempts. Every hop takes a turn of
+// ctx's class on the hop's host, allowed to create the host's stored row
+// except for a WebFinger lookup (Decided default 5 names object, actor and
+// collection GETs only).
 func (c *Client) getAttempt(ctx context.Context, iri string, mode fetchMode, waited *time.Duration) (body []byte, retryable bool, err error) {
+	class := hostgate.ClassFrom(ctx)
+	var turnOptions []hostgate.TurnOption
+	if mode != fetchModeWebFinger {
+		turnOptions = append(turnOptions, hostgate.MayCreateRow())
+	}
+	var turn *hostgate.Turn
+	outcome := hostgate.Local
+	defer func() { finishTurn(ctx, turn, outcome) }()
 	target := iri
 	// sendCtx is the current hop's request context (see sendContext).
 	sendCtx := ctx
@@ -1446,10 +1573,13 @@ func (c *Client) getAttempt(ctx context.Context, iri string, mode fetchMode, wai
 		return err
 	}
 	for redirects := 0; ; redirects++ {
+		finishTurn(ctx, turn, outcome)
 		waitStart := time.Now()
-		if err := c.waitForHost(ctx, target); err != nil {
+		turn, err = c.takeTurn(ctx, target, class, turnOptions...)
+		if err != nil {
 			return nil, false, refusedHop(redirects, err)
 		}
+		outcome = hostgate.Local
 		*waited += time.Since(waitStart)
 		cancelSend()
 		sendCtx, cancelSend = c.sendContext(ctx, *waited)
@@ -1469,6 +1599,7 @@ func (c *Client) getAttempt(ctx context.Context, iri string, mode fetchMode, wai
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
+			outcome = transportOutcome(sendCtx, err)
 			// NXDOMAIN of the IRI's own host (a dead instance such as
 			// kbin.social) is not retried. Only the first hop's lookup of
 			// the IRI's own host counts: a failed lookup of a redirect
@@ -1487,6 +1618,8 @@ func (c *Client) getAttempt(ctx context.Context, iri string, mode fetchMode, wai
 			}
 			return nil, true, attribute(reason, refusedHop(redirects, fmt.Errorf("ap: GET %s: %w", target, err)))
 		}
+
+		outcome = statusOutcome(resp.StatusCode)
 
 		if isRedirect(resp.StatusCode) {
 			location := resp.Header.Get("Location")
@@ -1523,6 +1656,14 @@ func (c *Client) getAttempt(ctx context.Context, iri string, mode fetchMode, wai
 			continue
 		}
 
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			_ = resp.Body.Close()
+			err := finishRateLimited(ctx, turn, retryAfter, HTTPError{URL: iri, StatusCode: resp.StatusCode})
+			turn = nil
+			return nil, false, err
+		}
+
 		body, err := c.readBody(resp)
 		if err != nil {
 			return nil, false, fmt.Errorf("ap: GET %s: %w", target, err)
@@ -1541,12 +1682,14 @@ func (c *Client) getAttempt(ctx context.Context, iri string, mode fetchMode, wai
 				// join-lemmy.org), so the host is gone rather than
 				// misnegotiated. It may also be a maintenance page, so callers
 				// decide whether to skip it.
+				outcome = hostgate.Answered
 				return nil, false, attribute(errors.HostGoneReasonParkedRedirect,
 					fmt.Errorf("ap: GET %s: response is %s, not JSON", target, mediaType))
 			case redirects > 0 && (req.URL.Path == "" || req.URL.Path == "/") &&
 				attributable(errors.HostGoneReasonRedirectToRoot) != "":
 				// The host sends the object to its own front page: a lapsed
 				// domain answering every URL with its landing page.
+				outcome = hostgate.Answered
 				return nil, false, attribute(errors.HostGoneReasonRedirectToRoot,
 					fmt.Errorf("ap: GET %s: response is %s, not JSON", target, mediaType))
 			}
@@ -1572,7 +1715,7 @@ func (c *Client) getAttempt(ctx context.Context, iri string, mode fetchMode, wai
 				return nil, false, HTTPError{URL: iri, StatusCode: resp.StatusCode}
 			}
 			return nil, false, AccessRefusedError{URL: iri, StatusCode: resp.StatusCode}
-		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		case resp.StatusCode >= 500:
 			reason := ""
 			if edgeStatuses[resp.StatusCode] && redirects == 0 && onDefaultPort(req.URL) {
 				reason = attributable(errors.HostGoneReasonEdgeStatus)
@@ -1727,75 +1870,128 @@ func (c *Client) checkRedirectScheme(from, to *url.URL) error {
 	return nil
 }
 
-// WaitForHost validates rawURL against the egress guard and waits on the
-// per-host rate limit for its host, spending the same tokens as a fetch. The
-// limiter refuses a wait that would pass ctx's deadline before the deadline
-// arrives, so that refusal also names context.DeadlineExceeded.
+// WaitForHost validates rawURL against the egress guard and waits for a turn
+// of ctx's class on its host, closed at once as Local: it spends the same
+// tokens as a fetch, holds no in-flight slot afterwards and moves no hold or
+// streak. Under a 429 hold it returns *hostgate.RetryAtError. A wait refused
+// because it would pass ctx's deadline wraps ErrRateLimitWait and
+// context.DeadlineExceeded.
 func (c *Client) WaitForHost(ctx context.Context, rawURL string) error {
-	err := c.waitForHost(ctx, rawURL)
-	if err == nil || ctx.Err() != nil || !stderrors.Is(err, ErrRateLimitWait) {
-		return err
-	}
-	if _, hasDeadline := ctx.Deadline(); hasDeadline {
-		return fmt.Errorf("%w: %w", err, context.DeadlineExceeded)
-	}
-	return err
-}
-
-// waitForHost validates the URL against the egress guard (scheme, userinfo,
-// IP literals) and applies the per-host rate limit. The resolved-IP guard
-// runs later at dial time (defeating DNS rebinding).
-func (c *Client) waitForHost(ctx context.Context, rawURL string) error {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := c.checkURL(rawURL)
 	if err != nil {
-		return errors.NewValidationError("url", fmt.Sprintf("unparseable url %q: %v", rawURL, err))
-	}
-	if err := c.guard.checkURL(parsed); err != nil {
 		return err
 	}
-	host := normalizeLimiterHost(parsed.Hostname())
-
-	if override := c.hostLimits.limiterFor(host); override != nil {
-		if hasReservedHostToken(ctx) {
-			return nil
-		}
-		if err := override.Wait(ctx); err != nil {
-			return fmt.Errorf("ap: rate limit wait for %s: %w: %w", host, ErrRateLimitWait, err)
-		}
-		return nil
+	turn, err := c.gate.Wait(ctx, parsed.Host, hostgate.ClassFrom(ctx))
+	if err != nil {
+		return gateWaitError(parsed.Host, err)
 	}
-
-	c.mu.Lock()
-	entry, ok := c.limiters[host]
-	if !ok {
-		c.evictLimitersLocked()
-		entry = &limiterEntry{limiter: rate.NewLimiter(c.perHostRPS, c.perHostBurst)}
-		c.limiters[host] = entry
-	}
-	entry.lastUsed = c.now()
-	limiter := entry.limiter
-	c.mu.Unlock()
-
-	if err := limiter.Wait(ctx); err != nil {
-		return fmt.Errorf("ap: rate limit wait for %s: %w: %w", host, ErrRateLimitWait, err)
+	if err := turn.Done(ctx, hostgate.Local); err != nil {
+		return fmt.Errorf("ap: close the turn for %s: %w", parsed.Host, err)
 	}
 	return nil
 }
 
-// evictLimitersLocked keeps the per-host limiter map within maxLimiters by
-// evicting the least-recently-used entry. Callers must hold c.mu.
-func (c *Client) evictLimitersLocked() {
-	for len(c.limiters) >= c.maxLimiters {
-		var oldestHost string
-		var oldest time.Time
-		first := true
-		for h, e := range c.limiters {
-			if first || e.lastUsed.Before(oldest) {
-				oldestHost, oldest, first = h, e.lastUsed, false
-			}
-		}
-		delete(c.limiters, oldestHost)
+// checkURL parses rawURL and runs the egress guard's URL check (scheme,
+// userinfo, IP literals). The resolved-IP guard runs later at dial time
+// (defeating DNS rebinding).
+func (c *Client) checkURL(rawURL string) (*url.URL, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, errors.NewValidationError("url", fmt.Sprintf("unparseable url %q: %v", rawURL, err))
 	}
+	if err := c.guard.checkURL(parsed); err != nil {
+		return nil, err
+	}
+	return parsed, nil
+}
+
+// takeTurn checks rawURL against the egress guard and waits for a turn of
+// class on its host. It returns the open turn.
+func (c *Client) takeTurn(ctx context.Context, rawURL string, class hostgate.Class, opts ...hostgate.TurnOption) (*hostgate.Turn, error) {
+	parsed, err := c.checkURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	turn, err := c.gate.Wait(ctx, parsed.Host, class, opts...)
+	if err != nil {
+		return nil, gateWaitError(parsed.Host, err)
+	}
+	return turn, nil
+}
+
+// gateWaitError returns a refused wait's error: a *hostgate.RetryAtError (a
+// 429 hold) as it is, anything else (a pacing wait past the deadline, a
+// cancelled context) wrapped as ErrRateLimitWait.
+func gateWaitError(host string, err error) error {
+	var retryAt *hostgate.RetryAtError
+	if stderrors.As(err, &retryAt) {
+		return err
+	}
+	return fmt.Errorf("ap: rate limit wait for %s: %w: %w", host, ErrRateLimitWait, err)
+}
+
+// isGateRefusal reports whether err is the gate refusing a turn before
+// anything was sent: a pacing wait refused (ErrRateLimitWait) or a 429 hold
+// (*hostgate.RetryAtError). An answered 429 also matches the hold it set, but
+// it is an HTTPError, so it is the request's own result, not a refusal.
+func isGateRefusal(err error) bool {
+	var httpErr HTTPError
+	if stderrors.As(err, &httpErr) {
+		return false
+	}
+	var retryAt *hostgate.RetryAtError
+	return stderrors.Is(err, ErrRateLimitWait) || stderrors.As(err, &retryAt)
+}
+
+// finishTurn reports outcome for turn, when there is one. Done's only error
+// here is a failed store save of a streak reset, which still applies in
+// memory, and the request's own result stands; a 429's hold is reported by
+// finishRateLimited instead, which returns its save error.
+func finishTurn(ctx context.Context, turn *hostgate.Turn, outcome hostgate.Outcome) {
+	if turn == nil {
+		return
+	}
+	_ = turn.Done(ctx, outcome)
+}
+
+// finishRateLimited reports a 429 answer on turn and returns the request's
+// error: httpErr, also matching the *hostgate.RetryAtError of the hold the
+// answer applied (as Done applied it, even when it has lapsed by the time
+// the save returns), and any error saving that hold.
+func finishRateLimited(ctx context.Context, turn *hostgate.Turn, retryAfter time.Duration, httpErr error) error {
+	held, doneErr := turn.DoneRateLimited(ctx, retryAfter)
+	err := httpErr
+	if held != nil {
+		err = fmt.Errorf("%w: %w", httpErr, held)
+	}
+	if doneErr != nil {
+		return stderrors.Join(err, doneErr)
+	}
+	return err
+}
+
+// transportOutcome is the outcome of a request that got no response: Local
+// when it failed here (ctx cancelled, the egress guard refused the dial),
+// Unreachable otherwise (refused or reset connection, DNS or TLS failure,
+// timeout).
+func transportOutcome(ctx context.Context, err error) hostgate.Outcome {
+	if stderrors.Is(ctx.Err(), context.Canceled) || stderrors.Is(err, context.Canceled) || errors.IsValidation(err) {
+		return hostgate.Local
+	}
+	return hostgate.Unreachable
+}
+
+// statusOutcome is the outcome of a response with status: Success for 2xx,
+// RateLimited(0) for 429 (callers report a 429 with its Retry-After through
+// finishRateLimited), Answered for anything else.
+func statusOutcome(status int) hostgate.Outcome {
+	switch {
+	case status >= 200 && status < 300:
+		return hostgate.Success
+	case status == http.StatusTooManyRequests:
+		return hostgate.RateLimited(0)
+	}
+	return hostgate.Answered
 }
 
 func isRedirect(status int) bool {

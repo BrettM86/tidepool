@@ -729,53 +729,58 @@ outbound_disabled_communities:
 	})
 }
 
-// TestNewHostLimits: the boot helper builds the per-host rate registry from
-// FOLLOW_LIST_PATH, the same file newOutboundSwitches reads. The registry is
-// observed through an ap client whose own default (1000 rps) would never
-// refuse: only an override for h.example at 1 rps (burst 1) refuses a second
-// wait inside 50ms.
-func TestNewHostLimits(t *testing.T) {
+// TestBootFollowListRates (ported from TestNewHostLimits): boot applies the
+// per-host rates of FOLLOW_LIST_PATH, the same file newOutboundSwitches
+// reads, to the process gate main's fetch clients draw on. The gate is
+// observed through the API client: its default fetch bucket (burst 10) would
+// never refuse a second wait, so only an override for h.example at 1 rps
+// (burst 1) refuses a second wait inside 50ms.
+func TestBootFollowListRates(t *testing.T) {
 	writeList := func(t *testing.T, content string) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "communities.yaml")
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 		return path
 	}
+	// bootClients builds main's fetch clients over main's process gate.
+	bootClients := func(t *testing.T, cfg *config.Config) (*fetchClients, error) {
+		t.Helper()
+		cfg.UserAgent = "tidepool-test/0"
+		gate := bootProcessGate(t, cfg)
+		key, err := ap.GenerateRSAKey()
+		require.NoError(t, err)
+		logger, _ := capturingLogger()
+		return newFetchClients(cfg, gate, ap.NewSigner("https://bridge.test/actor#main-key", key), logger)
+	}
 	// secondWait spends h.example's first token, then reports a second wait
 	// bounded by 50ms.
-	secondWait := func(t *testing.T, limits *ap.HostLimits) error {
+	secondWait := func(t *testing.T, clients *fetchClients) error {
 		t.Helper()
-		client := ap.NewClient(ap.ClientOptions{
-			UserAgent: "tidepool-test/0", PerHostRPS: 1000, PerHostBurst: 1, HostLimits: limits,
-		})
-		require.NoError(t, client.WaitForHost(context.Background(), "https://h.example/api/v3/post/list"))
+		require.NoError(t, clients.API.WaitForHost(context.Background(), "https://h.example/api/v3/post/list"))
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
-		return client.WaitForHost(ctx, "https://h.example/api/v3/post/list")
+		return clients.API.WaitForHost(ctx, "https://h.example/api/v3/post/list")
 	}
 
-	t.Run("no follow list is an empty registry", func(t *testing.T) {
-		logger, _ := capturingLogger()
-		limits, err := newHostLimits(&config.Config{}, logger)
+	t.Run("no follow list is no override", func(t *testing.T) {
+		clients, err := bootClients(t, &config.Config{})
 		require.NoError(t, err)
-		require.NotNil(t, limits)
-		assert.NoError(t, secondWait(t, limits), "no override, so the client's 1000 rps applies")
+		require.NotNil(t, clients)
+		assert.NoError(t, secondWait(t, clients), "no override, so the gate's default fetch burst applies")
 	})
 
 	t.Run("a file's requests_per_second applies at boot", func(t *testing.T) {
 		path := writeList(t, "communities: []\ninstances:\n  - host: h.example\n    requests_per_second: 1\n")
-		logger, _ := capturingLogger()
-		limits, err := newHostLimits(&config.Config{FollowListPath: path}, logger)
+		clients, err := bootClients(t, &config.Config{FollowListPath: path})
 		require.NoError(t, err)
-		require.NotNil(t, limits)
-		assert.ErrorIs(t, secondWait(t, limits), ap.ErrRateLimitWait,
+		require.NotNil(t, clients)
+		assert.ErrorIs(t, secondWait(t, clients), ap.ErrRateLimitWait,
 			"h.example is paced at 1 rps, so its second token is a second away")
 	})
 
 	t.Run("an invalid file is an error", func(t *testing.T) {
 		path := writeList(t, "communities: []\ninstances:\n  - host: h.example\n    requests_per_second: 0\n")
-		logger, _ := capturingLogger()
-		_, err := newHostLimits(&config.Config{FollowListPath: path}, logger)
+		_, err := bootClients(t, &config.Config{FollowListPath: path})
 		require.Error(t, err)
 	})
 }

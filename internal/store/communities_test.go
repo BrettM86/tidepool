@@ -423,6 +423,47 @@ func TestCommunities_SetClaimedFollowActivityRequiresCurrentClaim(t *testing.T) 
 	assert.False(t, recorded, "only a pending row is recorded")
 }
 
+// TestCommunities_RefundClaimedFollowAttemptRequiresCurrentClaim: a refund
+// gives the claim's attempt back only while the row still carries the claim's
+// follow_requested_at, so a later write that moved only follow_requested_at
+// (on the same attempt count) gets nothing taken back.
+func TestCommunities_RefundClaimedFollowAttemptRequiresCurrentClaim(t *testing.T) {
+	database := testDB(t)
+	repo := NewCommunities(database)
+	ctx := context.Background()
+
+	_, err := repo.UpsertCommunity(ctx, testCommunity())
+	require.NoError(t, err)
+	recorded, err := repo.SetFollowPendingIf(ctx, testAPGroupID, FollowStateNone, "", FollowProvenanceManual)
+	require.NoError(t, err)
+	require.True(t, recorded)
+	claimed, err := repo.ClaimStalePendingFollows(ctx, time.Now().Add(time.Minute), 5)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	claim := claimed[0]
+	require.Equal(t, 2, claim.FollowAttempts)
+
+	_, err = database.ExecContext(ctx,
+		`UPDATE communities SET follow_requested_at = follow_requested_at + interval '1 second' WHERE ap_group_id = $1`,
+		testAPGroupID)
+	require.NoError(t, err)
+	refunded, err := repo.RefundClaimedFollowAttempt(ctx, claim)
+	require.NoError(t, err)
+	assert.False(t, refunded, "a claim whose follow_requested_at was re-stamped gives nothing back")
+	community, err := repo.GetByAPGroupID(ctx, testAPGroupID)
+	require.NoError(t, err)
+	assert.Equal(t, claim.FollowAttempts, community.FollowAttempts, "the attempt count is untouched")
+
+	current, err := repo.GetByAPGroupID(ctx, testAPGroupID)
+	require.NoError(t, err)
+	refunded, err = repo.RefundClaimedFollowAttempt(ctx, current)
+	require.NoError(t, err)
+	assert.True(t, refunded, "the row's own stamp and count refund")
+	community, err = repo.GetByAPGroupID(ctx, testAPGroupID)
+	require.NoError(t, err)
+	assert.Equal(t, claim.FollowAttempts-1, community.FollowAttempts)
+}
+
 // TestCommunities_AcceptFollowByAnnounceRefusesPre074Row: a pending row from
 // before migration 074 whose Follow was sent carries
 // UnrecordedFollowActivityID, not the id of a Follow, so a Group's Announce is

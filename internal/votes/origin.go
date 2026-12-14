@@ -14,6 +14,7 @@ import (
 
 	"tidepool/internal/ap"
 	"tidepool/internal/errors"
+	"tidepool/internal/hostgate"
 )
 
 // Origin verification (PLAN.md decision 21). An inbound vote reaches us inside
@@ -65,7 +66,7 @@ const (
 )
 
 // OriginVerifier checks a vote claim at the voter's origin. deferred means no
-// fetch slot was free (rate limit or host backoff) or the caller's context
+// fetch slot was free (rate limit, host backoff or a host gate hold) or the caller's context
 // ended first (the inline 2s, the sweep's per-fetch deadline, shutdown); the
 // verdict is then "" and nothing is stored.
 type OriginVerifier interface {
@@ -176,10 +177,12 @@ func (v *originVerifier) Verify(ctx context.Context, claim VoteClaim) (OriginVer
 	fetchCtx, cancel := context.WithTimeout(ctx, v.timeout)
 	fetched, err := v.fetcher.FetchObjectSameAuthority(fetchCtx, claim.ActivityID)
 	cancel()
-	if ctx.Err() != nil || stderrors.Is(err, ap.ErrRateLimitWait) {
-		// Our caller gave up (shutdown), or our own per-host limiter refused
-		// the fetch: neither says anything about the origin, so nothing is
-		// stored and the host is not backed off.
+	if ctx.Err() != nil || stderrors.Is(err, ap.ErrRateLimitWait) || heldBeforeSend(err) {
+		// Our caller gave up (shutdown), our own per-host limiter refused the
+		// fetch, or a host gate hold refused it before it was sent: none says
+		// anything about the origin, so nothing is stored and the host is not
+		// backed off (the gate's hold already holds it off). A fetch the
+		// origin answered 429 was sent: it is unavailable and backs off.
 		return "", true
 	}
 	verdict := classifyOrigin(claim, fetched, err)
@@ -204,7 +207,8 @@ func (v *originVerifier) Verify(ctx context.Context, claim VoteClaim) (OriginVer
 // failed read) or the actor fetch fails transiently; mismatch when the
 // actor fetch is a refused redirect; otherwise not_found. deferred means the
 // caller's context ended first or our own per-host limiter refused the actor
-// fetch (ap.ErrRateLimitWait). The actor fetch rides the Like fetch's
+// fetch (ap.ErrRateLimitWait) or a host gate hold refused it before it was
+// sent (heldBeforeSend). The actor fetch rides the Like fetch's
 // admission; a nodeinfo discovery for a host with no stored software name
 // can make up to 2 more requests outside the verifier's buckets.
 func (v *originVerifier) communityVouch(ctx context.Context, claim VoteClaim) (OriginVerdict, bool) {
@@ -226,7 +230,7 @@ func (v *originVerifier) communityVouch(ctx context.Context, claim VoteClaim) (O
 	fetchCtx, cancel := context.WithTimeout(ctx, v.timeout)
 	fetched, err := v.fetcher.FetchObjectSameAuthority(fetchCtx, claim.Actor)
 	cancel()
-	if ctx.Err() != nil || stderrors.Is(err, ap.ErrRateLimitWait) {
+	if ctx.Err() != nil || stderrors.Is(err, ap.ErrRateLimitWait) || heldBeforeSend(err) {
 		return "", true
 	}
 	if err != nil {
@@ -240,6 +244,15 @@ func (v *originVerifier) communityVouch(ctx context.Context, claim VoteClaim) (O
 		return OriginNotFound, false
 	}
 	return OriginCommunityVouched, false
+}
+
+// heldBeforeSend reports whether a fetch's err is a host gate hold that
+// refused it before anything was sent: a *hostgate.RetryAtError that is not
+// also an ap.HTTPError (a fetch answered 429 was sent).
+func heldBeforeSend(err error) bool {
+	var retryAt *hostgate.RetryAtError
+	var httpErr ap.HTTPError
+	return stderrors.As(err, &retryAt) && !stderrors.As(err, &httpErr)
 }
 
 // likeMissing reports whether a Like fetch failed because the origin

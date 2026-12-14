@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -37,6 +38,24 @@ func TestLoad_OutboundHostLimits(t *testing.T) {
 		{name: "negative rate", env: map[string]string{"OUTBOUND_HOST_RATE": "-2"},
 			wantErr: "OUTBOUND_HOST_RATE"},
 		{name: "non-numeric rate", env: map[string]string{"OUTBOUND_HOST_RATE": "fast"},
+			wantErr: "OUTBOUND_HOST_RATE"},
+		// The host gate refuses a delivery rate whose interval is longer
+		// than an hour or shorter than a nanosecond, so Load refuses it
+		// too instead of letting startup fail in hostgate.New.
+		{name: "rate slower than one an hour", env: map[string]string{"OUTBOUND_HOST_RATE": "0.0001"},
+			wantErr: "OUTBOUND_HOST_RATE"},
+		{name: "rate just under one an hour", env: map[string]string{"OUTBOUND_HOST_RATE": "0.000277"},
+			wantErr: "OUTBOUND_HOST_RATE"},
+		{name: "rate exactly one an hour", env: map[string]string{
+			"OUTBOUND_HOST_RATE": strconv.FormatFloat(1.0/3600, 'g', -1, 64),
+		}, want: limits{concurrency: 2, rate: 1.0 / 3600}},
+		{name: "rate faster than one a nanosecond", env: map[string]string{"OUTBOUND_HOST_RATE": "2e9"},
+			wantErr: "OUTBOUND_HOST_RATE"},
+		{name: "infinite rate", env: map[string]string{"OUTBOUND_HOST_RATE": "+Inf"},
+			wantErr: "OUTBOUND_HOST_RATE"},
+		{name: "negative infinite rate", env: map[string]string{"OUTBOUND_HOST_RATE": "-Inf"},
+			wantErr: "OUTBOUND_HOST_RATE"},
+		{name: "NaN rate", env: map[string]string{"OUTBOUND_HOST_RATE": "NaN"},
 			wantErr: "OUTBOUND_HOST_RATE"},
 	}
 	for _, tc := range tests {

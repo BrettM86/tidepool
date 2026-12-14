@@ -19,6 +19,7 @@ import (
 	"tidepool/internal/errors"
 	"tidepool/internal/federationmetrics"
 	"tidepool/internal/groupcache"
+	"tidepool/internal/hostgate"
 	"tidepool/internal/identity"
 	"tidepool/internal/moderationactor"
 	"tidepool/internal/store"
@@ -66,22 +67,25 @@ type WorkerOptions struct {
 	// BackoffBase is the first retry-backoff step (doubles per attempt). Zero
 	// uses DefaultBackoffBase; tests compress it.
 	BackoffBase time.Duration
-	// HostConcurrency caps the Group-signed POSTs open to one host at once.
-	// Zero uses DefaultHostConcurrency.
+	// HostConcurrency caps the POSTs open to one host at once, for a worker
+	// built without a Gate. Zero uses DefaultHostConcurrency.
 	HostConcurrency int
-	// HostRate paces Group-signed POSTs to one host, in deliveries a second
-	// with no burst. Zero uses DefaultHostRate.
+	// HostRate paces POSTs to one host, in deliveries a second with no
+	// burst, for a worker built without a Gate. Zero uses DefaultHostRate.
 	HostRate float64
-	// HostLimits is the follow list's per-host request-rate overrides, the
-	// registry the Sender's AP client waits on. A Group-signed POST to an
-	// overridden host is paced at the slower of HostRate and the override,
-	// so it parks attempt-neutral instead of holding a Run loop asleep in
-	// the client's limiter. Nil means no overrides.
-	HostLimits *ap.HostLimits
+	// Gate is the per-host gate the worker takes each POST's Delivery turn
+	// from: the pace, the in-flight cap, follow-list overrides and the
+	// delivery 429 hold, shared with every client on the same gate. Nil
+	// builds an in-memory gate of the worker's own from HostConcurrency,
+	// HostRate, BackoffBase (the hold base) and Now (the hold clock). An
+	// injected gate's HoldNow must read the same clock as Now: a
+	// rate-limited refusal's RetryAt is on the hold clock and is stored
+	// unchanged as the row's next attempt.
+	Gate *hostgate.Gate
 	// Now is the worker's clock: the claim's due and lease comparisons,
 	// every next attempt it schedules, and every host and row stamp of the
-	// Group delivery state machine. Nil uses time.Now. Only the in-process
-	// host pacer stays on the wall clock.
+	// Group delivery state machine. Nil uses time.Now. Pacing stays on the
+	// wall clock.
 	Now func() time.Time
 	// HostContacts is the Group delivery state machine's host side: a
 	// Group delivery's failure moves its host's outage clocks and may drop
@@ -133,6 +137,13 @@ type WorkerOptions struct {
 	GroupCache groupcache.Invalidator
 }
 
+// Per-host delivery defaults for a worker that builds its own gate
+// (docs/PROTOCOL.md "Group fan-out pacing").
+const (
+	DefaultHostConcurrency = 2
+	DefaultHostRate        = 10.0
+)
+
 // Delivery retry bounds.
 const (
 	// DefaultMaxDeliveryAttempts caps attempts before a retryable failure
@@ -177,8 +188,8 @@ type Worker struct {
 	groupFollowers            store.GroupFollowers
 	nativeCommunityFederation bool
 	groupCache                groupcache.Invalidator
-	// Per-host fan-out pacing and contact state (see WorkerOptions).
-	pacer        *hostPacer
+	// Per-host turns and contact state (see WorkerOptions).
+	gate         *hostgate.Gate
 	now          func() time.Time
 	hostContacts store.HostContacts
 	// beforeTakedownHold, when set, runs after holdIfTakenDown's autocommit
@@ -261,6 +272,19 @@ func NewWorker(opts WorkerOptions) (*Worker, error) {
 	// reads at that precision: a time it writes reads back as written, and
 	// compares with stored stamps exactly.
 	now := func() time.Time { return clock().Truncate(time.Microsecond) }
+	gate := opts.Gate
+	if gate == nil {
+		var err error
+		gate, err = hostgate.New(context.Background(), hostgate.Options{
+			DeliveryRate:        hostRate,
+			DeliveryConcurrency: hostConcurrency,
+			DeliveryHoldBase:    backoffBase,
+			HoldNow:             now,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("outbound worker: host gate: %w", err)
+		}
+	}
 	var mediaGate *MediaGate
 	if opts.MediaBaseURL != "" {
 		if opts.MediaProbeClient == nil {
@@ -306,7 +330,7 @@ func NewWorker(opts WorkerOptions) (*Worker, error) {
 		groupFollowers:            opts.GroupFollowers,
 		nativeCommunityFederation: opts.NativeCommunityFederation,
 		groupCache:                opts.GroupCache,
-		pacer:                     newHostPacer(hostConcurrency, hostRate, opts.HostLimits),
+		gate:                      gate,
 		now:                       now,
 		hostContacts:              opts.HostContacts,
 		acceptRetryDelay:          defaultAcceptRetryDelay,
@@ -889,26 +913,33 @@ func (w *Worker) deliver(ctx context.Context, delivery *store.OutboundDelivery, 
 		return w.releaseOrPoison(ctx, delivery, store.PoisonClassSigner, err.Error(), 0)
 	}
 
+	// Every POST takes a Delivery turn from the gate (docs/PROTOCOL.md
+	// "Group fan-out pacing"): a host with no free slot, or under a delivery
+	// 429 hold, sends this delivery back to the queue, attempt-neutral, so
+	// the worker moves on to other hosts' work. The row keeps its seq, so
+	// its line keeps its order.
+	turn, parked, err := w.deliveryTurn(ctx, delivery, delivery.TargetInbox)
+	if parked || err != nil {
+		return err
+	}
+	if stopped, err := w.cancelledBeforePost(ctx, delivery, activity); stopped || err != nil {
+		w.finishTurn(ctx, turn, delivery, hostgate.Local)
+		return err
+	}
+	if w.leaseLapsed(ctx, turn, delivery, delivery.TargetInbox) {
+		// Nothing was sent from this claim: its attempt is handed back and
+		// the row is due at once. The release is fenced on this claim's
+		// token, so a replacement claim's row is left as it is.
+		_, _, err := w.deliveries.ReleaseParked(ctx, delivery.ActivityID, delivery.TargetInbox,
+			deliveryLeaseLapsed, "claim lapsed before the POST", 0, w.now(), *delivery.ClaimedUntil)
+		if err != nil {
+			return fmt.Errorf("release lapsed claim of delivery %s: %w", delivery.ActivityID, err)
+		}
+		return nil
+	}
+	err = w.sender.SendActivityAs(ctx, signer, delivery.TargetInbox, json.RawMessage(activity.Payload))
 	if isGroupDelivery(delivery) {
-		// Per-host fan-out pace and cap (docs/PROTOCOL.md "Group fan-out pacing"): a host with no free slot
-		// sends this delivery back to the queue until its next slot,
-		// attempt-neutral, so the worker moves on to other hosts' work. The
-		// row keeps its seq, so its (Group, inbox) line keeps its order.
-		host := hostOf(delivery.TargetInbox)
-		parked, tokenHeld, err := w.awaitHostSlot(ctx, delivery, host)
-		if parked || err != nil {
-			return err
-		}
-		if stopped, err := w.cancelledBeforePost(ctx, delivery, activity); stopped || err != nil {
-			w.pacer.release(host)
-			return err
-		}
-		sendCtx := ctx
-		if tokenHeld {
-			sendCtx = ap.WithReservedHostToken(ctx)
-		}
-		err = w.sender.SendActivityAs(sendCtx, signer, delivery.TargetInbox, json.RawMessage(activity.Payload))
-		w.pacer.release(host)
+		w.finishTurn(ctx, turn, delivery, postOutcome(ctx, delivery, err, w.groupRateLimitDelay(delivery)))
 		// Recorded before the delivery is marked, so a delivered row's host
 		// already reads as out of its outage. A dedupe answer is an
 		// accepted delivery.
@@ -917,10 +948,7 @@ func (w *Worker) deliver(ctx context.Context, delivery *store.OutboundDelivery, 
 		}
 		return w.classifyGroup(ctx, delivery, activity, err)
 	}
-	if stopped, err := w.cancelledBeforePost(ctx, delivery, activity); stopped || err != nil {
-		return err
-	}
-	err = w.sender.SendActivityAs(ctx, signer, delivery.TargetInbox, json.RawMessage(activity.Payload))
+	w.finishTurn(ctx, turn, delivery, postOutcome(ctx, delivery, err, w.legacyRateLimitDelay(delivery)))
 	if err == nil || dedupeAccepted(err, delivery) {
 		// Any delivery the host accepts (a dedupe answer classify settles
 		// as delivered among them) ends the host's Group delivery outage; a
@@ -961,76 +989,130 @@ func (w *Worker) cancelledBeforePost(ctx context.Context, delivery *store.Outbou
 	return true, w.park(ctx, delivery, store.DeliveryAwaitingServicePerson, "awaiting the service moderation Person")
 }
 
-// awaitHostSlot takes a fan-out slot at host for delivery. A slot at most
-// one pace interval away is waited for in place (one Run loop per host at a
-// time); otherwise the delivery goes back to the queue until the host's next
-// slot, attempt-neutral, and parked is true. A host with a request-rate
-// override also parks the delivery until its reserved turn on the host's
-// shared bucket (hostPacer.overrideToken); tokenHeld reports the POST spends
-// that reserved token. A shutdown while waiting returns the cancellation;
-// the claim lapses.
-func (w *Worker) awaitHostSlot(ctx context.Context, delivery *store.OutboundDelivery, host string) (parked, tokenHeld bool, err error) {
+// deliveryTurn takes a Delivery turn from the gate for delivery's POST to
+// inbox, keyed by the inbox URL's host as ap.Client keys its own turns, so
+// the worker's holds and the service actor's Follows meet. A paced refusal
+// the gate marks wait-in-place (the slot is at most one pace interval away)
+// is slept out on the wall clock and asked again with the same key. Any
+// other refusal sends the row back to the queue with ReleaseParked: nothing
+// was sent, no attempt is used, rate_limited_streak is untouched and a
+// legacy row is never poisoned; parked is true. A 429 hold's end is on the
+// hold clock (the worker's Now) and is the next attempt as it is; a paced
+// slot is on the wall clock and is the same delay later on the worker's
+// clock. A shutdown while waiting returns the cancellation; the claim lapses.
+//
+// The in-place wait never runs into the claim's lease: a slot further away
+// than the claim's waitBudget is parked like any other refusal, so no other
+// worker can reclaim the row (charging it an attempt) while this one still
+// holds a turn to POST from the lapsed claim. A granted turn is returned
+// whatever the lease: the caller checks the lease (leaseLapsed) immediately
+// before its POST, after any read that can still block.
+func (w *Worker) deliveryTurn(ctx context.Context, delivery *store.OutboundDelivery, inbox string) (turn *hostgate.Turn, parked bool, err error) {
+	host := inboxHost(inbox)
 	key := delivery.ActivityID + "\n" + delivery.TargetInbox
-	waiter := false
 	for {
-		// Checked again after every wait: a 429 that arrived while this
-		// loop slept holds its POST too.
-		if until, held := w.pacer.held(host, w.now()); held {
-			if waiter {
-				w.pacer.cancelWait(host)
-			}
-			_, _, err := w.deliveries.ReleaseParked(ctx, delivery.ActivityID, delivery.TargetInbox,
-				deliveryHostPaced, "waiting for the host's rate limit to pass", 0, until, *delivery.ClaimedUntil)
-			if err != nil {
-				return true, false, fmt.Errorf("park (host rate limit) delivery %s: %w", delivery.ActivityID, err)
-			}
-			return true, false, nil
-		}
 		wallNow := time.Now()
-		if !tokenHeld {
-			parkUntil, held := w.pacer.overrideToken(host, key, wallNow)
-			if !parkUntil.IsZero() {
-				if waiter {
-					w.pacer.cancelWait(host)
-				}
-				next := w.now().Add(parkUntil.Sub(wallNow))
-				_, _, err := w.deliveries.ReleaseParked(ctx, delivery.ActivityID, delivery.TargetInbox,
-					deliveryHostPaced, "waiting for its turn on the host's request-rate override", 0, next, *delivery.ClaimedUntil)
-				if err != nil {
-					return true, false, fmt.Errorf("park (host override) delivery %s: %w", delivery.ActivityID, err)
-				}
-				return true, false, nil
+		turn, decision := w.gate.Acquire(host, hostgate.Delivery, key, wallNow, hostgate.MayCreateRow())
+		if decision.Go {
+			return turn, false, nil
+		}
+		wait := decision.RetryAt.Sub(wallNow)
+		if decision.Reason == hostgate.ReasonPaced && decision.WaitInPlace && wait <= w.waitBudget(delivery) {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, true, fmt.Errorf("wait for host slot for delivery %s: %w", delivery.ActivityID, ctx.Err())
+			case <-timer.C:
 			}
-			tokenHeld = held
+			continue
 		}
-		wait, retryAt, acquired := w.pacer.acquire(host, wallNow, waiter)
-		if acquired {
-			if tokenHeld {
-				w.pacer.spendReservation(key)
-			}
-			return false, tokenHeld, nil
+		next, why := decision.RetryAt, "waiting for the host's rate limit to pass"
+		if decision.Reason != hostgate.ReasonRateLimited {
+			next, why = w.now().Add(wait), "waiting for a free slot at the host"
 		}
-		if wait == 0 {
-			// The pacer runs on the wall clock; the row is due the same
-			// delay later on the worker's clock.
-			next := w.now().Add(retryAt.Sub(wallNow))
-			_, _, err := w.deliveries.ReleaseParked(ctx, delivery.ActivityID, delivery.TargetInbox,
-				deliveryHostPaced, "waiting for a free slot at the host", 0, next, *delivery.ClaimedUntil)
-			if err != nil {
-				return true, false, fmt.Errorf("park (host pace) delivery %s: %w", delivery.ActivityID, err)
-			}
-			return true, false, nil
+		_, _, err := w.deliveries.ReleaseParked(ctx, delivery.ActivityID, delivery.TargetInbox,
+			deliveryHostPaced, why, 0, next, *delivery.ClaimedUntil)
+		if err != nil {
+			return nil, true, fmt.Errorf("park (%s) delivery %s: %w", decision.Reason, delivery.ActivityID, err)
 		}
-		waiter = true
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			w.pacer.cancelWait(host)
-			return true, false, fmt.Errorf("wait for host slot for delivery %s: %w", delivery.ActivityID, ctx.Err())
-		case <-timer.C:
-		}
+		return nil, true, nil
 	}
+}
+
+// deliveryLeaseLapsed is the error class of a delivery released because its
+// claim's lease lapsed, on the worker's clock, before its POST started.
+const deliveryLeaseLapsed = "lease_lapsed"
+
+// leaseLapsed reports whether delivery's claim lease has lapsed on the
+// worker's clock. Called immediately before a POST, so no POST starts from a
+// claim another worker may already have taken: the fence (RerouteReasonClaimed
+// and the release statements) compares the token, not its expiry. A lapsed
+// claim's turn is Done Local, unused; the caller settles the row.
+func (w *Worker) leaseLapsed(ctx context.Context, turn *hostgate.Turn, delivery *store.OutboundDelivery, inbox string) bool {
+	if w.now().Before(*delivery.ClaimedUntil) {
+		return false
+	}
+	w.finishTurn(ctx, turn, delivery, hostgate.Local)
+	w.logger.Warn("delivery not sent: its claim lapsed before the POST",
+		"activity", delivery.ActivityID, "inbox", inbox)
+	return true
+}
+
+// leasePostMargin is the part of a claim's lease an in-place wait for a
+// host's slot leaves for the POST itself: the sender's per-request timeout
+// (ap.DefaultRequestTimeout), so a POST started at the end of a wait still
+// finishes, or times out, before the lease lapses and another worker may
+// reclaim the row.
+const leasePostMargin = ap.DefaultRequestTimeout
+
+// waitBudget is how long, on the wall clock, delivery's claim may still wait
+// in place for a host's slot: the lease left on the worker's clock less
+// leasePostMargin. It is zero or negative when no wait fits.
+func (w *Worker) waitBudget(delivery *store.OutboundDelivery) time.Duration {
+	return delivery.ClaimedUntil.Sub(w.now()) - leasePostMargin
+}
+
+// finishTurn reports a POST's outcome on its turn. A failed save of the
+// hold it sets is logged; the row's release does not depend on it.
+func (w *Worker) finishTurn(ctx context.Context, turn *hostgate.Turn, delivery *store.OutboundDelivery, outcome hostgate.Outcome) {
+	if err := turn.Done(ctx, outcome); err != nil {
+		w.logger.Error("host gate did not record a delivery's outcome",
+			"activity", delivery.ActivityID, "inbox", delivery.TargetInbox, "error", err)
+	}
+}
+
+// postOutcome is the gate outcome of a POST that returned err: an accepted
+// POST or a dedupe answer is Success; a 429 is RateLimited with the hold the
+// worker computes (rateLimitDelay); any other answer, 410 included, is
+// Answered; a failure reaching the host is Unreachable; a failure here
+// (signing, encoding, the egress guard, a shutdown) is Local.
+func postOutcome(ctx context.Context, delivery *store.OutboundDelivery, err error, rateLimitDelay func(ap.HTTPError) time.Duration) hostgate.Outcome {
+	if err == nil {
+		return hostgate.Success
+	}
+	var he ap.HTTPError
+	switch {
+	case stderrors.As(err, &he) && he.StatusCode == http.StatusTooManyRequests:
+		return hostgate.RateLimited(rateLimitDelay(he))
+	case dedupeAnswer(err, delivery):
+		return hostgate.Success
+	case stderrors.As(err, &he):
+		return hostgate.Answered
+	case hostAttributableFailure(ctx, err):
+		return hostgate.Unreachable
+	}
+	return hostgate.Local
+}
+
+// inboxHost is the host (with any port) of inbox, as ap.Client keys its
+// turns.
+func inboxHost(inbox string) string {
+	parsed, err := url.Parse(inbox)
+	if err != nil {
+		return ""
+	}
+	return parsed.Host
 }
 
 // holdIfHostDropped is the claim-time host check of a Group delivery: one to
@@ -1071,8 +1153,9 @@ func (w *Worker) holdIfHostDropped(ctx context.Context, delivery *store.Outbound
 	return false, nil
 }
 
-// deliveryHostPaced labels a Group delivery sent back to the queue by its
-// host's fan-out pace or cap; nothing was sent.
+// deliveryHostPaced labels a delivery (Group or legacy) the host gate
+// refused a turn and sent back to the queue: the host's pace, its cap or a
+// delivery 429 hold; nothing was sent.
 const deliveryHostPaced = store.DeliveryClassHostPaced
 
 // rateLimited retries a Group delivery the peer answered 429 after the
@@ -1080,12 +1163,10 @@ const deliveryHostPaced = store.DeliveryClassHostPaced
 // attempt-neutral: a rate limit is the peer pacing us, not a failed
 // attempt, so it never counts, never poisons and moves no host clock. The
 // backoff grows with the delivery's consecutive 429s (its attempts do not
-// grow on a 429). The host's other Group deliveries wait as long
-// (awaitHostSlot).
+// grow on a 429). The host's other deliveries wait as long: the POST's turn
+// set the host's delivery hold for the same delay (groupRateLimitDelay).
 func (w *Worker) rateLimited(ctx context.Context, delivery *store.OutboundDelivery, he ap.HTTPError) error {
-	delay := min(max(he.RetryAfter, w.backoff(delivery.Attempts+delivery.RateLimitedStreak)), maxRetryAfter)
-	next := w.now().Add(delay)
-	w.pacer.holdUntil(hostOf(delivery.TargetInbox), next)
+	next := w.now().Add(w.groupRateLimitDelay(delivery)(he))
 	_, applied, err := w.deliveries.ReleaseRateLimited(ctx, delivery.ActivityID, delivery.TargetInbox,
 		classForStatus(he.StatusCode), he.Body, he.StatusCode, next, *delivery.ClaimedUntil)
 	if err != nil {
@@ -1099,6 +1180,24 @@ func (w *Worker) rateLimited(ctx context.Context, delivery *store.OutboundDelive
 
 // maxRetryAfter bounds how long a peer's Retry-After can hold a delivery.
 const maxRetryAfter = time.Hour
+
+// groupRateLimitDelay is how long a 429 holds a Group delivery and its host:
+// the longer of Retry-After and the backoff from the row's attempts plus
+// its consecutive 429s, at most an hour.
+func (w *Worker) groupRateLimitDelay(delivery *store.OutboundDelivery) func(ap.HTTPError) time.Duration {
+	return func(he ap.HTTPError) time.Duration {
+		return min(max(he.RetryAfter, w.backoff(delivery.Attempts+delivery.RateLimitedStreak)), maxRetryAfter)
+	}
+}
+
+// legacyRateLimitDelay is how long a 429 to a legacy delivery holds its
+// host: the longer of Retry-After and the backoff from the row's attempts,
+// at most an hour. The row itself goes through releaseOrPoison.
+func (w *Worker) legacyRateLimitDelay(delivery *store.OutboundDelivery) func(ap.HTTPError) time.Duration {
+	return func(he ap.HTTPError) time.Duration {
+		return min(max(he.RetryAfter, w.backoff(delivery.Attempts)), maxRetryAfter)
+	}
+}
 
 // dedupeAccepted reports whether err is a dedupe answer classify settles
 // as delivered (dedupeDelivered): the peer holds the activity.
@@ -1495,9 +1594,15 @@ func (w *Worker) duplicateDelivered(ctx context.Context, delivery *store.Outboun
 	})
 }
 
-// rotateInbox handles a 401/404/410: re-resolve the community's inbox ONCE
-// bypassing the cache (an endpoint rotation must not become a poison), retry,
-// then deliver-or-poison.
+// sameHostRotationWait bounds rotateInbox's in-place wait for a turn on the
+// stored inbox's host: one interval at the slowest pace a follow-list
+// override may set (hostgate.MinimumPerHostRPS), so a host's next token is
+// inside it unless other callers are in line ahead.
+var sameHostRotationWait = time.Duration(float64(time.Second) / hostgate.MinimumPerHostRPS)
+
+// rotateInbox handles a 404/410 (classify retries a 401 without it):
+// re-resolve the community's inbox ONCE bypassing the cache (an endpoint
+// rotation must not become a poison), retry, then deliver-or-poison.
 func (w *Worker) rotateInbox(ctx context.Context, delivery *store.OutboundDelivery, activity *store.OutboundActivity, signer *ap.Signer, first ap.HTTPError) error {
 	fresh, ok := w.inboxes.(FreshInboxResolver)
 	if !ok {
@@ -1508,7 +1613,51 @@ func (w *Worker) rotateInbox(ctx context.Context, delivery *store.OutboundDelive
 		return w.releaseOrPoison(ctx, delivery, store.DeliveryClassInboxResolve, err.Error(), first.StatusCode)
 	}
 
+	// The second POST takes its own turn on the re-resolved inbox's host.
+	//
+	// On another host, a refusal parks the row attempt-neutral: the
+	// first POST's 404/410 is not counted, and the next claim starts again
+	// from the stored inbox.
+	//
+	// On the same host it waits in place for the host's next token instead,
+	// bounded by sameHostRotationWait, by the claim's waitBudget (so the
+	// lease never lapses under the wait) and by the claim's context, and is
+	// then sent. A park would loop: the
+	// first POST and this one share the host's pace and the delivery's key,
+	// so on a host paced slower than the delivery pace (a follow-list
+	// override) the next claim's first POST would spend the token on the
+	// same 404 again, forever and attempt-neutral. When the bounded wait
+	// gets no turn (a 429 hold, or the next slot past the bound), the row is
+	// released counting the 404/410 as the attempt it is, as a gone inbox
+	// with no re-resolve is, so the loop runs out of attempts.
+	var turn *hostgate.Turn
+	if host := inboxHost(inbox); hostgate.PacingKey(host) == hostgate.PacingKey(inboxHost(delivery.TargetInbox)) {
+		waitCtx, cancel := context.WithTimeout(ctx, min(sameHostRotationWait, max(w.waitBudget(delivery), 0)))
+		turn, err = w.gate.Wait(waitCtx, host, hostgate.Delivery, hostgate.MayCreateRow())
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("wait for host slot for delivery %s: %w", delivery.ActivityID, ctx.Err())
+			}
+			w.logger.Info("re-resolved inbox on the same host got no turn in time; the gone inbox counts",
+				"activity", delivery.ActivityID, "inbox", inbox, "error", err)
+			return w.releaseOrPoison(ctx, delivery, store.DeliveryClassInboxGone, first.Body, first.StatusCode)
+		}
+	} else {
+		var parked bool
+		turn, parked, err = w.deliveryTurn(ctx, delivery, inbox)
+		if parked || err != nil {
+			return err
+		}
+	}
+	if w.leaseLapsed(ctx, turn, delivery, inbox) {
+		// The first POST got its 404/410, so this claim's attempt is spent
+		// and counts, as when the same-host wait gets no turn. The release
+		// is fenced on this claim's token.
+		return w.releaseOrPoison(ctx, delivery, store.DeliveryClassInboxGone, first.Body, first.StatusCode)
+	}
 	err = w.sender.SendActivityAs(ctx, signer, inbox, json.RawMessage(activity.Payload))
+	w.finishTurn(ctx, turn, delivery, postOutcome(ctx, delivery, err, w.legacyRateLimitDelay(delivery)))
 	if err == nil {
 		return w.deliverSuccess(ctx, delivery, activity, http.StatusAccepted)
 	}

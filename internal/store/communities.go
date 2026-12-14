@@ -264,18 +264,58 @@ func (r *postgresCommunities) SetClaimedFollowActivity(ctx context.Context, clai
 	// The claim's follow_attempts and follow_requested_at are what its UPDATE
 	// wrote; any later pending write (another claim, a re-subscribe, an
 	// unsubscribe then subscribe) changes follow_requested_at, so a match on
-	// both means the claim is still the latest.
+	// both means the claim is still the latest. The id it replaces is read
+	// from the row it locks, so a refund restores what this write replaced.
 	query := `UPDATE communities SET follow_activity_id = NULLIF($2, '')
-		WHERE ap_group_id = $1 AND follow_state = 'pending'
-		  AND follow_attempts = $3 AND follow_requested_at = $4`
-	result, err := r.db.ExecContext(ctx, query, claim.APGroupID, followActivityID,
-		claim.FollowAttempts, *claim.FollowRequestedAt)
+		FROM (SELECT id, follow_activity_id FROM communities WHERE ap_group_id = $1 FOR UPDATE) AS previous
+		WHERE communities.id = previous.id AND communities.follow_state = 'pending'
+		  AND communities.follow_attempts = $3 AND communities.follow_requested_at = $4
+		RETURNING COALESCE(previous.follow_activity_id, '')`
+	var replaced string
+	err := r.db.QueryRowContext(ctx, query, claim.APGroupID, followActivityID,
+		claim.FollowAttempts, *claim.FollowRequestedAt).Scan(&replaced)
+	if stderrors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("set claimed follow activity for %q: %w", claim.APGroupID, err)
 	}
+	claim.claimedFollowWrite = &claimedFollowWrite{written: followActivityID, replaced: replaced}
+	return true, nil
+}
+
+func (r *postgresCommunities) RefundClaimedFollowAttempt(ctx context.Context, claim *Community) (bool, error) {
+	if claim.FollowRequestedAt == nil {
+		return false, errors.NewValidationError("follow_requested_at", "a claim always stamps it")
+	}
+	// The same fence as SetClaimedFollowActivity: a later pending write
+	// changed follow_requested_at, and its count and Follow are not this
+	// claim's to give back. A claim that wrote no follow_activity_id gives
+	// back only its attempt. A claim that wrote one restores the id it
+	// replaced only while the row still carries what it wrote: an admin
+	// re-subscribe's SetPendingFollowActivity moves neither fence column,
+	// and its Follow id must stand.
+	query := `UPDATE communities SET follow_attempts = follow_attempts - 1
+		WHERE ap_group_id = $1 AND follow_state = 'pending'
+		  AND follow_attempts = $2 AND follow_requested_at = $3 AND follow_attempts > 0`
+	arguments := []any{claim.APGroupID, claim.FollowAttempts, *claim.FollowRequestedAt}
+	if write := claim.claimedFollowWrite; write != nil {
+		query = `UPDATE communities SET follow_attempts = follow_attempts - 1,
+		    follow_activity_id = CASE
+		        WHEN follow_activity_id IS NOT DISTINCT FROM NULLIF($4, '') THEN NULLIF($5, '')
+		        ELSE follow_activity_id
+		    END
+		WHERE ap_group_id = $1 AND follow_state = 'pending'
+		  AND follow_attempts = $2 AND follow_requested_at = $3 AND follow_attempts > 0`
+		arguments = append(arguments, write.written, write.replaced)
+	}
+	result, err := r.db.ExecContext(ctx, query, arguments...)
+	if err != nil {
+		return false, fmt.Errorf("refund claimed follow attempt for %q: %w", claim.APGroupID, err)
+	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		return false, fmt.Errorf("set claimed follow activity for %q: rows affected: %w", claim.APGroupID, err)
+		return false, fmt.Errorf("refund claimed follow attempt for %q: rows affected: %w", claim.APGroupID, err)
 	}
 	return affected > 0, nil
 }

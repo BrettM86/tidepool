@@ -214,6 +214,88 @@ connection's `RemoteAddr` otherwise. `X-Forwarded-For` is never read. With
 in the proxy's single IP bucket, and the self-delete confirmation cap becomes
 one global cap. [CONFIGURATION.md](CONFIGURATION.md) describes the setting.
 
+### Requests to peer hosts
+
+Every request the ActivityPub client makes (object, actor and collection
+fetches, every redirect hop, media downloads, and the service actor's
+`Follow` and `Undo{Follow}`) takes a turn from one per-host gate shared by the
+whole process, and so does every POST the outbound worker sends (its Group
+and legacy deliveries). The worker takes the turn for its POST; the client
+call that sends it (`SendActivityAs`) takes none of its own. A host's budgets
+are the same whichever part of Tidepool asks:
+
+- Fetches share one bucket per host, 5 a second with a burst of 10, or the
+  host's follow-list `requests_per_second` override when it is slower. At
+  most 2 fetches are open to one host at once, and at most 1 of them
+  background work (backfill, listing, deferred retries, the follow retrier),
+  so an inbound fetch always has a slot. A delivery's signer-key fetch and the
+  tombstoned self-delete confirmation go first, then the inbox queue's
+  fetches, then background work.
+- Deliveries (the outbound worker's Group and legacy deliveries and the
+  service actor's `Follow` and `Undo{Follow}`) share one pace of
+  `OUTBOUND_HOST_RATE` with no burst and at most `OUTBOUND_HOST_CONCURRENCY`
+  open to one host. On a host with a follow-list `requests_per_second`
+  override, every request, deliveries included, shares the override's one
+  schedule (burst 1) with the host's fetches.
+
+A peer's 429 sets a hold on its host, stored on its `instances` row so it
+outlives a restart. A media host with no row keeps the hold in memory only.
+A fetch 429 holds every fetch to the host for its `Retry-After`, at most an
+hour; with no `Retry-After` the hold is 1 minute, doubling with each
+consecutive fetch 429 up to an hour, and an answered fetch resets the
+doubling. A 429 on any delivery holds every delivery to that host, the
+worker's and the service actor's. A `Follow` or `Undo{Follow}` answered 429
+holds the host for its `Retry-After`, at most an hour, or 30 seconds with
+none. A worker's Group delivery answered 429 holds the host until the time
+the worker retries that delivery; a legacy delivery answered 429 holds it for
+the longer of `Retry-After` and the delivery's backoff, at most an hour,
+while the delivery itself retries after its backoff and is poisoned at its
+attempt cap (8). A legacy delivery's re-resolved inbox (after a 404 or 410)
+answered 429 holds that host the same way, but the delivery is poisoned
+`inbox_gone` at once, except a vote `Undo`, which is retried (see "Group
+fan-out pacing"). A fetch hold does not hold deliveries, and a delivery hold does
+not hold fetches. A request the hold covers is not sent: it fails at once
+with the time the hold ends.
+
+A GET or media download answered 429 is not retried inside the call; a 5xx
+answer to a GET still is. A `Follow` or `Undo{Follow}` waits out a delivery
+hold that ends before its send deadline and then sends, within its usual
+attempts; a hold that ends later fails the send at once. What the callers
+do with a held host:
+
+- The inbox answers 503 when a held host refuses the signer-key fetch, as
+  for any key fetch that fails for now. That includes the refresh after a
+  signature fails against the cached key (the signer rotated its key): a
+  refresh the gate refused tested nothing, so it is not a signature failure
+  (401).
+- The inbox queue moves announced content whose fetch was answered 429 or
+  refused by a hold to the deferred items, due when the hold ends, and marks
+  the event processed, so the community's later events go on. Any other
+  event (a vote, delete or undo), and content the deferral refuses or cannot
+  write, is parked until the hold ends. Neither spends an attempt, and a
+  parked event is never poisoned for a hold.
+- An Announce whose object is a bare IRI cannot be known to be content until
+  the fetch the hold refused. When the hold ends within the queue's park
+  delay (`INGEST_PARK_DELAY`, default 2 minutes) it is parked like a
+  non-content event, so a short hold loses nothing. Under a longer hold it is
+  deferred as content, so the community's line keeps moving; if the deferred
+  retry then finds a vote, `Delete` or `Undo` rather than content, that
+  activity is dropped. This is an accepted limitation of long holds.
+- The follow retrier gives a claim's attempt back when its Group fetch was
+  answered 429 or refused by a hold, or when a hold refused its `Follow` or `Undo{Follow}` before it was sent,
+  so a hold cannot use up the five attempts and the next claim repeats the
+  same step. An unsent `Undo{Follow}`'s refund also puts back the
+  outstanding `Follow` id it cleared before sending, so a delayed `Accept` or
+  `Reject` of that `Follow` still matches. A `Follow` or `Undo{Follow}` the
+  peer answered 429 was sent and spends its attempt.
+- A deferred item's retry that a hold refuses, on its own origin or on a
+  host it fetches while landing, counts the attempt and moves to its next
+  retry step, as an HTTP 429 does. A hold never marks a host gone.
+- The vote origin verifier defers a check whose fetch the gate refused
+  before sending (a hold or a pacing wait): it stores no verdict and adds no backoff of its own, and the vote
+  is checked again on a later sweep. A fetch the origin answered 429 was
+  sent: the check counts the origin unavailable and backs off its host.
+
 ## Votes (aggregates and vote records)
 
 By default, inbound fediverse votes do not become records (nothing may
@@ -2079,29 +2161,73 @@ converts a vote on one into a record.
 
 #### Group fan-out pacing
 
-The delivery worker caps and paces Group-signed deliveries per target host
-(the inbox URL's hostname): at most `OUTBOUND_HOST_CONCURRENCY` POSTs open
-to one host at once (default 2), and successive POSTs to one host at least
-1/`OUTBOUND_HOST_RATE` seconds apart (default 10 a second, no burst). A
-claimed delivery whose host has no free slot goes back to the queue,
-attempt-neutral and labelled `host_paced`, until a slot of its own: each
-parked delivery gets the slot one pace interval after the last one handed
+The delivery worker caps and paces its deliveries per target host (the
+inbox URL's host), Group-signed and legacy alike, on the process's per-host
+gate (see "Requests to peer hosts"): at most `OUTBOUND_HOST_CONCURRENCY`
+POSTs open to one host at once (default 2), and successive POSTs to one
+host at least 1/`OUTBOUND_HOST_RATE` seconds apart (default 10 a second, no
+burst). The service actor's `Follow` and `Undo{Follow}` count against the
+same cap and pace. A claimed delivery whose host has no free slot, or whose
+host is under a delivery 429 hold, is not sent: it goes back to the queue
+attempt-neutral and labelled `host_paced`. The one exception is a delivery
+whose next slot is at most one delivery pace interval away, on a host whose
+schedule is no slower than the delivery pace (a follow-list override slower
+than `OUTBOUND_HOST_RATE` always parks), while no other delivery waits on the
+host: it waits for that slot in place, but only when the wait
+fits in what is left of its claim's lease less one request timeout (30
+seconds); otherwise it parks the same way. This holds for legacy deliveries
+too: the refusal uses no attempt and never poisons one. A worker checks its
+claim's lease again just before each POST; a claim whose lease has run out
+(a slow moderation read, a long wait) sends nothing. When the claim has sent
+no POST yet, the delivery goes back to the queue due at once with its attempt
+handed back (`lease_lapsed`), unless another worker has claimed it since. When
+the lease runs out during an inbox rotation, after the first POST was
+answered 404 or 410, the unused second turn is returned and that first answer
+counts toward the attempt cap (`inbox_gone`). A delivery parked
+for a busy host comes back at a slot of its own: each parked delivery gets
+the slot one pace interval after the last one handed
 out, so many lines waiting on one busy host come back one per slot, not all
 at once. A slow or busy host never delays deliveries to other hosts, and a
 parked delivery keeps its place in its (Group, inbox) line, so pacing never
 reorders one inbox's deliveries.
-A host with a follow-list `requests_per_second` override is paced at the
-slower of the two rates, so its deliveries park rather than wait inside
-the ActivityPub client's shared per-host limiter.
-The limits hold per Tidepool process.
+A host with a follow-list `requests_per_second` override is paced on the
+override's one schedule (burst 1), which its deliveries share with its
+fetches; a delivery that finds no slot on it parks the same way.
+The pace and cap hold per Tidepool process.
+
+A legacy delivery whose stored inbox answers 404 or 410 re-resolves
+the community's inbox once and POSTs again (a 401 is retried without a
+re-resolve), and that second POST takes a
+turn of its own. On another host, a refusal parks the delivery
+attempt-neutral, and its next claim starts again from the stored inbox. On
+the same host, the second POST waits for the host's next slot instead,
+bounded by 10 seconds (one interval at the slowest follow-list rate, 0.1
+a second) and by the claim's lease less one request timeout, and is then
+sent: a park there would loop,
+because the next claim's first POST would spend the host's slot on the same
+404 again. When that wait gets no slot (a delivery 429 hold, or the next
+slot past the bound), the delivery is released with its first answer
+counted as a failed attempt (`inbox_gone`), so a stored inbox that keeps
+failing runs out of attempts. A second POST that is sent and fails is
+poisoned `inbox_gone` at once, whatever it was answered, a 429 included:
+the 429 holds the re-resolved inbox's host, but the delivery is not retried
+(redrive it once the hold ends). Only a vote `Undo` is retried there, when
+the answer is a transport failure, 401, 408, 429 or 5xx, and a vote the
+fresh inbox refuses as `vote_not_allowed` is refused as a vote.
 
 A Group-signed delivery answered 429 is retried after the peer's
 `Retry-After` (delta-seconds or an HTTP-date) or the worker's growing
-backoff, whichever is longer, at most an hour; within one Tidepool process
-no POST to that host starts before then. The retry is attempt-neutral: a
-429 is never counted, never settles a delivery and moves no host clock. It
-counts as `retried` in `Deliveries`. The pacer is in-process and runs on
-the wall clock.
+backoff, whichever is longer, at most an hour. The retry is
+attempt-neutral: a 429 is never counted, never settles a delivery and moves
+no host clock. It counts as `retried` in `Deliveries`. A legacy delivery
+answered 429 uses an attempt and is retried after its backoff, until a
+retryable failure finds it at the attempt cap (`MaxAttempts`, 8) and
+poisons it;
+it holds its host for the longer of `Retry-After` and that backoff, at most
+an hour. Either 429 sets a delivery hold on the host: no delivery to it,
+and no `Follow` or `Undo{Follow}`, is sent before the hold ends. The hold
+is stored on the host's `instances` row, so it survives a restart. The pace
+runs on the wall clock.
 
 #### Group delivery retry, outage and settle
 

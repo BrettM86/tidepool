@@ -235,6 +235,18 @@ type Community struct {
 	// Sensitive is the Group's AP sensitive (NSFW) flag as last seen in its
 	// document.
 	Sensitive bool
+	// claimedFollowWrite is set on a follow retrier claim by its own
+	// SetClaimedFollowActivity, for RefundClaimedFollowAttempt; nil while
+	// the claim has written nothing.
+	claimedFollowWrite *claimedFollowWrite
+}
+
+// claimedFollowWrite is a follow retrier claim's write of
+// follow_activity_id: the id it wrote ("" when it cleared it) and the id it
+// replaced, read in the same row-locked statement.
+type claimedFollowWrite struct {
+	written  string
+	replaced string
 }
 
 // CommunityBan is one community's exclusion of one native author.

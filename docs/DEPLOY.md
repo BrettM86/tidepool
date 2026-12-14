@@ -598,8 +598,10 @@ afterwards.
 job gets a separate budget at that pace, and a 429 pauses only its own kind.
 It does not limit outbound delivery.
 
-`internal/outbound` has no rate limiter, sleep or throttle. The only levers on
-outbound volume are:
+`internal/outbound` limits delivery only per host: `OUTBOUND_HOST_CONCURRENCY`
+and `OUTBOUND_HOST_RATE` cap and pace the POSTs to one host (see
+[PROTOCOL.md](PROTOCOL.md#group-fan-out-pacing)). Nothing limits the total
+rate across hosts. The only levers on total outbound volume are:
 
 - `OUTBOUND_WORKERS`, which sets worker concurrency, not a rate. Idle workers
   poll every second (`outboundWorkerIdle`); with a full queue they run flat out.

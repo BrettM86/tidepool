@@ -1112,20 +1112,6 @@ func TestKeyCacheEviction(t *testing.T) {
 	assert.True(t, l1, "live entries survive the sweep")
 }
 
-// TestLimiterEviction proves the per-host limiter map is bounded (finding 8).
-func TestLimiterEviction(t *testing.T) {
-	c := newTestClient(t, ClientOptions{})
-	c.maxLimiters = 4
-	ctx := context.Background()
-	for i := 0; i < 20; i++ {
-		require.NoError(t, c.waitForHost(ctx, fmt.Sprintf("https://h%d.example/x", i)))
-	}
-	c.mu.Lock()
-	size := len(c.limiters)
-	c.mu.Unlock()
-	assert.LessOrEqual(t, size, c.maxLimiters, "limiter map must stay within its cap")
-}
-
 func TestResolveKey_RejectsKeyIDMismatch(t *testing.T) {
 	key := testRSAKey(t)
 	publicPEM, err := EncodePublicKeyPEM(&key.PublicKey)
@@ -1883,14 +1869,10 @@ func TestFetchObject_CallerSideFailuresAreNotHostGone(t *testing.T) {
 		{
 			name: "overridden host's shared limiter wait failing on the caller deadline",
 			run: func(t *testing.T) error {
-				limits := NewHostLimits()
-				limits.SetOverrides(map[string]float64{"x.example": 0.001})
 				transport := &scriptedTransport{handler: noteResponse}
 				client := newTestClient(t, ClientOptions{
-					HTTPClient:   &http.Client{Transport: transport},
-					PerHostRPS:   1000,
-					PerHostBurst: 10,
-					HostLimits:   limits,
+					HTTPClient: &http.Client{Transport: transport},
+					Gate:       newOverrideGate(t, map[string]float64{"x.example": 0.001}),
 				})
 				_, err := client.FetchObject(context.Background(), "https://x.example/post/0")
 				require.NoError(t, err, "the first fetch spends the override's only token")
@@ -2529,8 +2511,6 @@ func TestParseRetryAfter_HugeDeltaSaturates(t *testing.T) {
 // short by the budget and classified as a local failure. The transport
 // stands in for the dialer's own connect timeout (200ms).
 func TestFetchObject_OverrideWaitsDoNotCutASentAttempt(t *testing.T) {
-	limits := NewHostLimits()
-	limits.SetOverrides(map[string]float64{"x.example": 2})
 	transport := &scriptedTransport{handler: func(req *http.Request) (*http.Response, error) {
 		timer := time.NewTimer(200 * time.Millisecond)
 		defer timer.Stop()
@@ -2544,9 +2524,7 @@ func TestFetchObject_OverrideWaitsDoNotCutASentAttempt(t *testing.T) {
 		HTTPClient:     &http.Client{Transport: transport, Timeout: time.Second},
 		MaxAttempts:    3,
 		RetryBaseDelay: time.Millisecond,
-		PerHostRPS:     1000,
-		PerHostBurst:   10,
-		HostLimits:     limits,
+		Gate:           newOverrideGate(t, map[string]float64{"x.example": 2}),
 	})
 	// Attempts are sent at about 0, 500 and 1000ms (the 2 rps pace) and each
 	// connect fails 200ms later. The budget admits the third attempt's wait
@@ -2569,8 +2547,6 @@ func TestFetchObject_OverrideWaitsDoNotCutASentAttempt(t *testing.T) {
 // sees the spent budget, and the fetch reports the host's connect timeout as
 // host gone, not the budget's own context error.
 func TestFetchObject_BudgetEndedDuringASentAttemptKeepsTheRemoteError(t *testing.T) {
-	limits := NewHostLimits()
-	limits.SetOverrides(map[string]float64{"x.example": 2})
 	transport := &scriptedTransport{handler: func(req *http.Request) (*http.Response, error) {
 		timer := time.NewTimer(300 * time.Millisecond)
 		defer timer.Stop()
@@ -2584,9 +2560,7 @@ func TestFetchObject_BudgetEndedDuringASentAttemptKeepsTheRemoteError(t *testing
 		HTTPClient:     &http.Client{Transport: transport, Timeout: time.Second},
 		MaxAttempts:    2,
 		RetryBaseDelay: time.Millisecond,
-		PerHostRPS:     1000,
-		PerHostBurst:   10,
-		HostLimits:     limits,
+		Gate:           newOverrideGate(t, map[string]float64{"x.example": 2}),
 	})
 	// Spend the override's only token so the first attempt waits about 500ms:
 	// admitted by the 650ms budget, sent, and failed at about 800ms.
@@ -2607,8 +2581,6 @@ func TestFetchObject_BudgetEndedDuringASentAttemptKeepsTheRemoteError(t *testing
 // wait is refused (the next token is far past the request budget). The fetch
 // reports the host's 503, not our own limiter's refusal.
 func TestFetchObject_RefusedRetryWaitKeepsTheRemoteError(t *testing.T) {
-	limits := NewHostLimits()
-	limits.SetOverrides(map[string]float64{"x.example": 0.001})
 	transport := &scriptedTransport{handler: func(*http.Request) (*http.Response, error) {
 		return scriptedResponse(http.StatusServiceUnavailable, ""), nil
 	}}
@@ -2616,9 +2588,7 @@ func TestFetchObject_RefusedRetryWaitKeepsTheRemoteError(t *testing.T) {
 		HTTPClient:     &http.Client{Transport: transport},
 		MaxAttempts:    2,
 		RetryBaseDelay: time.Millisecond,
-		PerHostRPS:     1000,
-		PerHostBurst:   10,
-		HostLimits:     limits,
+		Gate:           newOverrideGate(t, map[string]float64{"x.example": 0.001}),
 	})
 
 	_, err := client.FetchObject(context.Background(), "https://x.example/post/1")

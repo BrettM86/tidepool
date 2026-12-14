@@ -155,7 +155,13 @@ owed kind the worker cancelled `host_refused` (a live follower host refused
 it for `MaxAttempts` counted failures, or answered the dedupe body after
 refusing it; see
 [PROTOCOL.md](PROTOCOL.md#group-delivery-retry-outage-and-settle)): no redrive and no owed
-retry sends it again. It also skips a poisoned vote Undo
+retry sends it again. A legacy bridged delivery is poisoned when a retryable
+failure finds it at its attempt cap (8). A legacy delivery whose stored inbox
+answers 404 or 410 re-resolves the inbox once and POSTs again; when that POST
+fails, even with a 429, it is poisoned `inbox_gone` at once (a vote `Undo` is
+retried on a transport failure, 401, 408, 429 or 5xx instead). The 429 still
+holds deliveries to that host, so redrive such a delivery after the hold ends
+(see [PROTOCOL.md](PROTOCOL.md#group-fan-out-pacing)). Redrive also skips a poisoned vote Undo
 once the user has a newer vote on the same post (a vote flip) that the peer
 holds or can still receive (delivered, or a delivery of it still pending), and
 counts it in `superseded`. Lemmy matches an Undo of a vote by actor and post,
@@ -342,7 +348,13 @@ A new subscription is `pending` until the community's `Accept` reaches
 Lemmy often skips the `Accept` for the first `Follow` from a new peer. The
 bridge retries a subscription still `pending` after 2 minutes. The budget is 5
 attempts: the subscribe's own `Follow` is the first, and each retry claim uses
-one. Claims alternate `Undo{Follow}` and a `Follow` with a fresh activity id,
+one, with one exception: a claim that sent nothing gives its attempt back and
+the next claim repeats the same step. That is a claim whose Group fetch was
+answered 429 or refused by a host hold, or whose `Follow` or `Undo{Follow}` a
+host hold refused before it was sent. An unsent `Undo`'s refund also puts the
+outstanding `Follow` id back, so a delayed `Accept` or `Reject` of that
+`Follow` still matches. A `Follow` or `Undo` the peer answered 429 was sent
+and uses its attempt. Claims alternate `Undo{Follow}` and a `Follow` with a fresh activity id,
 so the schedule is Follow, Undo, Follow, Undo, Follow. The last attempt always
 follows. PieFed and PyLova do not re-Accept a member's `Follow`, so the `Undo`
 goes first, on its own claim. Only an `Accept` for the outstanding `Follow`'s
@@ -536,14 +548,22 @@ instances:
   default per-host pace). Any other value, including a quoted `"1"`, a null,
   `0` or `0.05`, is an error naming the host. The host is matched on the exact
   hostname, case-insensitively: an override on `example.com` does not cover
-  `www.example.com`. By default each of Tidepool's two ActivityPub clients
-  paces a host at 5 requests a second with bursts of 10, so the host can see
-  up to twice that. An override replaces both buckets with one shared bucket
-  at the set rate with a burst of 1: one request at a time, spaced
-  1/`requests_per_second` seconds apart. These requests wait on it: every
-  request through the two ActivityPub clients (object fetches, deliveries,
-  key fetches and media), community listings, post walks, the id walk and
-  vote seeding. Nodeinfo discovery (cached) and link previews are not paced.
+  `www.example.com`. By default one process-wide gate, shared by both of
+  Tidepool's ActivityPub clients and the outbound worker, paces a host's fetches at 5 requests a
+  second with bursts of 10. An override replaces that bucket with one shared
+  schedule at the set rate with a burst of 1: one request at a time, spaced
+  1/`requests_per_second` seconds apart. These requests wait on it: object,
+  key and media fetches through the two ActivityPub clients, the service
+  actor's `Follow` and `Undo{Follow}`, community listings, post walks, the id
+  walk and vote seeding. The outbound worker's deliveries share the schedule
+  and normally park on it: a delivery with no slot goes back to the queue
+  labelled `host_paced`, without using an attempt, until its slot. Two waits
+  are bounded exceptions: a delivery whose slot is at most one delivery pace
+  interval away waits in place when the host's schedule is no slower than
+  the delivery pace, no other delivery is already waiting on the host, and
+  its claim's lease allows, and a legacy
+  delivery's second POST to the same host after a 404 or 410 waits up to 10
+  seconds (see [PROTOCOL.md](PROTOCOL.md#group-fan-out-pacing)). Nodeinfo discovery (cached) and link previews are not paced.
   Each sweep applies the file's values with no restart; removing the key
   returns the host to the default.
 - With `skip_nsfw: true`, a community whose `community.nsfw` is set in the

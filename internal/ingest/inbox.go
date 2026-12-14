@@ -24,6 +24,7 @@ import (
 	"tidepool/internal/ap"
 	"tidepool/internal/errors"
 	"tidepool/internal/federationmetrics"
+	"tidepool/internal/hostgate"
 	"tidepool/internal/ratelimit"
 	"tidepool/internal/store"
 )
@@ -298,7 +299,10 @@ func (ib *Inbox) receive(w http.ResponseWriter, r *http.Request, covesInbox bool
 		return
 	}
 
-	actorID, err := ib.verifier.Verify(r.Context(), r, body)
+	// Key resolution and the tombstone confirmation take Verification turns
+	// from the host gate: a delivery waits on them.
+	verifyCtx := hostgate.WithClass(r.Context(), hostgate.Verification)
+	actorID, err := ib.verifier.Verify(verifyCtx, r, body)
 	if err == nil {
 		// A verified signature is the signer's host speaking: it restores
 		// the host if fan-out to it was dropped dead (never a gone or
@@ -311,7 +315,7 @@ func (ib *Inbox) receive(w http.ResponseWriter, r *http.Request, covesInbox bool
 	}
 	var activity *ap.Object
 	if err != nil {
-		selfDelete, tombstonedActor, deferConfirm := ib.tombstonedSelfDelete(r.Context(), body, err, clientIP)
+		selfDelete, tombstonedActor, deferConfirm := ib.tombstonedSelfDelete(verifyCtx, body, err, clientIP)
 		switch {
 		case tombstonedActor != "":
 			// A self-Delete whose actor is verifiably GONE at its own

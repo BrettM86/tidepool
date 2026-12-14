@@ -40,6 +40,7 @@ import (
 	"tidepool/internal/groupcache"
 	"tidepool/internal/handlemigration"
 	"tidepool/internal/hostedcommunities"
+	"tidepool/internal/hostgate"
 	"tidepool/internal/identity"
 	"tidepool/internal/ingest"
 	"tidepool/internal/labels"
@@ -454,24 +455,21 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	// The per-host request-rate overrides from the follow list, applied before
-	// any client is built so the first request to an overridden host is paced.
-	// The reconciler pushes each later parse's set. A bad file fails startup.
-	hostLimits, err := newHostLimits(cfg, logger)
+	// The one per-host gate every ap.Client takes its turns from, with the
+	// stored 429 holds loaded, then the follow list's per-host request-rate
+	// overrides applied to it before any client is built, so the first
+	// request to an overridden or held host is paced or refused. The
+	// reconciler pushes each later parse's set onto the same gate. A bad file
+	// fails startup.
+	processGate, err := newProcessGate(ctx, cfg, database)
 	if err != nil {
 		return err
 	}
-	apClient := ap.NewClient(ap.ClientOptions{
-		UserAgent:           cfg.UserAgent,
-		UserOriginUserAgent: cfg.UserOriginUserAgent,
-		Signer:              serviceActor.Signer(),
-		// The media cap is the larger of the download budget and the
-		// stored-blob cap, so neither is clamped by the other; the
-		// JSON-object cap keeps its own (smaller) default.
-		MaxMediaBytes:         max(cfg.MaxMediaDownloadBytes, cfg.MaxBlobBytes),
-		AllowPrivateAddresses: cfg.AllowPrivateAddresses,
-		HostLimits:            hostLimits,
-	})
+	clients, err := newFetchClients(cfg, processGate, serviceActor.Signer(), logger)
+	if err != nil {
+		return err
+	}
+	apClient := clients.API
 
 	// The boot canary for BRIDGE_KEK: the rotation key is sealed under the KEK
 	// and opened here, so a wrong or half-rotated key fails startup before any
@@ -662,19 +660,8 @@ func run(logger *slog.Logger) error {
 	}
 	// A vote becomes a record only once its activity is fetched from the
 	// voter's own instance (the Announce signs only the community), through
-	// a signed, SSRF-guarded client of its own that never retries (the
-	// verifier's timeout bounds each check and the sweep retries later) and
-	// follows no redirects (the fetched URL must be the activity id itself).
-	originClient := ap.NewClient(ap.ClientOptions{
-		UserAgent:             cfg.UserAgent,
-		UserOriginUserAgent:   cfg.UserOriginUserAgent,
-		Signer:                serviceActor.Signer(),
-		HTTPClient:            &http.Client{Timeout: 10 * time.Second},
-		MaxAttempts:           1,
-		NoRedirects:           true,
-		AllowPrivateAddresses: cfg.AllowPrivateAddresses,
-		HostLimits:            hostLimits,
-	})
+	// its own client (newFetchClients) on the one gate.
+	originClient := clients.Origin
 	// The voter host's nodeinfo software name (the stored row, or a discovery
 	// when none is stored or it is stale) gates community-vouched votes
 	// (PieFed serves no Like for a vote in its own community).
@@ -1025,7 +1012,7 @@ func run(logger *slog.Logger) error {
 			Interval:  cfg.FollowListInterval,
 			Logger:    logger,
 			Switches:  outboundSwitches,
-			HostRates: hostLimits,
+			HostRates: processGate,
 			Backfill:  backfill,
 			Lister:    lister,
 			Posts:     lister,
@@ -1194,7 +1181,7 @@ func run(logger *slog.Logger) error {
 	if cfg.ConsumerEnabled {
 		var acceptEngine *accept.Engine
 		var purger *outbound.Purger
-		consumerDone, acceptEngine, purger, err = startConsumer(ctx, cfg, database, repoManager, personasService, apClient, hostLimits, personasService, outboundSwitches, communityRecords, groupCache, logger)
+		consumerDone, acceptEngine, purger, err = startConsumer(ctx, cfg, database, repoManager, personasService, clients, personasService, outboundSwitches, communityRecords, groupCache, logger)
 		if err != nil {
 			return err
 		}
@@ -1365,24 +1352,23 @@ func newOutboundSwitches(cfg *config.Config, logger *slog.Logger) (*outbound.Con
 	return switches, nil
 }
 
-// newHostLimits builds the per-host request-rate registry and applies the
-// follow list's requests_per_second overrides once at boot. With no follow
-// list the registry is empty; a file that fails to parse is an error.
-func newHostLimits(cfg *config.Config, logger *slog.Logger) (*ap.HostLimits, error) {
-	limits := ap.NewHostLimits()
+// applyFollowListRates applies the follow list's requests_per_second
+// overrides to gate. With no follow list it applies nothing; a file that
+// fails to parse is an error.
+func applyFollowListRates(cfg *config.Config, gate *hostgate.Gate, logger *slog.Logger) error {
 	if cfg.FollowListPath == "" {
-		return limits, nil
+		return nil
 	}
 	list, err := ingest.ParseFollowList(cfg.FollowListPath)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	rates := list.HostRequestsPerSecond()
-	limits.SetOverrides(rates)
+	gate.SetOverrides(rates)
 	if len(rates) > 0 {
 		logger.Info("per-host request-rate overrides applied", "overrides", ingest.HostRatesForLog(rates))
 	}
-	return limits, nil
+	return nil
 }
 
 // runDeferredBackfillRetries sweeps the deferred backfill items once at
@@ -1427,8 +1413,7 @@ func startConsumer(
 	database *sql.DB,
 	repoManager *repo.Manager,
 	minter consume.ActorMinter,
-	apClient *ap.Client,
-	hostLimits *ap.HostLimits,
+	clients *fetchClients,
 	signers outbound.SignerProvider,
 	switches *outbound.ConfigSwitches,
 	communityRecords consume.CommunityRecordHandler,
@@ -1447,6 +1432,7 @@ func startConsumer(
 	// the delivery WORKER goroutines run — with workers=0, state accumulates but
 	// nothing is POSTed. (There is no noop enqueuer type: with the consumer
 	// disabled this function does not run at all.)
+	apClient := clients.API
 	inboxes := outbound.NewInboxResolver(apClient, outboundInboxTTL)
 	enqueuer, err := outbound.NewEnqueuer(outbound.EnqueuerOptions{
 		DB:         database,
@@ -1465,13 +1451,14 @@ func startConsumer(
 	var worker *outbound.Worker
 	var hostProbe *outbound.HostProbe
 	if cfg.OutboundWorkers > 0 {
-		worker, err = outbound.NewWorker(outbound.WorkerOptions{
+		// Gate is the process gate (which holds the per-host cap and pace);
+		// newOutboundWorker adds the sender and the host contact state.
+		worker, err = newOutboundWorker(database, clients, outbound.WorkerOptions{
 			DB:       database,
 			Actors:   store.NewAPActors(database),
 			Prefs:    store.NewFederationPrefs(database),
 			Signers:  signers,
 			Inboxes:  inboxes,
-			Sender:   apClient,
 			Switches: switches,
 			Logger:   logger,
 			// The media gate holds a first delivery until the Coves proxy
@@ -1486,12 +1473,7 @@ func startConsumer(
 			GroupFollowers:            store.NewGroupFollowers(database),
 			NativeCommunityFederation: cfg.NativeCommunityFederationEnabled,
 			GroupCache:                groupCache,
-			// Group fan-out is capped and paced per host (docs/PROTOCOL.md "Group fan-out pacing"), and a
-			// host's delivery outcomes feed its fan-out contact state.
-			HostConcurrency: cfg.OutboundHostConcurrency,
-			HostRate:        cfg.OutboundHostRate,
-			HostLimits:      hostLimits,
-			HostContacts:    store.NewHostContacts(database),
+			Gate:                      clients.Gate,
 		})
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("consumer: outbound worker: %w", err)
@@ -1962,4 +1944,78 @@ func newPLCUpdateBudget(updatesPerMinute int, logger *slog.Logger) (*identity.PL
 		WritesPerMinute: updatesPerMinute,
 		Logger:          logger.With("plc_budget", "update"),
 	})
+}
+
+// newProcessGate builds the process's one per-host gate on the stored state,
+// loading the stored 429 holds: deliveries paced at OUTBOUND_HOST_RATE with
+// OUTBOUND_HOST_CONCURRENCY open, fetches at ap's default rate and burst, and
+// a delivery 429 hold without Retry-After as long as the outbound worker's
+// first backoff step.
+func newProcessGate(ctx context.Context, cfg *config.Config, db *sql.DB) (*hostgate.Gate, error) {
+	gate, err := hostgate.New(ctx, hostgate.Options{
+		DeliveryRate:        cfg.OutboundHostRate,
+		DeliveryConcurrency: cfg.OutboundHostConcurrency,
+		FetchRate:           ap.DefaultPerHostRPS,
+		FetchBurst:          ap.DefaultPerHostBurst,
+		DeliveryHoldBase:    outbound.DefaultBackoffBase,
+		Store:               store.NewHostGateStates(db),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("host gate: %w", err)
+	}
+	return gate, nil
+}
+
+// fetchClients are the ap clients main builds over the one gate.
+type fetchClients struct {
+	// Gate is the process gate API and Origin take their turns from.
+	Gate   *hostgate.Gate
+	API    *ap.Client
+	Origin *ap.Client
+}
+
+// newOutboundWorker builds the outbound worker from base with clients' API
+// client as its sender. base.Gate must be clients' gate, so a delivery 429
+// hold a worker POST sets refuses the service actor's Follow and Undo to that
+// host too. Every delivery is capped and paced per host (docs/PROTOCOL.md "Group
+// fan-out pacing"), and a host's delivery outcomes feed its fan-out contact
+// state.
+func newOutboundWorker(database *sql.DB, clients *fetchClients, base outbound.WorkerOptions) (*outbound.Worker, error) {
+	base.Sender = clients.API
+	base.HostContacts = store.NewHostContacts(database)
+	return outbound.NewWorker(base)
+}
+
+// newFetchClients applies the follow list's overrides to gate and builds the
+// clients over it.
+func newFetchClients(cfg *config.Config, gate *hostgate.Gate, signer *ap.Signer, logger *slog.Logger) (*fetchClients, error) {
+	if err := applyFollowListRates(cfg, gate, logger); err != nil {
+		return nil, err
+	}
+	api := ap.NewClient(ap.ClientOptions{
+		UserAgent:           cfg.UserAgent,
+		UserOriginUserAgent: cfg.UserOriginUserAgent,
+		Signer:              signer,
+		// The media cap is the larger of the download budget and the
+		// stored-blob cap, so neither is clamped by the other; the
+		// JSON-object cap keeps its own (smaller) default.
+		MaxMediaBytes:         max(cfg.MaxMediaDownloadBytes, cfg.MaxBlobBytes),
+		AllowPrivateAddresses: cfg.AllowPrivateAddresses,
+		Gate:                  gate,
+	})
+	// The vote origin verifier's client is signed and SSRF-guarded, never
+	// retries (the verifier's timeout bounds each check and the sweep retries
+	// later) and follows no redirects (the fetched URL must be the activity
+	// id itself).
+	origin := ap.NewClient(ap.ClientOptions{
+		UserAgent:             cfg.UserAgent,
+		UserOriginUserAgent:   cfg.UserOriginUserAgent,
+		Signer:                signer,
+		HTTPClient:            &http.Client{Timeout: 10 * time.Second},
+		MaxAttempts:           1,
+		NoRedirects:           true,
+		AllowPrivateAddresses: cfg.AllowPrivateAddresses,
+		Gate:                  gate,
+	})
+	return &fetchClients{Gate: gate, API: api, Origin: origin}, nil
 }

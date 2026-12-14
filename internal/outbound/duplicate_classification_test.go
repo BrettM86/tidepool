@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"tidepool/internal/ap"
 	"tidepool/internal/db"
+	"tidepool/internal/hostgate"
 	"tidepool/internal/store"
 )
 
@@ -355,11 +357,31 @@ func lapseClaim(t *testing.T, conn *sql.DB, activityID string) {
 }
 
 // deliverDue makes every pending delivery due and runs one DeliverNext: a
-// retry's backoff is rewound, never slept out.
+// retry's backoff is rewound, never slept out. A 429 also holds the host on
+// the worker's gate for the backoff (1ms in these tests), so it first waits
+// for that hold to lapse, or the claim would be parked instead of sent.
 func deliverDue(t *testing.T, conn *sql.DB, w *Worker) {
 	t.Helper()
 	ctx := context.Background()
-	_, err := conn.ExecContext(ctx, `UPDATE outbound_deliveries SET next_attempt_at = now() WHERE state = 'pending'`)
+	rows, err := conn.QueryContext(ctx, `SELECT DISTINCT target_inbox FROM outbound_deliveries WHERE state = 'pending'`)
+	require.NoError(t, err)
+	var hosts []string
+	for rows.Next() {
+		var inbox string
+		require.NoError(t, rows.Scan(&inbox))
+		hosts = append(hosts, inboxHost(inbox))
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	require.True(t, within(5*time.Second, func() bool {
+		for _, host := range hosts {
+			if w.gate.Held(host, hostgate.Delivery) != nil {
+				return false
+			}
+		}
+		return true
+	}), "a delivery hold on a pending delivery's host lapsed")
+	_, err = conn.ExecContext(ctx, `UPDATE outbound_deliveries SET next_attempt_at = now() WHERE state = 'pending'`)
 	require.NoError(t, err)
 	worked, err := w.DeliverNext(ctx)
 	require.NoError(t, err)

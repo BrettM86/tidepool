@@ -95,6 +95,7 @@
 #                   because the Coves dev stack already owns 3001 here
 #   127.0.0.1:6028  Jetstream WebSocket (/subscribe)
 #   127.0.0.1:3013  PLC fixture control API (PLC_FIXTURE_E2E_PORT overrides)
+#   127.0.0.1:3014  gate-peer control API (GATE_PEER_E2E_PORT overrides)
 #   127.0.0.1:8093  Coves AppView XRPC + image proxy — published on the `relay`
 #                   service, like the PDS (COVES_APPVIEW_E2E_PORT overrides)
 #
@@ -404,6 +405,26 @@ services:
     healthcheck:
       # Through the proxy, so healthy means it reaches the PLC.
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000/_health"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Minimal ActivityPub peer for the host-gate scenario
+  # (tests/e2e/host_gate_test.go, e2e/gate-peer/main.go): Groups, nodeinfo and
+  # a Person and Page objects at http://gate-peer, auto-Accepts the bridge's Follows, and on
+  # command signs an Announce to the bridge or answers a path 429. It sits on
+  # the bridge's network only and contacts nothing but tidepool's inbox. The
+  # loopback-published control port arms 429s and lists every request it saw.
+  gate-peer:
+    build: e2e/gate-peer
+    environment:
+      PEER_BASE_URL: http://gate-peer
+      TIDEPOOL_INBOX_URL: http://tidepool/inbox
+    networks: [tidepool-e2e]
+    ports:
+      - "127.0.0.1:${GATE_PEER_E2E_PORT:-3014}:3001"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3001/healthz"]
       interval: 2s
       timeout: 5s
       retries: 30

@@ -237,6 +237,8 @@ var coverage = map[string]map[string]coverageCell{
 	"TestRelay_RepoCrawledAndServed":               {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": run},
 	"TestNativePDS_RecordTransitsRelayToJetstream": {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": run},
 	"TestZZ_SuiteEndSweep":                         {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": run},
+	// Drives its own ActivityPub peer (gate-peer), not the lane's.
+	"TestHostGate_FetchHoldParksQueuedEventAcrossRestart": {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": run},
 
 	// Stack-only and scheme-gated: also consults bridgeSchemeCoverage.
 	"TestHTTPSBridge_TLSFrontChainsToHandleTLSRootAndIDsAreHTTPS": {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": run},

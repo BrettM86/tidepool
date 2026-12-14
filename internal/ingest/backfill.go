@@ -12,6 +12,7 @@ import (
 	"tidepool/internal/ap"
 	"tidepool/internal/echo"
 	"tidepool/internal/errors"
+	"tidepool/internal/hostgate"
 	"tidepool/internal/materialize"
 	"tidepool/internal/store"
 )
@@ -926,7 +927,8 @@ func (b *Backfill) seedCounts(ctx context.Context, postAPID, communityIRI string
 // defers the post itself under that host, so a later sweep re-walks its
 // replies; when its failure cannot be recorded, or the deferral cannot be
 // written, the pass fails the same way. Any other reply failure is logged and
-// does not fail the pass. communityIRI is also the scope of the tombstone
+// does not fail the pass; the first host gate hold among them (or on the
+// collection) is reported in outcome.held. communityIRI is also the scope of the tombstone
 // lookup below.
 func (b *Backfill) backfillReplies(ctx context.Context, post *ap.Object, communityIRI, communityDID string) (outcome repliesOutcome, err error) {
 	if post.Replies == nil || post.Replies.ID == "" {
@@ -965,6 +967,15 @@ func (b *Backfill) backfillReplies(ctx context.Context, post *ap.Object, communi
 	var deferErr error
 	// storeErr is the first reply that failed on a byte-store outage.
 	var storeErr error
+	// held is the first host gate hold (*hostgate.RetryAtError) that refused
+	// a reply's fetch, its materialization's fetches, or the collection walk.
+	var held error
+	noteHeld := func(err error) {
+		var retryAt *hostgate.RetryAtError
+		if held == nil && stderrors.As(err, &retryAt) {
+			held = err
+		}
+	}
 	deferReply := func(reply *ap.Object, err error) {
 		if failure := b.deferDeadHostItem(ctx, reply, communityIRI, communityDID, err); failure != nil {
 			b.logger.Warn("backfill reply failed", "post", post.ID, "reply", reply.ID, "error", failure)
@@ -1015,6 +1026,7 @@ func (b *Backfill) backfillReplies(ctx context.Context, post *ap.Object, communi
 			return nil
 		default:
 			b.logger.Warn("backfill reply failed", "post", post.ID, "reply", note.ID, "error", err)
+			noteHeld(err)
 			return nil
 		}
 		if resolved.Type != ap.TypeNote {
@@ -1049,6 +1061,7 @@ func (b *Backfill) backfillReplies(ctx context.Context, post *ap.Object, communi
 			}
 		case err != nil:
 			b.logger.Warn("backfill reply failed", "post", post.ID, "reply", resolved.ID, "error", err)
+			noteHeld(err)
 		case removed:
 			b.logger.Info("backfill reply skipped", "post", post.ID, "reason", "reply was deleted upstream during the walk")
 		}
@@ -1063,6 +1076,7 @@ func (b *Backfill) backfillReplies(ctx context.Context, post *ap.Object, communi
 	var collectionGone error
 	if err != nil && !stderrors.Is(err, ap.ErrCollectionTruncated) {
 		b.logger.Warn("backfill replies walk failed", "post", post.ID, "error", err)
+		noteHeld(err)
 		// A gone host on the collection itself (first fetch or a later page)
 		// is a skip once the failure is recorded into the host's streak: the
 		// post is deferred under that host so a later sweep re-walks its
@@ -1084,7 +1098,8 @@ func (b *Backfill) backfillReplies(ctx context.Context, post *ap.Object, communi
 			}
 		}
 	}
-	return repliesOutcome{hostGone: hostGone, collectionGone: collectionGone}, stderrors.Join(unrecordedHostGoneErr, deferErr, storeErr)
+	return repliesOutcome{hostGone: hostGone, collectionGone: collectionGone, held: held},
+		stderrors.Join(unrecordedHostGoneErr, deferErr, storeErr)
 }
 
 // repliesOutcome is what a post's reply pass left undone without failing.
@@ -1095,6 +1110,10 @@ type repliesOutcome struct {
 	// collectionGone is the host-gone failure of the replies collection (or a
 	// later page) for which the post was deferred; nil when it was walked.
 	collectionGone error
+	// held is the first host gate hold (*hostgate.RetryAtError) that refused
+	// a reply or the collection walk. A walk logs it like any failed reply
+	// request; a deferred item's retry keeps its row for it.
+	held error
 }
 
 // recordHostGone records the host-gone failure err against its host's streak
@@ -1190,7 +1209,9 @@ func (b *Backfill) hostAnswersProbe(ctx context.Context, host string) probeResul
 		return probeNotAnswered
 	}
 	err := b.prober.ProbeNodeInfo(ctx, host)
-	if err != nil && isLocalFetchError(ctx, err) {
+	// A host gate hold that refused the probe before sending (refusedBeforeSend)
+	// learned nothing of the host, like a refusal on our side.
+	if err != nil && (isLocalFetchError(ctx, err) || refusedBeforeSend(err)) {
 		b.logger.Info("backfill: nodeinfo probe gave no answer", "host", host, "error", err)
 		return probeUnknown
 	}
@@ -1496,6 +1517,8 @@ func (b *Backfill) newDeferredItem(obj *ap.Object, communityIRI, communityDID, h
 // event from a community the bridge does not have or has not minted, are not
 // deferrable: (false, nil). A deferral of content that already has a row in
 // the community refreshes that row (store DeferInboxItem) and reports true.
+// A deferral caused by a host gate hold (*hostgate.RetryAtError) is due when
+// the hold ends; an existing row due earlier keeps its earlier time.
 // An error means the row was not written.
 func (b *Backfill) DeferEvent(ctx context.Context, event *store.InboxEvent, cause error) (bool, error) {
 	activity, err := ap.ParseObject(event.Payload)
@@ -1530,6 +1553,11 @@ func (b *Backfill) DeferEvent(ctx context.Context, event *store.InboxEvent, caus
 		}
 	}
 	item := b.newDeferredItem(content, community.APGroupID, community.DID, host)
+	var retryAt *hostgate.RetryAtError
+	if stderrors.As(cause, &retryAt) {
+		// A host gate hold names when the host may be asked again.
+		item.NextRetryAt = retryAt.At
+	}
 	if err := b.deferred.DeferInboxItem(ctx, item); err != nil {
 		return false, fmt.Errorf("ingest: defer inbox event %s content %s: %w", event.ActivityID, content.ID, err)
 	}
@@ -1738,8 +1766,9 @@ func (b *Backfill) retryDeferredItem(ctx context.Context, item store.DeferredIte
 // errOriginFailure. A fetched Create or Update activity (a deferred bare-IRI
 // Announce of one) stands for the content it carries; any other activity is
 // a skip. landed is the IRI of the content that landed. A post that lands
-// while its replies collection fails host-gone returns its IRI with that
-// failure, so its row is rescheduled, not deleted.
+// while its replies collection fails host-gone, or while a host gate hold
+// refuses a reply or the collection, returns its IRI with that failure, so
+// its row is rescheduled, not deleted.
 func (b *Backfill) materializeDeferredItem(ctx context.Context, item store.DeferredItem, community *store.Community) (landed string, err error) {
 	tombstoned, err := b.tombstones.ExistsFor(ctx, item.ObjectIRI, community.APGroupID)
 	if err != nil {
@@ -1781,6 +1810,12 @@ func (b *Backfill) materializeDeferredItem(ctx context.Context, item store.Defer
 		// The post landed, but its replies are still unwalked: the row is
 		// the post's, so the retry is rescheduled as a host-gone failure.
 		return obj.ID, replies.collectionGone
+	}
+	if err == nil && replies.held != nil {
+		// The post landed, but a host gate hold refused a reply (or the
+		// collection): the row stays and moves to its next retry step, as a
+		// 429 does, so the held replies are walked again.
+		return obj.ID, replies.held
 	}
 	if err != nil {
 		return "", err
@@ -1828,11 +1863,14 @@ func markOriginFailure(ctx context.Context, err error) error {
 // isOriginFailure reports a failure an origin caused that is neither a skip
 // nor host-gone: the deferred item's origin fetch failing on the origin's
 // side (errOriginFailure), or an HTTP error status or non-JSON page from any
-// later fetch.
+// later fetch, or a host gate hold (*hostgate.RetryAtError) refusing any of
+// them, which counts as the HTTP 429 that set it does.
 func isOriginFailure(err error) bool {
 	var httpErr ap.HTTPError
 	var nonJSON ap.NonJSONResponseError
-	return stderrors.Is(err, errOriginFailure) || stderrors.As(err, &httpErr) || stderrors.As(err, &nonJSON)
+	var retryAt *hostgate.RetryAtError
+	return stderrors.Is(err, errOriginFailure) || stderrors.As(err, &httpErr) || stderrors.As(err, &nonJSON) ||
+		stderrors.As(err, &retryAt)
 }
 
 // rescheduleDeferredItem counts a failed retry of item caused by its origin,

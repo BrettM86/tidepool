@@ -288,8 +288,13 @@ the firehose. Order of deploy:
 
 If Coves misses stats events, the repair is an operator SQL update on
 Tidepool setting `written_*` to NULL for the affected rows; rule 1 then
-rewrites each record with its current observation, whose newer `asOf` makes
-it a real commit. No new tooling. Whole-repo reemit is not the stats repair:
+rewrites each record with its current observation. The rewrite is a real
+commit (and a firehose event) only if that observation's `observed_at` is
+newer than the record's `asOf`; otherwise the put repeats the record's bytes,
+makes no commit, and restores `written_*`. So confirm the observation is newer
+before relying on the reset: the next listing sweep (every
+`FOLLOW_LIST_INTERVAL`) or daily single-community read refreshes it first, and
+a reset made after that refresh commits. No new tooling. Whole-repo reemit is not the stats repair:
 it deletes the profile, and Coves hard-deletes the community row on a profile
 delete. A community no reader can observe any more cannot be repaired this
 way (its put would be identical); that is accepted.
@@ -424,7 +429,10 @@ Behaviour of the landed code:
   only that item's counts are skipped.
 - The single-community reader rechecks each community before reading it, waits
   one interval before its first pass, and skips a host for the rest of a pass
-  on a host-gate refusal or an answered 429.
+  on a host-gate refusal, an answered 429 or 5xx, or a transport failure
+  (timeout, refused connection, DNS or TLS error). Every read that was sent
+  and failed is stored as an attempt, so the next pass starts the host with
+  another community.
 
 Deferred and still open:
 

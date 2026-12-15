@@ -366,6 +366,10 @@ func TestReadCommunity_IdentityNormalization(t *testing.T) {
 		{"unknown software reads /api/v3", unknown, "https://lemmy.test/c/tech", "https://lemmy.test/c/tech", false},
 		{"matching ports", lemmyV3SingleRead, "https://lemmy.test:8443/c/tech", "https://lemmy.test:8443/c/tech", false},
 		{"differing ports", lemmyV3SingleRead, "https://lemmy.test:8443/c/tech", "https://lemmy.test:9443/c/tech", true},
+		{"returned id with a query", lemmyV3SingleRead, "https://lemmy.test/c/tech", "https://lemmy.test/c/tech?x=1", true},
+		{"returned id with a fragment", lemmyV3SingleRead, "https://lemmy.test/c/tech", "https://lemmy.test/c/tech#top", true},
+		{"returned id with userinfo", lemmyV3SingleRead, "https://lemmy.test/c/tech", "https://someone@lemmy.test/c/tech", true},
+		{"stored id with a query", lemmyV3SingleRead, "https://lemmy.test/c/tech?x=1", "https://lemmy.test/c/tech", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			peer := singleReadPeer(t, tc.api, "tech", http.StatusOK, tc.api.body("tech", tc.returned, counts))
@@ -387,4 +391,36 @@ func TestReadCommunity_IdentityNormalization(t *testing.T) {
 			requireOneSingleRead(t, peer, tc.api, "https", host, "tech")
 		})
 	}
+}
+
+// Mbin's read path-escapes the magazine name, so a name holding a slash
+// stays one path segment.
+func TestReadCommunity_MbinNameIsPathEscaped(t *testing.T) {
+	const name = "a/b"
+	var escapedPaths []string
+	peer := newPeerServer(t, "Mbin single-community read")
+	peer.answer = func(r *http.Request) (int, string, string) {
+		escapedPaths = append(escapedPaths, r.URL.EscapedPath())
+		return http.StatusOK, mbinSingleRead.body(name, singleReadActorID(mbinSingleRead, name),
+			mbinSingleRead.counts("9", "3", "4", "")), ""
+	}
+
+	_, err := readSingle(t, mbinSingleRead, "https", peer, singleReadCommunity(mbinSingleRead, name))
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/api/magazine/name/a%2Fb"}, escapedPaths)
+}
+
+// The error for a returned actor id that is not the stored community carries
+// that untrusted id cut to maxDirectIRIBytes, so a peer cannot inflate the
+// log line.
+func TestReadCommunity_IdentityMismatchErrorTruncatesTheReturnedID(t *testing.T) {
+	api := lemmyV3SingleRead
+	returned := "https://" + singleReadHost + "/c/" + strings.Repeat("x", 64<<10)
+	peer := singleReadPeer(t, api, "home", http.StatusOK, api.body("home", returned, api.counts("9", "3", "4", "5")))
+
+	_, err := readSingle(t, api, "https", peer, singleReadCommunity(api, "home"))
+
+	require.Error(t, err)
+	assert.Less(t, len(err.Error()), maxDirectIRIBytes+512, "the error is bounded: %d bytes", len(err.Error()))
 }

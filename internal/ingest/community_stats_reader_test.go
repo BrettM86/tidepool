@@ -5,10 +5,13 @@ import (
 	"database/sql"
 	stderrors "errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -24,7 +27,7 @@ import (
 // The tests below pin the daily single-community reader
 // (docs/PRD_COMMUNITY_STATS.md, "Reading the counts", "A bridged community
 // is not always in a listing"): each pass reads every eligible community once
-// through the host gate; a read that reached the host and failed is stored as
+// through the host gate; a read that was sent and failed is stored as
 // an attempt and retried the next day; a gate refusal is not an attempt.
 
 // statsReaderStart is the first pass's time in the reader tests.
@@ -582,4 +585,88 @@ func TestCommunityStatsReader_GateHoldDefersTheRead(t *testing.T) {
 	rig.requireObserved(t, did, 2, afterHold)
 	row := rig.row(t, did)
 	assert.Equal(t, sql.NullInt64{Int64: 3, Valid: true}, row.posts, "the served posts")
+}
+
+// hostOutcomeTransport answers each request by its host: a 5xx host answers
+// 500, a refusing host's connection is refused, a timing-out host's request
+// times out, and any other host serves name's Lemmy 0.19 single-community
+// read. It counts the requests sent to each host.
+type hostOutcomeTransport struct {
+	mu       sync.Mutex
+	requests map[string]int
+}
+
+// timeoutError is a transport timeout, as net/http reports one.
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
+func (h *hostOutcomeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	h.mu.Lock()
+	if h.requests == nil {
+		h.requests = make(map[string]int)
+	}
+	h.requests[r.URL.Host]++
+	h.mu.Unlock()
+	answer := func(status int, body string) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(body)), Request: r,
+		}, nil
+	}
+	switch r.URL.Host {
+	case "fivexx.test":
+		return answer(http.StatusInternalServerError, `{"error":"internal"}`)
+	case "refused.test":
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	case "timeout.test":
+		return nil, &net.OpError{Op: "read", Net: "tcp", Err: timeoutError{}}
+	}
+	name := r.URL.Query().Get("name")
+	actorID := "https://" + r.URL.Host + "/c/" + name
+	return answer(http.StatusOK, lemmyV3SingleRead.body(name, actorID, lemmyV3SingleRead.counts("8", "2", "3", "1")))
+}
+
+func (h *hostOutcomeTransport) count(host string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.requests[host]
+}
+
+// A host whose answer is a 5xx, or that cannot be reached (connection
+// refused, timeout), gets one request per pass: the community that was tried
+// is stored as an attempt, so the next pass starts with another one, and the
+// host's other communities stay owed with no row. Other hosts are still read.
+func TestCommunityStatsReader_UnreachableOrFailingHostGetsOneRequestPerPass(t *testing.T) {
+	const okID, okDID = "https://ok.test/c/one", "did:plc:reader00000000000000ok1"
+	failing := []string{"fivexx.test", "refused.test", "timeout.test"}
+	rig := newReaderRig(t)
+	rig.seedEligible(t, okID, okDID)
+	dids := make(map[string][2]string)
+	for index, host := range failing {
+		first := fmt.Sprintf("did:plc:reader000000000000000%c1", 'a'+index)
+		second := fmt.Sprintf("did:plc:reader000000000000000%c2", 'a'+index)
+		rig.seedEligible(t, "https://"+host+"/c/one", first)
+		rig.seedEligible(t, "https://"+host+"/c/two", second)
+		dids[host] = [2]string{first, second}
+	}
+	transport := &hostOutcomeTransport{}
+	lister, _ := newListerOverClient(t, &http.Client{Transport: transport}, LemmyListerOptions{Software: lemmy019Software})
+
+	rig.pass(t, rig.newReader(t, lister), statsReaderStart)
+
+	rig.requireObserved(t, okDID, 8, statsReaderStart)
+	for _, host := range failing {
+		assert.Equal(t, 1, transport.count(host), "%s gets one request this pass", host)
+		first, second := rig.row(t, dids[host][0]), rig.row(t, dids[host][1])
+		attempted, unread := first, second
+		if second.exists {
+			attempted, unread = second, first
+		}
+		assert.True(t, attempted.readAttempted.Valid && attempted.readAttempted.Time.Equal(statsReaderStart),
+			"%s: the community that was tried has its attempt stored: %+v", host, attempted)
+		assert.False(t, unread.exists, "%s: the other community stays owed with no row", host)
+	}
 }

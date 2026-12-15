@@ -222,13 +222,16 @@ with the same count rules:
 `{name}` is the last path segment of the stored actor id. The answer is kept
 only when its actor id is the stored one (host compared ignoring case; scheme,
 port and path exactly); another community's answer is a failure. Software with
-no single-community read is not asked. A read that reached the host and got no
-usable answer (an error status, a malformed body, another community's
-identity, no usable subscriber count, unsupported software) is stored as an
-attempt in `community_origin_stats.read_attempted_at` (migration 119), and the
-community is retried the next day, across restarts; a successful read clears
-the attempt. A host-gate refusal is not an attempt: the community stays owed
-and the rest of the pass skips that host, as it does after a 429.
+no single-community read is not asked. A read that failed (an error status, a
+transport failure, a malformed body, another community's identity, no usable
+subscriber count, unsupported software) is stored as an attempt in
+`community_origin_stats.read_attempted_at` (migration 119), and the community
+is retried the next day, across restarts; a successful read clears the
+attempt. After a host-gate refusal, a 429, any 5xx, or a transport failure
+(timeout, refused connection, DNS or TLS error), the rest of the pass skips
+that host, once the attempt is stored for the one community it tried. A
+host-gate refusal is not an attempt: it stores none, and the community stays
+owed.
 
 ### Development http bridge and https peers
 

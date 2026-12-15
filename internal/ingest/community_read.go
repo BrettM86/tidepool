@@ -63,7 +63,7 @@ func (l *LemmyLister) readCommunity(ctx context.Context, community store.StatsRe
 		return store.OriginCounts{}, err
 	}
 	if !l.sameCommunity(community, actorID) {
-		return store.OriginCounts{}, fmt.Errorf("answer is community %q", actorID)
+		return store.OriginCounts{}, fmt.Errorf("answer is community %q", truncateUTF8(actorID, maxDirectIRIBytes))
 	}
 	if counts == nil {
 		return store.OriginCounts{}, fmt.Errorf("answer has no usable subscriber count")
@@ -73,17 +73,21 @@ func (l *LemmyLister) readCommunity(ctx context.Context, community store.StatsRe
 
 // sameCommunity reports whether actorID, as a host answered it, is community:
 // on community's host name as the listing checks it (actorIDOnHost), with the
-// stored actor id's scheme, host and port (host ignoring case) and the same
-// path.
+// stored actor id's scheme, host and port (host ignoring case), the same
+// path, and no userinfo, query or fragment on either id.
 func (l *LemmyLister) sameCommunity(community store.StatsReadCommunity, actorID string) bool {
 	stored, err := url.Parse(community.ActorID)
-	if err != nil || !actorIDOnHost(actorID, l.scheme, stored.Hostname()) {
+	if err != nil || !bareURL(stored) || !actorIDOnHost(actorID, l.scheme, stored.Hostname()) {
 		return false
 	}
 	returned, err := url.Parse(actorID)
-	return err == nil && stored.Scheme == returned.Scheme &&
-		strings.EqualFold(stored.Host, returned.Host) && stored.EscapedPath() == returned.EscapedPath() &&
-		stored.User == nil && stored.RawQuery == "" && stored.Fragment == ""
+	return err == nil && bareURL(returned) && stored.Scheme == returned.Scheme &&
+		strings.EqualFold(stored.Host, returned.Host) && stored.EscapedPath() == returned.EscapedPath()
+}
+
+// bareURL reports whether u has no userinfo, query or fragment.
+func bareURL(u *url.URL) bool {
+	return u.User == nil && u.RawQuery == "" && u.Fragment == ""
 }
 
 // readCommunityV3 reads Lemmy 0.19's GET /api/v3/community?name=.
@@ -164,7 +168,7 @@ func (l *LemmyLister) readCommunityMbin(ctx context.Context, community store.Sta
 		EntryCount         json.RawMessage `json:"entryCount"`
 		EntryCommentCount  json.RawMessage `json:"entryCommentCount"`
 	}
-	if err := l.fetchCommunityDocument(ctx, community.Host, mbinMagazineByNamePath+community.Name, nil, &magazine); err != nil {
+	if err := l.fetchCommunityDocument(ctx, community.Host, mbinMagazineByNamePath+url.PathEscape(community.Name), nil, &magazine); err != nil {
 		return "", nil, err
 	}
 	actorID, err := magazine.actorID(l.scheme, community.Host)

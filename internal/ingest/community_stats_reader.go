@@ -35,11 +35,12 @@ type CommunityStatsReaderOptions struct {
 // CommunityStatsReader is the daily single-community read
 // (docs/PRD_COMMUNITY_STATS.md, "A bridged community is not always in a
 // listing"): each pass reads, one at a time, every community the store says
-// is owed a read, and stores each observation. A read that reached the host
-// and failed is stored as an attempt, so the store holds the community back
-// for a day; when the host answered 429 the rest of the pass also skips the
-// host. A host-gate refusal is not an attempt: the community stays owed
-// and the rest of the pass skips its host. All pacing and holds are the host
+// is owed a read, and stores each observation. A read that was sent and
+// failed is stored as an attempt, so the store holds the community back for a
+// day; when the host answered 429 or a 5xx, or could not be reached, the rest
+// of the pass also skips the host, and the next pass starts with another of
+// its communities. A host-gate refusal is not an attempt: the community stays
+// owed and the rest of the pass skips its host. All pacing and holds are the host
 // gate's, through the reader's fetch path.
 type CommunityStatsReader struct {
 	opts CommunityStatsReaderOptions
@@ -114,10 +115,9 @@ func (r *CommunityStatsReader) Pass(ctx context.Context) error {
 				r.opts.Logger.Error("community stats read: store the attempt",
 					"community", community.ActorID, "error", err)
 			}
-			var status *hostStatusError
-			if stderrors.As(err, &status) && status.Status == http.StatusTooManyRequests {
+			if reason := hostFailure(err); reason != "" {
 				refusedHosts[hostKey] = true
-				r.opts.Logger.Info("community stats read: host answered 429; skipping the host this pass",
+				r.opts.Logger.Info("community stats read: "+reason+"; skipping the host this pass",
 					"host", community.Host, "community", community.ActorID)
 			}
 			continue
@@ -137,6 +137,27 @@ func (r *CommunityStatsReader) Pass(ctx context.Context) error {
 			"observed_elsewhere", skipped)
 	}
 	return nil
+}
+
+// hostFailure names why a failed read means the host should not be asked
+// again this pass: it answered 429 or a 5xx, or it could not be reached
+// (transport error). It is "" for a failure of this community alone.
+func hostFailure(err error) string {
+	var status *hostStatusError
+	if stderrors.As(err, &status) {
+		switch {
+		case status.Status == http.StatusTooManyRequests:
+			return "host answered 429"
+		case status.Status >= http.StatusInternalServerError:
+			return fmt.Sprintf("host answered %d", status.Status)
+		}
+		return ""
+	}
+	var transport *hostTransportError
+	if stderrors.As(err, &transport) {
+		return "host unreachable"
+	}
+	return ""
 }
 
 // Run runs a pass Interval after it starts and then Interval after each pass

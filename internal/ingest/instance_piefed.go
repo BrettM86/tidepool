@@ -23,8 +23,12 @@ const (
 )
 
 // alphaListedCounts is an alpha list item's counts object. Each count is kept
-// raw (see originCounts). total_subscriptions_count counts every instance's
-// subscribers; subscriptions_count only local ones.
+// raw (see originCounts). Subscribers reads total_subscriptions_count, the
+// all-instance total. subscriptions_count, which is not read, is the count
+// the answering host keeps itself (local subscribers for a community it
+// follows from elsewhere); for a community the host serves it can equal the
+// total, as in the captured piefed-1.8.8 api_alpha_community.json, where both
+// are 2 with the remote follower counted.
 type alphaListedCounts struct {
 	Subscribers      json.RawMessage `json:"total_subscriptions_count"`
 	Posts            json.RawMessage `json:"post_count"`

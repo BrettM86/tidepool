@@ -43,8 +43,9 @@ type CommunityOriginStats interface {
 	// owes a read at now: eligible for a stats record, with no observation
 	// and no read attempt in the 24 hours before now.
 	SelectReadEligible(ctx context.Context, now time.Time) ([]StatsReadCommunity, error)
-	// RecordReadAttempt stores that a read of communityDID reached its host
-	// at attemptedAt and got no usable answer. A stored observation is kept.
+	// RecordReadAttempt stores that a read of communityDID was sent to its
+	// host at attemptedAt, whether or not the host answered, and gave no usable
+	// answer. A stored observation is kept.
 	RecordReadAttempt(ctx context.Context, communityDID string, attemptedAt time.Time) error
 	// ReadOwed reports whether communityDID is still owed a read at now: its
 	// observation and its read attempt are each absent or at least 24 hours

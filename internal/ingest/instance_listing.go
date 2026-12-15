@@ -497,6 +497,14 @@ type hostStatusError struct {
 
 func (e *hostStatusError) Error() string { return e.description }
 
+// hostTransportError is a lister request that got no complete answer from
+// its host: the request or the body read failed (connection refused, DNS or
+// TLS error, timeout, reset).
+type hostTransportError struct{ err error }
+
+func (e *hostTransportError) Error() string { return e.err.Error() }
+func (e *hostTransportError) Unwrap() error { return e.err }
+
 // statusError describes a non-200 answer as a *hostStatusError, with Lemmy's
 // error code when the body has one.
 func statusError(status int, body []byte) error {
@@ -649,12 +657,16 @@ func (l *LemmyLister) fetchBody(ctx context.Context, host, path string, query ur
 	return body, nil
 }
 
-// fetch waits on the host's limiter, then GETs path on host with query and
-// gives the status and the body, bounded to maxListingBodyBytes because it is
-// remote input. Each redirect hop waits on its own host's limiter too (see
+// fetch waits on the host's limiter, then GETs path (escaped, so a segment
+// may hold %2F) on host with query and gives the status and the body, bounded
+// to maxListingBodyBytes because it is remote input. Each redirect hop waits on its own host's limiter too (see
 // ap.PacedRedirectClient).
 func (l *LemmyLister) fetch(ctx context.Context, host, path string, query url.Values) (int, []byte, error) {
-	target := url.URL{Scheme: l.scheme, Host: host, Path: path, RawQuery: query.Encode()}
+	unescaped, err := url.PathUnescape(path)
+	if err != nil {
+		return 0, nil, fmt.Errorf("unescape path: %w", err)
+	}
+	target := url.URL{Scheme: l.scheme, Host: host, Path: unescaped, RawPath: path, RawQuery: query.Encode()}
 	if err := l.limiter.WaitForHost(ctx, target.String()); err != nil {
 		return 0, nil, fmt.Errorf("wait on the host limiter: %w", err)
 	}
@@ -665,12 +677,12 @@ func (l *LemmyLister) fetch(ctx context.Context, host, path string, query url.Va
 	request.Header.Set("User-Agent", l.userAgent)
 	response, err := l.client.Do(request)
 	if err != nil {
-		return 0, nil, fmt.Errorf("fetch: %w", err)
+		return 0, nil, fmt.Errorf("fetch: %w", &hostTransportError{err: err})
 	}
 	defer func() { _ = response.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxListingBodyBytes+1))
 	if err != nil {
-		return 0, nil, fmt.Errorf("read body: %w", err)
+		return 0, nil, fmt.Errorf("read body: %w", &hostTransportError{err: err})
 	}
 	if len(body) > maxListingBodyBytes {
 		return 0, nil, fmt.Errorf("body exceeds %d bytes", maxListingBodyBytes)

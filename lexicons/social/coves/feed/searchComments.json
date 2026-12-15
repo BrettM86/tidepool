@@ -1,0 +1,96 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.feed.searchComments",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Full-text search over visible comments, across every community or restricted to one. Each result pairs the comment with the root post of its thread. Results honour the same deletion, moderation, admission and viewer-block rules as the comment thread and the post feeds; a signed-in viewer's blocks of the commenter, the root post's author and, without a community filter, the root post's community also apply.",
+      "parameters": {
+        "type": "params",
+        "required": ["q"],
+        "properties": {
+          "q": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Search query. Supports quoted phrases and -negation. A query with no searchable terms returns no results."
+          },
+          "community": {
+            "type": "string",
+            "maxLength": 320,
+            "description": "Restrict results to comments under one community's posts: DID, handle, name@origin, or bare local name. Omit to search every community."
+          },
+          "sort": {
+            "type": "string",
+            "knownValues": ["relevance", "new", "top"],
+            "default": "relevance",
+            "maxLength": 64
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 15
+          },
+          "cursor": {
+            "type": "string",
+            "maxLength": 4096
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#output"
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidRequest",
+          "description": "q is missing or blank, or a parameter is out of range."
+        },
+        {
+          "name": "InvalidCursor",
+          "description": "The cursor is malformed or was minted for a different query, community or sort."
+        },
+        {
+          "name": "CommunityNotFound",
+          "description": "The community parameter does not resolve to a community."
+        }
+      ]
+    },
+    "output": {
+      "type": "object",
+      "required": ["comments"],
+      "properties": {
+        "comments": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "#commentResult"
+          }
+        },
+        "cursor": {
+          "type": "string",
+          "maxLength": 4096
+        }
+      }
+    },
+    "commentResult": {
+      "type": "object",
+      "description": "A matching comment, with the root post of its thread.",
+      "required": ["comment", "post"],
+      "properties": {
+        "comment": {
+          "type": "ref",
+          "ref": "social.coves.community.comment.defs#commentView"
+        },
+        "post": {
+          "type": "ref",
+          "ref": "social.coves.community.post.defs#postView",
+          "description": "The root post of the comment's thread."
+        }
+      }
+    }
+  }
+}

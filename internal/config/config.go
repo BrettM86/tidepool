@@ -185,6 +185,17 @@ type Config struct {
 	// is how often the follower subscription sweep runs: it finishes removals
 	// left to it and retries pending follower subscriptions.
 	FollowerSubscriptionSweepInterval time.Duration
+	// Community stats writer and single-community reader (COMMUNITY_STATS_*):
+	// the writer's sweep interval, the reader's pass interval
+	// (COMMUNITY_STATS_READ_INTERVAL), commits per pass, and the write rule's
+	// thresholds.
+	CommunityStatsInterval     time.Duration
+	CommunityStatsReadInterval time.Duration
+	CommunityStatsBatch        int
+	CommunityStatsMinDelta     int
+	CommunityStatsMinPercent   int
+	CommunityStatsMinAge       time.Duration
+	CommunityStatsMaxAge       time.Duration
 
 	// ConsumerEnabled turns on the Jetstream consumer (task 14). Default OFF:
 	// the consumer writes durable outbound state and hands work to delivery,
@@ -847,6 +858,33 @@ func Load(logger *slog.Logger) (*Config, error) {
 	cfg.FollowerSubscriptionSweepInterval, err = durationVar(logger, "FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL", time.Minute)
 	if err != nil {
 		return nil, err
+	}
+	for _, setting := range []struct {
+		target   *time.Duration
+		name     string
+		fallback time.Duration
+	}{
+		{&cfg.CommunityStatsInterval, "COMMUNITY_STATS_INTERVAL", 10 * time.Minute},
+		{&cfg.CommunityStatsReadInterval, "COMMUNITY_STATS_READ_INTERVAL", time.Hour},
+		{&cfg.CommunityStatsMinAge, "COMMUNITY_STATS_MIN_AGE", 24 * time.Hour},
+		{&cfg.CommunityStatsMaxAge, "COMMUNITY_STATS_MAX_AGE", 168 * time.Hour},
+	} {
+		if *setting.target, err = durationVar(logger, setting.name, setting.fallback); err != nil {
+			return nil, err
+		}
+	}
+	for _, setting := range []struct {
+		target   *int
+		name     string
+		fallback int
+	}{
+		{&cfg.CommunityStatsBatch, "COMMUNITY_STATS_BATCH", 500},
+		{&cfg.CommunityStatsMinDelta, "COMMUNITY_STATS_MIN_DELTA", 5},
+		{&cfg.CommunityStatsMinPercent, "COMMUNITY_STATS_MIN_PERCENT", 2},
+	} {
+		if *setting.target, err = intVar(logger, setting.name, setting.fallback); err != nil {
+			return nil, err
+		}
 	}
 	cfg.OutboundDisabledActors = parseSet(os.Getenv("OUTBOUND_DISABLED_ACTORS"))
 	// These two moved to the follow list and set nothing here. An operator who

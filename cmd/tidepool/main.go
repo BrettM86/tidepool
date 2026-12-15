@@ -29,6 +29,7 @@ import (
 	"tidepool/internal/ap"
 	"tidepool/internal/blobstore"
 	"tidepool/internal/blobwithhold"
+	"tidepool/internal/communitystats"
 	"tidepool/internal/config"
 	"tidepool/internal/consume"
 	"tidepool/internal/covesreports"
@@ -578,6 +579,10 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
+	// Community origin counts: the follow-list sweep observes them, the
+	// community stats writer commits them, and the scrubs and reemit clear
+	// what was written.
+	originStats := store.NewCommunityOriginStats(database)
 	materializer, err := materialize.New(materialize.Options{
 		// Successful author and ancestor fetches (live or backfill) end the
 		// host's host-gone streak, which makes its deferred backfill items due
@@ -607,6 +612,7 @@ func run(logger *slog.Logger) error {
 		// Nodeinfo discovery for profiles' originSoftware goes through the
 		// SSRF-guarded client like every other fetch of a remote instance.
 		Instances:      instances,
+		OriginStats:    originStats,
 		NodeInfoClient: ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second),
 		UserAgent:      cfg.UserAgent,
 		// Link-post thumbnail unfurling (YouTube oEmbed, og:image) is guarded too.
@@ -653,6 +659,25 @@ func run(logger *slog.Logger) error {
 	// like every other record write.
 	statsRefresher, err := votes.NewRefresher(database, objects, materializer,
 		cfg.StatsRefreshInterval, cfg.StatsRefreshBatch, logger)
+	if err != nil {
+		return err
+	}
+
+	// Community stats writer: commits each eligible community's observed
+	// origin counts as its bridgedStats record under the write rule.
+	communityStatsWriter, err := communitystats.NewWriter(communitystats.Options{
+		Stats:  originStats,
+		Writer: materializer,
+		Rule: store.OriginStatsWriteRule{
+			MinDelta:   int64(cfg.CommunityStatsMinDelta),
+			MinPercent: int64(cfg.CommunityStatsMinPercent),
+			MinAge:     cfg.CommunityStatsMinAge,
+			MaxAge:     cfg.CommunityStatsMaxAge,
+		},
+		Interval: cfg.CommunityStatsInterval,
+		Batch:    cfg.CommunityStatsBatch,
+		Logger:   logger,
+	})
 	if err != nil {
 		return err
 	}
@@ -851,6 +876,7 @@ func run(logger *slog.Logger) error {
 	// author's posts and comments from hosted Groups' followers.
 	go followerSubscriptions.Run(ctx, cfg.FollowerSubscriptionSweepInterval)
 	go statsRefresher.Run(ctx)
+	go communityStatsWriter.Run(ctx)
 	go recordWriter.Run(ctx)
 	go communityReconciler.Run(ctx)
 	// Items a walk skipped because their host was dead are retried on their
@@ -927,6 +953,7 @@ func run(logger *slog.Logger) error {
 		Repos:        repoManager,
 		Bans:         materializer,
 		Objects:      objects,
+		OriginStats:  originStats,
 		Sweeper:      handler,
 		Deliveries:   store.NewOutboundDeliveries(database),
 		BanReplayer:  ingest.NewBanReplayer(handler, inboxEvents),
@@ -986,48 +1013,67 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
+	// The community lister, used by the follow list and the single-community
+	// read, picks each host's API (Lemmy v3 or v4, PieFed alpha, Mbin) from
+	// its stored nodeinfo software name and version. It has its own Cache,
+	// whatever SEED_COUNTS_FROM_API says; the rows are the shared instances
+	// table. Each community-API request takes a host-gate turn through
+	// apClient; the nodeinfo lookup that picks the API (listerFetcher) is not
+	// gated until host-gate stage two chunk 6 moves it to the gate.
+	listerFetcher, err := nodeinfo.NewFetcher(ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second), cfg.UserAgent)
+	if err != nil {
+		return fmt.Errorf("community lister nodeinfo fetcher: %w", err)
+	}
+	listerSoftware, err := nodeinfo.NewCache(nodeinfo.CacheOptions{Fetcher: listerFetcher, Store: instances, Logger: logger})
+	if err != nil {
+		return fmt.Errorf("community lister nodeinfo cache: %w", err)
+	}
+	lister, err := ingest.NewLemmyLister(ingest.LemmyListerOptions{
+		Client:    ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second),
+		Scheme:    cfg.BridgeScheme,
+		UserAgent: cfg.UserAgent,
+		Logger:    logger,
+		Software:  listerSoftware,
+		Limiter:   apClient,
+	})
+	if err != nil {
+		return err
+	}
+	// The daily single-community read: every bridged community no listing
+	// has observed in a day is read by name through the lister, its
+	// community-API request through the host gate. The first pass waits one
+	// interval.
+	communityStatsReader, err := ingest.NewCommunityStatsReader(ingest.CommunityStatsReaderOptions{
+		Stats:    originStats,
+		Reader:   lister,
+		Interval: cfg.CommunityStatsReadInterval,
+		Logger:   logger,
+	})
+	if err != nil {
+		return err
+	}
+	go communityStatsReader.Run(ctx)
+
 	// Declarative follow list (FOLLOW_LIST_PATH): converge subscriptions to
 	// the repo-committed YAML on startup and every FOLLOW_LIST_INTERVAL. The
 	// reconciler goroutine only ever logs — a file that breaks AFTER startup
 	// skips sweeps and keeps the last good switches and request-rate overrides
 	// rather than unfollowing anything.
 	if cfg.FollowListPath != "" {
-		// The lister picks each host's API (Lemmy v3 or v4, PieFed alpha,
-		// Mbin) from its stored nodeinfo software name and version. It has
-		// its own Cache, whatever SEED_COUNTS_FROM_API says; the rows are the
-		// shared instances table.
-		listerFetcher, err := nodeinfo.NewFetcher(ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second), cfg.UserAgent)
-		if err != nil {
-			return fmt.Errorf("follow list lister nodeinfo fetcher: %w", err)
-		}
-		listerSoftware, err := nodeinfo.NewCache(nodeinfo.CacheOptions{Fetcher: listerFetcher, Store: instances, Logger: logger})
-		if err != nil {
-			return fmt.Errorf("follow list lister nodeinfo cache: %w", err)
-		}
-		lister, err := ingest.NewLemmyLister(ingest.LemmyListerOptions{
-			Client:    ap.NewGuardedHTTPClient(cfg.AllowPrivateAddresses, 30*time.Second),
-			Scheme:    cfg.BridgeScheme,
-			UserAgent: cfg.UserAgent,
-			Logger:    logger,
-			Software:  listerSoftware,
-			Limiter:   apClient,
-		})
-		if err != nil {
-			return err
-		}
 		reconciler, err := ingest.NewFollowReconciler(ingest.FollowReconcilerOptions{
-			Admin:     admin,
-			Path:      cfg.FollowListPath,
-			Interval:  cfg.FollowListInterval,
-			Logger:    logger,
-			Switches:  outboundSwitches,
-			HostRates: processGate,
-			Backfill:  backfill,
-			Lister:    lister,
-			Posts:     lister,
-			Budget:    plcWriteBudget,
-			IDWalks:   store.NewInstanceIDWalks(database),
-			IDReader:  lister,
+			Admin:       admin,
+			Path:        cfg.FollowListPath,
+			Interval:    cfg.FollowListInterval,
+			Logger:      logger,
+			Switches:    outboundSwitches,
+			HostRates:   processGate,
+			Backfill:    backfill,
+			Lister:      lister,
+			Posts:       lister,
+			Budget:      plcWriteBudget,
+			IDWalks:     store.NewInstanceIDWalks(database),
+			IDReader:    lister,
+			OriginStats: originStats,
 		})
 		if err != nil {
 			return err

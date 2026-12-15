@@ -1,0 +1,77 @@
+{
+  "community_view": {
+    "activity_alert": false,
+    "blocked": false,
+    "community": {
+      "actor_id": "https://piefed.test/c/statsread",
+      "ai_generated": false,
+      "ap_domain": "piefed.test",
+      "banned": false,
+      "deleted": false,
+      "hidden": false,
+      "id": 1,
+      "instance_id": 1,
+      "local": true,
+      "name": "statsread",
+      "nsfw": false,
+      "posting_warning": null,
+      "published": "2026-12-15T08:07:21.787747Z",
+      "question_answer": false,
+      "removed": false,
+      "restricted_to_mods": false,
+      "title": "Stats read",
+      "updated": "2026-12-15T08:07:21.787747Z"
+    },
+    "counts": {
+      "active_6monthly": 0,
+      "active_daily": 0,
+      "active_monthly": 0,
+      "active_weekly": 0,
+      "id": 1,
+      "post_count": 3,
+      "post_reply_count": 4,
+      "published": "2026-12-15T08:07:21.787747Z",
+      "subscriptions_count": 2,
+      "total_subscriptions_count": 2
+    },
+    "flair_list": [],
+    "subscribed": "NotSubscribed"
+  },
+  "discussion_languages": [],
+  "moderators": [
+    {
+      "community": {
+        "actor_id": "https://piefed.test/c/statsread",
+        "ai_generated": false,
+        "ap_domain": "piefed.test",
+        "banned": false,
+        "deleted": false,
+        "hidden": false,
+        "id": 1,
+        "instance_id": 1,
+        "local": true,
+        "name": "statsread",
+        "nsfw": false,
+        "published": "2026-12-15T08:07:21.787747Z",
+        "question_answer": false,
+        "removed": false,
+        "restricted_to_mods": false,
+        "title": "Stats read",
+        "updated": "2026-12-15T08:07:21.787747Z"
+      },
+      "moderator": {
+        "actor_id": "https://piefed.test/u/e2eadmin",
+        "banned": false,
+        "bot": false,
+        "deleted": false,
+        "extra_fields": [],
+        "id": 1,
+        "instance_id": 1,
+        "local": true,
+        "published": "2026-12-15T08:06:57.236591Z",
+        "title": "e2eadmin",
+        "user_name": "e2eadmin"
+      }
+    }
+  ]
+}

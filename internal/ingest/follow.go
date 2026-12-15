@@ -67,11 +67,14 @@ type AdminOptions struct {
 	Repos RepoReemitter
 	// Bans reads standing ban records for POST /admin/reemit, which skips a
 	// comment whose author is banned in its community (the endpoint answers
-	// 501 unless Repos, Bans and Objects are all set).
+	// 501 unless Repos, Bans, Objects and OriginStats are all set).
 	Bans StandingBanReader
 	// Objects reads a comment's stored mapping for POST /admin/reemit, whose
 	// recorded community decides which ban applies.
 	Objects APObjectMappingReader
+	// OriginStats clears a re-emitted repo's written_* columns for POST
+	// /admin/reemit, so the stats writer writes the current observation.
+	OriginStats OriginStatsWrittenClearer
 	// Sweeper serves POST /admin/objects/sweep-deleted (optional; the
 	// endpoint answers 501 when nil). See sweep.go.
 	Sweeper DeleteSweeper
@@ -196,6 +199,7 @@ type Admin struct {
 	repos         RepoReemitter
 	bans          StandingBanReader
 	objects       APObjectMappingReader
+	originStats   OriginStatsWrittenClearer
 	sweeper       DeleteSweeper
 	deliveries    store.OutboundDeliveries
 	banReplayer   *BanReplayer
@@ -304,6 +308,7 @@ func NewAdmin(opts AdminOptions) (*Admin, error) {
 		repos:         opts.Repos,
 		bans:          opts.Bans,
 		objects:       opts.Objects,
+		originStats:   opts.OriginStats,
 		sweeper:       opts.Sweeper,
 		deliveries:    opts.Deliveries,
 		banReplayer:   opts.BanReplayer,

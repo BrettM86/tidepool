@@ -48,7 +48,7 @@ func (h *harness) newSwitchedReconciler(path string, switches OutboundSwitchSett
 	rec, err := NewFollowReconciler(FollowReconcilerOptions{
 		Admin: h.admin, Path: path, Switches: switches, Backfill: h.backfills,
 		Lister: noCommunitiesLister{}, Posts: noPostsReader{}, Budget: unlimitedBudget(h.t),
-		IDWalks: noIDWalks{}, IDReader: noIDReader{},
+		IDWalks: noIDWalks{}, IDReader: noIDReader{}, OriginStats: noOriginStats{},
 	})
 	require.NoError(h.t, err)
 	return rec
@@ -85,6 +85,14 @@ func (noIDWalks) Advance(context.Context, string, int64, []store.IDWalkCommunity
 
 func (noIDWalks) Found(context.Context, string) ([]store.IDWalkCommunity, error) { return nil, nil }
 
+// noOriginStats is a CommunityOriginStats that keeps nothing, for a
+// reconciler whose test does not read the observations.
+type noOriginStats struct{ store.CommunityOriginStats }
+
+func (noOriginStats) UpsertObservations(context.Context, time.Time, map[string]store.OriginCounts) error {
+	return nil
+}
+
 // noIDReader is a CommunityIDReader that finds nothing and reports every walk
 // done.
 type noIDReader struct{}
@@ -111,7 +119,7 @@ func unlimitedBudget(t *testing.T) *identity.PLCWriteBudget {
 func TestNewFollowReconciler_RejectsNilBackfill(t *testing.T) {
 	_, err := NewFollowReconciler(FollowReconcilerOptions{
 		Admin: &Admin{}, Path: "communities.yaml", Lister: noCommunitiesLister{}, Posts: noPostsReader{},
-		Budget: unlimitedBudget(t), IDWalks: noIDWalks{}, IDReader: noIDReader{},
+		Budget: unlimitedBudget(t), IDWalks: noIDWalks{}, IDReader: noIDReader{}, OriginStats: noOriginStats{},
 	})
 	require.Error(t, err)
 	assert.True(t, errors.IsValidation(err), "got %v", err)
@@ -124,11 +132,12 @@ func TestNewFollowReconciler_RejectsNilListerAndBudget(t *testing.T) {
 		options FollowReconcilerOptions
 		want    string
 	}{
-		{"nil lister", FollowReconcilerOptions{Posts: noPostsReader{}, Budget: unlimitedBudget(t), IDWalks: noIDWalks{}, IDReader: noIDReader{}}, "lister"},
-		{"nil posts", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Budget: unlimitedBudget(t), IDWalks: noIDWalks{}, IDReader: noIDReader{}}, "posts"},
-		{"nil budget", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Posts: noPostsReader{}, IDWalks: noIDWalks{}, IDReader: noIDReader{}}, "budget"},
-		{"nil id walks", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Posts: noPostsReader{}, Budget: unlimitedBudget(t), IDReader: noIDReader{}}, "id_walks"},
-		{"nil id reader", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Posts: noPostsReader{}, Budget: unlimitedBudget(t), IDWalks: noIDWalks{}}, "id_reader"},
+		{"nil lister", FollowReconcilerOptions{Posts: noPostsReader{}, Budget: unlimitedBudget(t), IDWalks: noIDWalks{}, IDReader: noIDReader{}, OriginStats: noOriginStats{}}, "lister"},
+		{"nil posts", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Budget: unlimitedBudget(t), IDWalks: noIDWalks{}, IDReader: noIDReader{}, OriginStats: noOriginStats{}}, "posts"},
+		{"nil budget", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Posts: noPostsReader{}, IDWalks: noIDWalks{}, IDReader: noIDReader{}, OriginStats: noOriginStats{}}, "budget"},
+		{"nil id walks", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Posts: noPostsReader{}, Budget: unlimitedBudget(t), IDReader: noIDReader{}, OriginStats: noOriginStats{}}, "id_walks"},
+		{"nil id reader", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Posts: noPostsReader{}, Budget: unlimitedBudget(t), IDWalks: noIDWalks{}, OriginStats: noOriginStats{}}, "id_reader"},
+		{"nil origin stats", FollowReconcilerOptions{Lister: noCommunitiesLister{}, Posts: noPostsReader{}, Budget: unlimitedBudget(t), IDWalks: noIDWalks{}, IDReader: noIDReader{}}, "origin_stats"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.options.Admin = &Admin{}
@@ -607,7 +616,7 @@ func TestReconcilePushesHostRatesFromEachGoodParse(t *testing.T) {
 	rec, err := NewFollowReconciler(FollowReconcilerOptions{
 		Admin: &Admin{}, Path: "communities.yaml", HostRates: rates, Backfill: noBackfillRetries{},
 		Lister: noCommunitiesLister{}, Posts: noPostsReader{}, Budget: unlimitedBudget(t),
-		IDWalks: noIDWalks{}, IDReader: noIDReader{},
+		IDWalks: noIDWalks{}, IDReader: noIDReader{}, OriginStats: noOriginStats{},
 	})
 	require.NoError(t, err)
 
@@ -758,7 +767,7 @@ func TestReconcileSweepReparsePushesHostRatesAndSwitches(t *testing.T) {
 	rec, err := NewFollowReconciler(FollowReconcilerOptions{
 		Admin: h.admin, Path: "communities.yaml", Switches: switches, HostRates: rates, Backfill: h.backfills,
 		Lister: probe, Posts: noPostsReader{}, Budget: unlimitedBudget(t),
-		IDWalks: noIDWalks{}, IDReader: noIDReader{},
+		IDWalks: noIDWalks{}, IDReader: noIDReader{}, OriginStats: noOriginStats{},
 	})
 	require.NoError(t, err)
 
@@ -1201,7 +1210,7 @@ func TestListedCandidates_SkipNSFW(t *testing.T) {
 			reconciler, err := NewFollowReconciler(FollowReconcilerOptions{
 				Admin: &Admin{}, Path: "communities.yaml", Backfill: &recordingBackfill{},
 				Lister: scriptedLister{tc.listings}, Posts: scriptedPostReader{tc.walks}, Budget: unlimitedBudget(t),
-				IDWalks: noIDWalks{}, IDReader: noIDReader{},
+				IDWalks: noIDWalks{}, IDReader: noIDReader{}, OriginStats: noOriginStats{},
 			})
 			require.NoError(t, err)
 			ctx := context.Background()
@@ -1234,7 +1243,7 @@ func TestSweepResult_NSFWSkippedJSON(t *testing.T) {
 	reconciler, err := NewFollowReconciler(FollowReconcilerOptions{
 		Admin: &Admin{}, Path: writeFollowList(t, "communities: [\n"), Backfill: &recordingBackfill{},
 		Lister: noCommunitiesLister{}, Posts: noPostsReader{}, Budget: unlimitedBudget(t),
-		IDWalks: noIDWalks{}, IDReader: noIDReader{},
+		IDWalks: noIDWalks{}, IDReader: noIDReader{}, OriginStats: noOriginStats{},
 	})
 	require.NoError(t, err)
 	started, err := reconciler.Sweep(context.Background())

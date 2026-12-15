@@ -587,7 +587,7 @@ func piefedAcceptDuringFollowPostInstance(t *testing.T) {
 	reconciler, err := NewFollowReconciler(FollowReconcilerOptions{
 		Admin: h.admin, Path: writeFollowList(t, instanceFollowList("piefed.test")), Backfill: h.backfills,
 		Lister: listedCommunities{"piefed.test": {piefedGroupID}}, Posts: noPostsReader{}, Budget: unlimitedBudget(t),
-		IDWalks: noIDWalks{}, IDReader: noIDReader{},
+		IDWalks: noIDWalks{}, IDReader: noIDReader{}, OriginStats: noOriginStats{},
 	})
 	require.NoError(t, err)
 	result, err := reconciler.Sweep(ctx)

@@ -369,6 +369,9 @@ const (
 	// Tidepool writes one in a remote follower's repo when that follower's
 	// Follow of a hosted Group is accepted; Coves counts both.
 	colCommunitySubscription = "social.coves.community.subscription"
+	// colCommunityBridgedStats is the origin-count record the bridge's stats
+	// writer keeps at rkey self in a bridged community's repo.
+	colCommunityBridgedStats = "social.coves.community.bridgedStats"
 )
 
 // The Coves AppView's server account (coves-server-account in
@@ -453,6 +456,7 @@ var expectedCollections = map[string]bool{
 	colVote:                  true,
 	colCommunityModerator:    true,
 	colCommunitySubscription: true,
+	colCommunityBridgedStats: true,
 }
 
 // ── Harness ────────────────────────────────────────────────────────────────

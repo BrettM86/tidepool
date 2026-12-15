@@ -524,6 +524,7 @@ func TestSweep_IDWalkRefusesAnImplausibleGap(t *testing.T) {
 					Next: firstListingPosition, ReachedLimit: true, GapStartID: tc.start, GapEndID: tc.end,
 				}}},
 				Posts: noPostsReader{}, Budget: unlimitedBudget(t), IDWalks: walks, IDReader: reader,
+				OriginStats: noOriginStats{},
 			})
 			require.NoError(t, err)
 

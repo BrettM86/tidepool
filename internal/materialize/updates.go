@@ -376,7 +376,7 @@ func (m *Materializer) SuppressActor(ctx context.Context, apActorID string) erro
 	if err != nil {
 		return fmt.Errorf("materialize: look up actor %s: %w", apActorID, err)
 	}
-	n, err := m.scrubActorRecords(ctx, actor.DID)
+	n, err := m.scrubActorRecords(ctx, actor)
 	if err != nil {
 		return err
 	}
@@ -391,7 +391,7 @@ func (m *Materializer) SuppressActor(ctx context.Context, apActorID string) erro
 	// scrub and the flip would otherwise survive it, as would the record of
 	// a direct Create that read the old state, which commits before the flip
 	// (the flip takes the account lock it holds).
-	if _, err := m.scrubActorRecords(ctx, actor.DID); err != nil {
+	if _, err := m.scrubActorRecords(ctx, actor); err != nil {
 		return err
 	}
 	if err := m.scrubActorVotes(ctx, apActorID); err != nil {
@@ -416,13 +416,30 @@ func (m *Materializer) SuppressActor(ctx context.Context, apActorID string) erro
 // already-deleted mappings are no-ops, and blob deletes tolerate missing
 // rows. Shared by DeleteActor (terminal) and the nobridge suppression paths
 // (reversible), so the consent decision is separate from the scrub
-// mechanism.
-func (m *Materializer) scrubActorRecords(ctx context.Context, actorDID string) (int, error) {
-	mappings, err := m.listActorRecords(ctx, actorDID)
+// mechanism. A Group's bridgedStats record has no mapping and goes last,
+// once the profile mapping is no longer live (scrubCommunityStats).
+func (m *Materializer) scrubActorRecords(ctx context.Context, actor *store.BridgedActor) (int, error) {
+	mappings, err := m.listActorRecords(ctx, actor.DID)
 	if err != nil {
 		return 0, err
 	}
-	return m.scrubListedRecords(ctx, mappings)
+	n, err := m.scrubListedRecords(ctx, mappings)
+	if err != nil {
+		return 0, err
+	}
+	if err := m.scrubCommunityStats(ctx, actor); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// scrubCommunityStats deletes a Group's bridgedStats record and clears its
+// written_* columns (deleteCommunityStats); any other actor has none.
+func (m *Materializer) scrubCommunityStats(ctx context.Context, actor *store.BridgedActor) error {
+	if actor.ActorType != store.ActorTypeGroup {
+		return nil
+	}
+	return m.deleteCommunityStats(ctx, actor.DID)
 }
 
 // listActorRecords lists the live mappings scrubActorRecords scrubs.
@@ -531,7 +548,7 @@ func (m *Materializer) DeleteActor(ctx context.Context, apActorID string) error 
 	// comments, profile) plus — legacy era only — posts written into community
 	// repos (author_did), and the blobs those records referenced
 	// (scrubActorRecords).
-	n, err := m.scrubActorRecords(ctx, actor.DID)
+	n, err := m.scrubActorRecords(ctx, actor)
 	if err != nil {
 		return err
 	}

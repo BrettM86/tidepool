@@ -310,6 +310,10 @@ type Options struct {
 	Logger           *slog.Logger
 	// Instances stores per-host nodeinfo discovery results (required).
 	Instances store.Instances
+	// OriginStats stores community origin-count observations and what the
+	// stats record last wrote; nil means store.NewCommunityOriginStats over
+	// Repos' database.
+	OriginStats store.CommunityOriginStats
 	// NodeInfoClient fetches nodeinfo documents (required).
 	NodeInfoClient *http.Client
 	// UserAgent is sent on nodeinfo requests.
@@ -345,10 +349,12 @@ type Materializer struct {
 	votes       VoteScrubber
 	// imageSources is Options.ImageSources.
 	imageSources store.RecordImageSources
-	serviceDID   string
-	profileTTL   time.Duration
-	maxBlob      int64
-	maxDownload  int64
+	// originStats is Options.OriginStats.
+	originStats store.CommunityOriginStats
+	serviceDID  string
+	profileTTL  time.Duration
+	maxBlob     int64
+	maxDownload int64
 	// directMediaBudget is Options.DirectPostMediaBudget.
 	directMediaBudget time.Duration
 	strict            bool
@@ -483,6 +489,7 @@ func New(opts Options) (*Materializer, error) {
 		minter:            opts.Minter,
 		votes:             opts.Votes,
 		imageSources:      opts.ImageSources,
+		originStats:       opts.OriginStats,
 		serviceDID:        opts.ServiceDID,
 		profileTTL:        opts.ProfileRefreshTTL,
 		maxBlob:           opts.MaxBlobBytes,
@@ -499,6 +506,9 @@ func New(opts Options) (*Materializer, error) {
 	m.deleteBlob = m.repos.DeleteBlob
 	if m.imageSources == nil {
 		m.imageSources = store.NewRecordImageSources(m.repos.DB())
+	}
+	if m.originStats == nil {
+		m.originStats = store.NewCommunityOriginStats(m.repos.DB())
 	}
 	m.removalCheck = m.removalStands
 	if m.profileTTL <= 0 {

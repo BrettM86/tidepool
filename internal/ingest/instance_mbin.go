@@ -88,8 +88,16 @@ func (l *LemmyLister) readCommunityPageMbin(ctx context.Context, host string, pa
 		return nil, 0, err
 	}
 	var document struct {
-		Items      []mbinMagazineRef `json:"items"`
-		Pagination *mbinPagination   `json:"pagination"`
+		Items []struct {
+			mbinMagazineRef
+			// The counts are kept raw (see originCounts). Entries are what
+			// Tidepool bridges as posts; postCount and postCommentCount count
+			// microblog posts. Mbin lists no active users.
+			SubscriptionsCount json.RawMessage `json:"subscriptionsCount"`
+			EntryCount         json.RawMessage `json:"entryCount"`
+			EntryCommentCount  json.RawMessage `json:"entryCommentCount"`
+		} `json:"items"`
+		Pagination *mbinPagination `json:"pagination"`
 	}
 	if err := json.Unmarshal(body, &document); err != nil {
 		return nil, 0, fmt.Errorf("decode body: %w", err)
@@ -110,6 +118,7 @@ func (l *LemmyLister) readCommunityPageMbin(ctx context.Context, host string, pa
 		}
 		views[index].Community.ActorID = actorID
 		views[index].Community.NSFW = magazine.IsAdult
+		views[index].counts = originCounts(magazine.SubscriptionsCount, magazine.EntryCount, magazine.EntryCommentCount, nil)
 	}
 	last, err := document.Pagination.last(page)
 	if err != nil {

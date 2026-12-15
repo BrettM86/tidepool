@@ -15,15 +15,16 @@ import (
 
 const lemmy019FixtureDir = "lemmy-0.19.20"
 
-// Every Lemmy 0.19 ActivityPub fixture must parse. The nodeinfo document and
-// the err_* response bodies are not ActivityPub objects and are left out.
+// Every Lemmy 0.19 ActivityPub fixture must parse. The nodeinfo document, the
+// err_* response bodies and the api_* API captures are not ActivityPub
+// objects and are left out.
 func TestLemmy019FixturesParse(t *testing.T) {
 	paths, err := filepath.Glob(filepath.Join("testdata", lemmy019FixtureDir, "*.json"))
 	require.NoError(t, err)
 	require.NotEmpty(t, paths)
 	for _, path := range paths {
 		name := filepath.Base(path)
-		if strings.HasPrefix(name, "nodeinfo_") || strings.HasPrefix(name, "err_") {
+		if strings.HasPrefix(name, "nodeinfo_") || strings.HasPrefix(name, "err_") || strings.HasPrefix(name, "api_") {
 			continue
 		}
 		t.Run(name, func(t *testing.T) {

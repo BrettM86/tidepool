@@ -1,0 +1,44 @@
+{
+  "magazineId": 2,
+  "owner": {
+    "magazineId": 2,
+    "userId": 2,
+    "avatar": null,
+    "username": "e2eadm336e7b",
+    "apId": null
+  },
+  "icon": null,
+  "banner": null,
+  "name": "statsread",
+  "title": "Stats read",
+  "description": null,
+  "rules": null,
+  "subscriptionsCount": 2,
+  "entryCount": 3,
+  "entryCommentCount": 4,
+  "postCount": 0,
+  "postCommentCount": 0,
+  "isAdult": false,
+  "isUserSubscribed": null,
+  "isBlockedByUser": null,
+  "tags": null,
+  "badges": [],
+  "moderators": [
+    {
+      "magazineId": 2,
+      "userId": 2,
+      "avatar": null,
+      "username": "e2eadm336e7b",
+      "apId": null
+    }
+  ],
+  "apId": null,
+  "apProfileId": "https://mbin.test/m/statsread",
+  "serverSoftware": null,
+  "serverSoftwareVersion": null,
+  "isPostingRestrictedToMods": false,
+  "localSubscribers": 1,
+  "notificationStatus": null,
+  "discoverable": true,
+  "indexable": true
+}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -26,11 +28,18 @@ type fakeReemitter struct {
 	failPut string
 	// missingDelete, when matching "coll/rkey", makes DeleteRecord NotFound.
 	missingDelete string
+	// failDelete, when matching "coll/rkey", fails that DeleteRecord.
+	failDelete string
+	// failList fails every ListRecords.
+	failList bool
 }
 
 func (f *fakeReemitter) ListDIDs(context.Context) ([]string, error) { return f.dids, nil }
 
 func (f *fakeReemitter) ListRecords(_ context.Context, did string) ([]repo.RecordEntry, error) {
+	if f.failList {
+		return nil, fmt.Errorf("repo listing unavailable")
+	}
 	entries, ok := f.records[did]
 	if !ok {
 		return nil, errors.NewNotFoundError("repo", did)
@@ -41,6 +50,9 @@ func (f *fakeReemitter) ListRecords(_ context.Context, did string) ([]repo.Recor
 func (f *fakeReemitter) DeleteRecord(_ context.Context, did, collection, rkey string) (*repo.CommitResult, error) {
 	if collection+"/"+rkey == f.missingDelete {
 		return nil, errors.NewNotFoundError("record", rkey)
+	}
+	if collection+"/"+rkey == f.failDelete {
+		return nil, fmt.Errorf("delete unavailable")
 	}
 	f.calls = append(f.calls, fmt.Sprintf("delete %s %s/%s", did, collection, rkey))
 	return &repo.CommitResult{}, nil
@@ -103,6 +115,23 @@ func (f fakeMappings) GetByATURI(_ context.Context, atURI string) (*store.APObje
 	return nil, errors.NewNotFoundError("ap_object", atURI)
 }
 
+// noClear is a written_* clearer that does nothing.
+type noClear struct{}
+
+func (noClear) ClearWritten(context.Context, string) error { return nil }
+
+// recordingClearer records the DIDs whose written_* re-emit clears, and
+// fails every clear with err when set.
+type recordingClearer struct {
+	dids []string
+	err  error
+}
+
+func (c *recordingClearer) ClearWritten(_ context.Context, communityDID string) error {
+	c.dids = append(c.dids, communityDID)
+	return c.err
+}
+
 func entry(collection, rkey string) repo.RecordEntry {
 	return repo.RecordEntry{Collection: collection, Rkey: rkey, Value: map[string]any{"$type": collection}}
 }
@@ -118,7 +147,7 @@ func TestReemitRepo(t *testing.T) {
 				entry("social.coves.community.profile", "self"),
 			},
 		}}
-		res := reemitRepo(t.Context(), f, noBans{}, fakeMappings{}, "did:plc:c", logger)
+		res := reemitRepo(t.Context(), f, noBans{}, fakeMappings{}, noClear{}, "did:plc:c", logger)
 		require.Empty(t, res.Error)
 		assert.Equal(t, 3, res.Records)
 		assert.Equal(t, 3, res.Reemited)
@@ -139,7 +168,7 @@ func TestReemitRepo(t *testing.T) {
 			},
 			missingDelete: "social.coves.community.post/p1",
 		}
-		res := reemitRepo(t.Context(), f, noBans{}, fakeMappings{}, "did:plc:c", logger)
+		res := reemitRepo(t.Context(), f, noBans{}, fakeMappings{}, noClear{}, "did:plc:c", logger)
 		require.Empty(t, res.Error)
 		assert.Equal(t, 1, res.Reemited, "the vanished record is skipped, the other re-emits")
 	})
@@ -151,14 +180,14 @@ func TestReemitRepo(t *testing.T) {
 			},
 			failPut: "social.coves.community.post/p1",
 		}
-		res := reemitRepo(t.Context(), f, noBans{}, fakeMappings{}, "did:plc:c", logger)
+		res := reemitRepo(t.Context(), f, noBans{}, fakeMappings{}, noClear{}, "did:plc:c", logger)
 		require.Contains(t, res.Error, "RECORD DROPPED")
 		assert.Equal(t, 0, res.Reemited)
 	})
 
 	t.Run("unknown repo reports the error", func(t *testing.T) {
 		f := &fakeReemitter{records: map[string][]repo.RecordEntry{}}
-		res := reemitRepo(t.Context(), f, noBans{}, fakeMappings{}, "did:plc:nope", logger)
+		res := reemitRepo(t.Context(), f, noBans{}, fakeMappings{}, noClear{}, "did:plc:nope", logger)
 		assert.NotEmpty(t, res.Error)
 	})
 }
@@ -211,7 +240,7 @@ func TestReemitRepoSkipsCommentsUnderStandingBan(t *testing.T) {
 			bannedCommunity + " " + author: {Subject: author, ExpiresAt: &future},
 			lapsedCommunity + " " + author: {Subject: author, ExpiresAt: &past},
 		}}
-		res := reemitRepo(t.Context(), f, bans, fakeMappings{}, author, slog.Default())
+		res := reemitRepo(t.Context(), f, bans, fakeMappings{}, noClear{}, author, slog.Default())
 		require.Empty(t, res.Error)
 		assert.Equal(t, 5, res.Records)
 		assert.Equal(t, 2, res.SkippedBanned, "both comments in the banned community are skipped")
@@ -229,7 +258,7 @@ func TestReemitRepoSkipsCommentsUnderStandingBan(t *testing.T) {
 		bans := &fakeBans{records: map[string]*materialize.BanRecord{
 			bannedCommunity + " " + author: {Subject: author},
 		}}
-		res := reemitRepo(t.Context(), f, bans, fakeMappings{}, author, slog.Default())
+		res := reemitRepo(t.Context(), f, bans, fakeMappings{}, noClear{}, author, slog.Default())
 		require.Empty(t, res.Error)
 		assert.Equal(t, 2, res.SkippedBanned)
 		assert.Equal(t, 3, res.Reemited)
@@ -238,7 +267,7 @@ func TestReemitRepoSkipsCommentsUnderStandingBan(t *testing.T) {
 	t.Run("a failed ban read aborts the repo without touching the comment", func(t *testing.T) {
 		f := &fakeReemitter{records: newRecords()}
 		bans := &fakeBans{failCommunity: openCommunity}
-		res := reemitRepo(t.Context(), f, bans, fakeMappings{}, author, slog.Default())
+		res := reemitRepo(t.Context(), f, bans, fakeMappings{}, noClear{}, author, slog.Default())
 		require.Contains(t, res.Error, "ban store unavailable")
 		for _, call := range f.calls {
 			assert.NotContains(t, call, "comment/open", "the comment whose ban could not be read is left alone")
@@ -270,7 +299,7 @@ func TestReemitRepoSkipsCommentsUnderStandingBan(t *testing.T) {
 				CommunityDID: bannedCommunity,
 			},
 		}}
-		res := reemitRepo(t.Context(), f, bans, mappings, author, slog.Default())
+		res := reemitRepo(t.Context(), f, bans, mappings, noClear{}, author, slog.Default())
 		require.Empty(t, res.Error)
 		assert.Equal(t, 1, res.SkippedBanned, "the stored community's standing ban skips the comment")
 		assert.Equal(t, 0, res.SkippedUnknownCommunity)
@@ -282,7 +311,7 @@ func TestReemitRepoSkipsCommentsUnderStandingBan(t *testing.T) {
 
 	t.Run("a comment whose community cannot be determined is skipped and counted", func(t *testing.T) {
 		f := &fakeReemitter{records: unhostedRecords()}
-		res := reemitRepo(t.Context(), f, noBans{}, fakeMappings{}, author, slog.Default())
+		res := reemitRepo(t.Context(), f, noBans{}, fakeMappings{}, noClear{}, author, slog.Default())
 		require.Empty(t, res.Error)
 		assert.Equal(t, 1, res.SkippedUnknownCommunity, "no stored community and an unreadable root leave the community unknown")
 		assert.Equal(t, 0, res.SkippedBanned)
@@ -295,7 +324,7 @@ func TestReemitRepoSkipsCommentsUnderStandingBan(t *testing.T) {
 	t.Run("a failed mapping read aborts the repo without touching the comment", func(t *testing.T) {
 		f := &fakeReemitter{records: unhostedRecords()}
 		mappings := fakeMappings{failATURI: unhostedCommentURI}
-		res := reemitRepo(t.Context(), f, noBans{}, mappings, author, slog.Default())
+		res := reemitRepo(t.Context(), f, noBans{}, mappings, noClear{}, author, slog.Default())
 		require.Contains(t, res.Error, "mapping store unavailable")
 		for _, call := range f.calls {
 			assert.NotContains(t, call, "comment/unhosted", "the comment whose mapping could not be read is left alone")
@@ -310,7 +339,7 @@ func TestReemitRepoSkipsCommentsUnderStandingBan(t *testing.T) {
 			},
 		}}
 		bans := &banPublishedAfterFirstRead{ban: &materialize.BanRecord{Subject: author}}
-		res := reemitRepo(t.Context(), f, bans, fakeMappings{}, author, slog.Default())
+		res := reemitRepo(t.Context(), f, bans, fakeMappings{}, noClear{}, author, slog.Default())
 		require.Empty(t, res.Error)
 		assert.Equal(t, 1, res.Reemited, "the comment checked before the ban re-emits")
 		assert.Equal(t, 1, res.SkippedBanned, "the comment checked after the ban is skipped")
@@ -378,7 +407,7 @@ func TestReemitRepoOrdersBothPostEras(t *testing.T) {
 		},
 	}}
 
-	res := reemitRepo(t.Context(), f, noBans{}, fakeMappings{}, did, slog.Default())
+	res := reemitRepo(t.Context(), f, noBans{}, fakeMappings{}, noClear{}, did, slog.Default())
 	require.Empty(t, res.Error)
 	require.Equal(t, 6, res.Reemited)
 
@@ -400,4 +429,111 @@ func TestReemitRepoOrdersBothPostEras(t *testing.T) {
 		"removal records strongRef a post and must follow all content")
 	assert.Less(t, postV2, acceptance)
 	assert.Less(t, postV2, removal)
+}
+
+// Re-emit clears a community's written_* whether or not its walk succeeded,
+// so the stats writer writes the current observation over whatever the
+// snapshot restored; a failed clear is reported.
+func TestReemitRepoClearsWrittenStats(t *testing.T) {
+	const did = "did:plc:community"
+	communityRecords := func() map[string][]repo.RecordEntry {
+		return map[string][]repo.RecordEntry{did: {
+			entry(materialize.CollectionCommunityBridgedStats, "self"),
+			entry("social.coves.community.post", "p1"),
+			entry("social.coves.community.profile", "self"),
+		}}
+	}
+	for _, tc := range []struct {
+		name      string
+		reemitter *fakeReemitter
+		clearErr  error
+		wantError string
+	}{
+		{name: "the walk completes",
+			reemitter: &fakeReemitter{records: communityRecords()}},
+		{name: "the profile is deleted and its re-create fails",
+			reemitter: &fakeReemitter{records: communityRecords(), failPut: "social.coves.community.profile/self"},
+			wantError: "RECORD DROPPED"},
+		{name: "the stats record's re-create fails",
+			reemitter: &fakeReemitter{records: communityRecords(), failPut: materialize.CollectionCommunityBridgedStats + "/self"},
+			wantError: "RECORD DROPPED"},
+		{name: "a delete fails",
+			reemitter: &fakeReemitter{records: communityRecords(), failDelete: "social.coves.community.post/p1"},
+			wantError: "delete unavailable"},
+		{name: "the listing fails",
+			reemitter: &fakeReemitter{records: communityRecords(), failList: true},
+			wantError: "repo listing unavailable"},
+		{name: "the clear fails",
+			reemitter: &fakeReemitter{records: communityRecords()},
+			clearErr:  fmt.Errorf("written stats clear unavailable"),
+			wantError: "written stats clear unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearer := &recordingClearer{err: tc.clearErr}
+			res := reemitRepo(t.Context(), tc.reemitter, noBans{}, fakeMappings{}, clearer, did, slog.Default())
+			assert.Equal(t, []string{did}, clearer.dids, "written_* are cleared for the repo's DID")
+			if tc.wantError == "" {
+				assert.Empty(t, res.Error)
+				return
+			}
+			assert.Contains(t, res.Error, tc.wantError)
+		})
+	}
+}
+
+// cancellingClearer records each cleared DID and whether its context carried
+// a deadline and was still live, then runs onClear.
+type cancellingClearer struct {
+	dids         []string
+	hadDeadline  []bool
+	liveContexts []bool
+	onClear      func()
+}
+
+func (c *cancellingClearer) ClearWritten(ctx context.Context, communityDID string) error {
+	c.dids = append(c.dids, communityDID)
+	_, hasDeadline := ctx.Deadline()
+	c.hadDeadline = append(c.hadDeadline, hasDeadline)
+	c.liveContexts = append(c.liveContexts, ctx.Err() == nil)
+	if c.onClear != nil {
+		c.onClear()
+	}
+	return nil
+}
+
+func TestHandleReemitStopsWhenTheRequestIsCancelled(t *testing.T) {
+	const first, second = "did:plc:first", "did:plc:second"
+	reemitter := &fakeReemitter{
+		dids: []string{first, second},
+		records: map[string][]repo.RecordEntry{
+			first:  {entry("social.coves.community.profile", "self")},
+			second: {entry("social.coves.community.profile", "self")},
+		},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// The request is cancelled while the first repo is finishing, before the
+	// second is reached.
+	clearer := &cancellingClearer{onClear: cancel}
+	admin := &Admin{repos: reemitter, bans: noBans{}, objects: fakeMappings{}, originStats: clearer, logger: slog.Default()}
+
+	req := httptest.NewRequest(http.MethodPost, "/admin/reemit", nil).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	admin.handleReemit(rec, req)
+
+	assert.Equal(t, []string{first}, clearer.dids, "a repo never reached has no written_* cleared")
+	assert.NotContains(t, reemitter.calls, "delete "+second+" social.coves.community.profile/self")
+	assert.Equal(t, []bool{true}, clearer.hadDeadline, "the cancellation-independent clear is bounded by a timeout")
+}
+
+func TestReemitRepoClearsWrittenStatsAfterCancellation(t *testing.T) {
+	const did = "did:plc:community"
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	clearer := &cancellingClearer{}
+	reemitRepo(ctx, &fakeReemitter{records: map[string][]repo.RecordEntry{did: {entry("social.coves.community.profile", "self")}}},
+		noBans{}, fakeMappings{}, clearer, did, slog.Default())
+	assert.Equal(t, []string{did}, clearer.dids)
+	assert.Equal(t, []bool{true}, clearer.liveContexts, "the repo in progress is cleared despite the cancelled request")
+	assert.Equal(t, []bool{true}, clearer.hadDeadline)
 }

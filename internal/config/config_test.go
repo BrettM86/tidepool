@@ -45,6 +45,9 @@ func clearConfigEnv(t *testing.T) {
 		"TRUSTED_PROXY_CIDRS", "MAX_MEDIA_DOWNLOAD_BYTES", "SYNC_MAX_SUBSCRIBERS_PER_IP",
 		"COVES_APPVIEW_URL", "COVES_INSTANCE_DID", "HOSTED_COMMUNITY_SUBSCRIBER_REFRESH_INTERVAL",
 		"PER_HOST_IDENTITY_MINTS_PER_HOUR", "FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL",
+		"COMMUNITY_STATS_INTERVAL", "COMMUNITY_STATS_BATCH", "COMMUNITY_STATS_MIN_DELTA",
+		"COMMUNITY_STATS_MIN_PERCENT", "COMMUNITY_STATS_MIN_AGE", "COMMUNITY_STATS_MAX_AGE",
+		"COMMUNITY_STATS_READ_INTERVAL",
 	} {
 		t.Setenv(name, "")
 	}
@@ -545,6 +548,69 @@ func TestLoad_FollowerSubscriptionKnobs(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantMints, cfg.PerHostIdentityMintsPerHour)
 			assert.Equal(t, tc.wantInterval, cfg.FollowerSubscriptionSweepInterval)
+		})
+	}
+}
+
+// communityStatsSettings is the seven COMMUNITY_STATS_* values as loaded.
+type communityStatsSettings struct {
+	interval, readInterval, minAge, maxAge time.Duration
+	batch, minDelta, minPercent            int
+}
+
+func TestLoad_CommunityStatsKnobs(t *testing.T) {
+	defaults := communityStatsSettings{
+		interval: 10 * time.Minute, readInterval: time.Hour, batch: 500, minDelta: 5, minPercent: 2,
+		minAge: 24 * time.Hour, maxAge: 168 * time.Hour,
+	}
+	for _, tc := range []struct {
+		name         string
+		env          map[string]string
+		want         communityStatsSettings
+		wantErrorVar string
+	}{
+		{name: "unset takes the defaults", env: map[string]string{}, want: defaults},
+		{name: "every override honored", env: map[string]string{
+			"COMMUNITY_STATS_INTERVAL": "90s", "COMMUNITY_STATS_BATCH": "25",
+			"COMMUNITY_STATS_MIN_DELTA": "8", "COMMUNITY_STATS_MIN_PERCENT": "3",
+			"COMMUNITY_STATS_MIN_AGE": "6h", "COMMUNITY_STATS_MAX_AGE": "72h",
+			"COMMUNITY_STATS_READ_INTERVAL": "45m",
+		}, want: communityStatsSettings{
+			interval: 90 * time.Second, readInterval: 45 * time.Minute, batch: 25, minDelta: 8, minPercent: 3,
+			minAge: 6 * time.Hour, maxAge: 72 * time.Hour,
+		}},
+		{name: "zero interval", env: map[string]string{"COMMUNITY_STATS_INTERVAL": "0s"}, wantErrorVar: "COMMUNITY_STATS_INTERVAL"},
+		{name: "negative interval", env: map[string]string{"COMMUNITY_STATS_INTERVAL": "-1m"}, wantErrorVar: "COMMUNITY_STATS_INTERVAL"},
+		{name: "zero read interval", env: map[string]string{"COMMUNITY_STATS_READ_INTERVAL": "0s"}, wantErrorVar: "COMMUNITY_STATS_READ_INTERVAL"},
+		{name: "negative read interval", env: map[string]string{"COMMUNITY_STATS_READ_INTERVAL": "-1h"}, wantErrorVar: "COMMUNITY_STATS_READ_INTERVAL"},
+		{name: "zero batch", env: map[string]string{"COMMUNITY_STATS_BATCH": "0"}, wantErrorVar: "COMMUNITY_STATS_BATCH"},
+		{name: "negative batch", env: map[string]string{"COMMUNITY_STATS_BATCH": "-5"}, wantErrorVar: "COMMUNITY_STATS_BATCH"},
+		{name: "zero min delta", env: map[string]string{"COMMUNITY_STATS_MIN_DELTA": "0"}, wantErrorVar: "COMMUNITY_STATS_MIN_DELTA"},
+		{name: "negative min delta", env: map[string]string{"COMMUNITY_STATS_MIN_DELTA": "-1"}, wantErrorVar: "COMMUNITY_STATS_MIN_DELTA"},
+		{name: "zero min percent", env: map[string]string{"COMMUNITY_STATS_MIN_PERCENT": "0"}, wantErrorVar: "COMMUNITY_STATS_MIN_PERCENT"},
+		{name: "negative min percent", env: map[string]string{"COMMUNITY_STATS_MIN_PERCENT": "-2"}, wantErrorVar: "COMMUNITY_STATS_MIN_PERCENT"},
+		{name: "zero min age", env: map[string]string{"COMMUNITY_STATS_MIN_AGE": "0s"}, wantErrorVar: "COMMUNITY_STATS_MIN_AGE"},
+		{name: "negative min age", env: map[string]string{"COMMUNITY_STATS_MIN_AGE": "-24h"}, wantErrorVar: "COMMUNITY_STATS_MIN_AGE"},
+		{name: "zero max age", env: map[string]string{"COMMUNITY_STATS_MAX_AGE": "0s"}, wantErrorVar: "COMMUNITY_STATS_MAX_AGE"},
+		{name: "negative max age", env: map[string]string{"COMMUNITY_STATS_MAX_AGE": "-168h"}, wantErrorVar: "COMMUNITY_STATS_MAX_AGE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearConfigEnv(t)
+			for name, value := range tc.env {
+				t.Setenv(name, value)
+			}
+			cfg, err := Load(discardLogger())
+			if tc.wantErrorVar != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErrorVar)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, communityStatsSettings{
+				interval: cfg.CommunityStatsInterval, readInterval: cfg.CommunityStatsReadInterval, batch: cfg.CommunityStatsBatch,
+				minDelta: cfg.CommunityStatsMinDelta, minPercent: cfg.CommunityStatsMinPercent,
+				minAge: cfg.CommunityStatsMinAge, maxAge: cfg.CommunityStatsMaxAge,
+			})
 		})
 	}
 }

@@ -42,6 +42,13 @@ type APObjectMappingReader interface {
 	GetByATURI(ctx context.Context, atURI string) (*store.APObjectMapping, error)
 }
 
+// OriginStatsWrittenClearer clears what a community's stats record last
+// wrote (its written_* columns), so the stats writer writes the current
+// observation again.
+type OriginStatsWrittenClearer interface {
+	ClearWritten(ctx context.Context, communityDID string) error
+}
+
 // reemitCollectionRank orders a repo's records so downstream indexers see
 // identity-bearing records before the content that references them: an
 // AppView consuming the re-emitted stream needs a community's profile
@@ -90,6 +97,10 @@ type ReemitResult struct {
 	Error                   string `json:"error,omitempty"`
 }
 
+// reemitClearWrittenTimeout bounds the written_* clear re-emit runs after the
+// request's cancellation.
+const reemitClearWrittenTimeout = 10 * time.Second
+
 // reemitRepo re-emits every record of one DID onto the firehose as a
 // delete commit followed by a create commit with the identical value.
 //
@@ -115,8 +126,27 @@ type ReemitResult struct {
 // community cannot be determined is skipped too, counted in
 // SkippedUnknownCommunity: no ban can be ruled out for it. A failed mapping or
 // ban read aborts the repo rather than guess either way.
-func reemitRepo(ctx context.Context, repos RepoReemitter, bans StandingBanReader, mappings APObjectMappingReader, did string, logger *slog.Logger) ReemitResult {
-	res := ReemitResult{DID: did}
+//
+// On every exit the DID's written stats are cleared (a no-op for a repo that
+// is not a community's), whether or not the walk finished: the stats writer
+// then writes the current observation over whatever the snapshot restored or
+// dropped. A failed clear is logged and reported in the result's Error.
+func reemitRepo(ctx context.Context, repos RepoReemitter, bans StandingBanReader, mappings APObjectMappingReader, stats OriginStatsWrittenClearer, did string, logger *slog.Logger) (res ReemitResult) {
+	res = ReemitResult{DID: did}
+	defer func() {
+		// Without the request's cancellation, so a cancelled walk still
+		// resets, but bounded so a stuck UPDATE cannot hold shutdown.
+		clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reemitClearWrittenTimeout)
+		defer cancel()
+		if err := stats.ClearWritten(clearCtx, did); err != nil {
+			logger.Error("reemit: clear written community stats failed", "did", did, "error", err)
+			clearError := fmt.Sprintf("clear written stats: %v", err)
+			if res.Error != "" {
+				clearError = res.Error + "; " + clearError
+			}
+			res.Error = clearError
+		}
+	}()
 	entries, err := repos.ListRecords(ctx, did)
 	if err != nil {
 		res.Error = err.Error()
@@ -238,7 +268,7 @@ func (h heldRecord) GetRecord(ctx context.Context, did, collection, rkey string)
 // per-repo results; a body-level "failed" count > 0 means at least one repo
 // aborted early and the response details why.
 func (a *Admin) handleReemit(w http.ResponseWriter, r *http.Request) {
-	if a.repos == nil || a.bans == nil || a.objects == nil {
+	if a.repos == nil || a.bans == nil || a.objects == nil || a.originStats == nil {
 		http.Error(w, "re-emit not configured", http.StatusNotImplemented)
 		return
 	}
@@ -269,7 +299,12 @@ func (a *Admin) handleReemit(w http.ResponseWriter, r *http.Request) {
 	results := make([]ReemitResult, 0, len(dids))
 	failed := 0
 	for _, did := range dids {
-		res := reemitRepo(ctx, a.repos, a.bans, a.objects, did, a.logger)
+		// A cancelled request stops here: a repo never reached is neither
+		// walked nor has its written_* cleared.
+		if ctx.Err() != nil {
+			break
+		}
+		res := reemitRepo(ctx, a.repos, a.bans, a.objects, a.originStats, did, a.logger)
 		if res.Error != "" {
 			failed++
 		}

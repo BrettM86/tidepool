@@ -291,6 +291,13 @@ services:
       # the Follow) is retried by the follower subscription sweep; a few
       # seconds keeps that retry inside a scenario's wait.
       FOLLOWER_SUBSCRIPTION_SWEEP_INTERVAL: 5s
+      # The community stats writer's pass interval: a few seconds keeps a
+      # bridgedStats write inside a scenario's wait.
+      COMMUNITY_STATS_INTERVAL: 2s
+      # The single-community read's pass interval: each community is still
+      # read at most once a day, so a short interval only makes the first
+      # read of a newly bridged community land inside a scenario's wait.
+      COMMUNITY_STATS_READ_INTERVAL: 2s
       LOG_LEVEL: debug
     volumes:
       - handle-tls-ca:/handle-tls-ca:ro

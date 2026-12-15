@@ -192,6 +192,44 @@ and runs under the [HTTPS bridge profile](E2E.md#https-bridge-profile).
   Mbin does not federate local downvotes, so the lane exercises outbound
   `Dislike` only (a native downvote delivered to Mbin).
 
+### Community origin counts
+
+Each follow-list sweep stores the counts the community listing reports for
+every bridged Group (table `community_origin_stats`, migration 117). Lemmy 1.0
+(`/api/v4/community/list`) gives `community.subscribers`, `posts`, `comments`
+and `users_active_month`; Lemmy 0.19 (`/api/v3/community/list`) gives
+`counts.subscribers`, `posts`, `comments` and `users_active_month` (not
+`subscribers_local`); PieFed and PyLova (`/api/alpha/community/list`) give
+`counts.total_subscriptions_count`, `post_count`, `post_reply_count` and
+`active_monthly`; Mbin (`/api/magazines`) gives `subscriptionsCount`,
+`entryCount` and `entryCommentCount`, and no active users. A malformed,
+negative, non-integer or above-100,000,000 count is absent, and a community
+with no usable subscriber count gets no observation.
+
+A bridged community no listing observed in the last 24 hours (one named on
+its own on a host with no `instances` entry, a Lemmy 0.19 community the
+listing cannot reach, or one the listing stopped returning) gets a daily
+single-community read instead, over the API the host's software serves,
+with the same count rules:
+
+| Software | Request | Counts | Actor id |
+|---|---|---|---|
+| Lemmy 0.19 | `GET /api/v3/community?name={name}` | `community_view.counts.subscribers`, `posts`, `comments`, `users_active_month` | `community_view.community.actor_id` |
+| Lemmy 1.0 | `GET /api/v4/community?name={name}` | `community_view.community.subscribers`, `posts`, `comments`, `users_active_month` (inline) | `community_view.community.ap_id` |
+| PieFed, PyLova | `GET /api/alpha/community?name={name}` | `community_view.counts.total_subscriptions_count`, `post_count`, `post_reply_count`, `active_monthly` | `community_view.community.actor_id`, lowercased |
+| Mbin | `GET /api/magazine/name/{name}` | `subscriptionsCount`, `entryCount`, `entryCommentCount`; no active users | `apProfileId`, else `{scheme}://{host}/m/{name}` |
+
+`{name}` is the last path segment of the stored actor id. The answer is kept
+only when its actor id is the stored one (host compared ignoring case; scheme,
+port and path exactly); another community's answer is a failure. Software with
+no single-community read is not asked. A read that reached the host and got no
+usable answer (an error status, a malformed body, another community's
+identity, no usable subscriber count, unsupported software) is stored as an
+attempt in `community_origin_stats.read_attempted_at` (migration 119), and the
+community is retried the next day, across restarts; a successful read clears
+the attempt. A host-gate refusal is not an attempt: the community stays owed
+and the rest of the pass skips that host, as it does after a 429.
+
 ### Development http bridge and https peers
 
 The instance lister reads every host over `BRIDGE_SCHEME`, whatever its

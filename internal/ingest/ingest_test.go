@@ -407,6 +407,9 @@ func newHarnessWithRepoOptions(t *testing.T, repoOptions []repo.Option, options 
 	// Community id walks (migration 071): a walk left by one test would make
 	// the next test's host of the same name resume or skip it.
 	testutil.TruncateIfExists(t, database, "instance_id_walks", "instance_id_walk_communities")
+	// Community origin stats (migration 117) have no foreign key, so nothing
+	// cascades into them.
+	testutil.TruncateIfExists(t, database, "community_origin_stats")
 
 	custodian, err := identity.NewCustodian(testKEK)
 	require.NoError(t, err)

@@ -3,7 +3,6 @@ package ingest
 import (
 	"context"
 	"encoding/json"
-	stderrors "errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +15,7 @@ import (
 
 	"tidepool/internal/ap"
 	"tidepool/internal/errors"
+	"tidepool/internal/store"
 )
 
 const (
@@ -49,6 +49,8 @@ const (
 	maxFoundTitleBytes = 1024
 	// maxLemmyErrorCodeBytes bounds the Lemmy error code an error carries.
 	maxLemmyErrorCodeBytes = 64
+	// maxOriginCount is the lexicon maximum of a community count.
+	maxOriginCount = 100_000_000
 )
 
 // ListingPosition is where a read of one host's community list starts.
@@ -69,7 +71,8 @@ var firstListingPosition = ListingPosition{Sort: listingSortOld, Page: 1}
 
 // CommunityListing is the result of one read. A non-nil Err means the read
 // failed; a read stopped by the page cap has not failed. NSFW holds true for
-// each actor id whose community.nsfw is set.
+// each actor id whose community.nsfw is set. Counts holds the origin counts
+// of each kept actor id with a usable subscriber count.
 type CommunityListing struct {
 	ActorIDs []string
 	NSFW     map[string]bool
@@ -82,6 +85,7 @@ type CommunityListing struct {
 	// between the two ends, set only with ReachedLimit.
 	GapStartID int64
 	GapEndID   int64
+	Counts     map[string]store.OriginCounts
 }
 
 // FoundCommunity is a community a by-id walk kept.
@@ -316,6 +320,12 @@ const (
 // Lemmy version is logged at Info; an empty one is not.
 func (l *LemmyLister) hostAPI(ctx context.Context, host string) listingAPI {
 	name, version := l.software.SoftwareVersion(ctx, l.scheme, host)
+	return l.softwareAPI(host, name, version)
+}
+
+// softwareAPI is hostAPI's choice for a host reporting software name and
+// version.
+func (l *LemmyLister) softwareAPI(host, name, version string) listingAPI {
 	switch {
 	case name == "piefed":
 		return apiPiefedAlpha
@@ -479,8 +489,16 @@ func lemmyErrorCode(body []byte) string {
 	return refusal.Error
 }
 
-// statusError describes a non-200 answer, with Lemmy's error code when the body
-// has one.
+// hostStatusError is a host's non-200 answer to a lister request.
+type hostStatusError struct {
+	Status      int
+	description string
+}
+
+func (e *hostStatusError) Error() string { return e.description }
+
+// statusError describes a non-200 answer as a *hostStatusError, with Lemmy's
+// error code when the body has one.
 func statusError(status int, body []byte) error {
 	description := fmt.Sprintf("unexpected status %d", status)
 	if status == http.StatusTooManyRequests {
@@ -489,10 +507,12 @@ func statusError(status int, body []byte) error {
 	if code := lemmyErrorCode(body); code != "" {
 		description += fmt.Sprintf(": %q", truncateUTF8(code, maxLemmyErrorCodeBytes))
 	}
-	return stderrors.New(description)
+	return &hostStatusError{Status: status, description: description}
 }
 
-// lemmyCommunityView is the part of a listed community the walk reads.
+// lemmyCommunityView is the part of a listed community the walk reads. counts
+// is set by each API's page reader, nil when the item has no usable
+// subscriber count.
 type lemmyCommunityView struct {
 	Community struct {
 		ID        int64     `json:"id"`
@@ -500,6 +520,54 @@ type lemmyCommunityView struct {
 		Published time.Time `json:"published"`
 		NSFW      bool      `json:"nsfw"`
 	} `json:"community"`
+	counts *store.OriginCounts
+}
+
+// lemmyListedCounts is a Lemmy list item's counts object, as /api/v3 carries
+// it under counts and /api/v4 inside community. Each count is kept raw so a
+// malformed one never fails a page (see originCounts).
+type lemmyListedCounts struct {
+	Subscribers      json.RawMessage `json:"subscribers"`
+	Posts            json.RawMessage `json:"posts"`
+	Comments         json.RawMessage `json:"comments"`
+	ActiveUsersMonth json.RawMessage `json:"users_active_month"`
+}
+
+func (c lemmyListedCounts) originCounts() *store.OriginCounts {
+	return originCounts(c.Subscribers, c.Posts, c.Comments, c.ActiveUsersMonth)
+}
+
+// decodeListedCounts unmarshals a list item's raw counts member into counts.
+// A member that is not an object is remote input that carries no counts, so it
+// gives false rather than failing the page.
+func decodeListedCounts(raw json.RawMessage, counts any) bool {
+	return len(raw) > 0 && json.Unmarshal(raw, counts) == nil
+}
+
+// originCounts reads one listed community's raw counts with listedCount. It is
+// nil when subscribers is not usable; any other count that is not is nil.
+func originCounts(subscribers, posts, comments, activeUsersMonth json.RawMessage) *store.OriginCounts {
+	subscriberCount := listedCount(subscribers)
+	if subscriberCount == nil {
+		return nil
+	}
+	return &store.OriginCounts{
+		Subscribers:      *subscriberCount,
+		Posts:            listedCount(posts),
+		Comments:         listedCount(comments),
+		ActiveUsersMonth: listedCount(activeUsersMonth),
+	}
+}
+
+// listedCount is a raw JSON count when it is an integer literal from 0 to
+// maxOriginCount, else nil: missing, null, a string, a fraction, a bool or an
+// object is remote input that is not a count.
+func listedCount(raw json.RawMessage) *int64 {
+	count, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil || count < 0 || count > maxOriginCount {
+		return nil
+	}
+	return &count
 }
 
 // readPage fetches one page. The body is remote input, so it is bounded, and a
@@ -518,12 +586,27 @@ func (l *LemmyLister) readPage(ctx context.Context, host string, position Listin
 		return nil, err
 	}
 	var document struct {
-		Communities []lemmyCommunityView `json:"communities"`
+		Communities []struct {
+			lemmyCommunityView
+			// Counts is decoded per item so one malformed member never fails the page.
+			Counts json.RawMessage `json:"counts"`
+		} `json:"communities"`
 	}
 	if err := json.Unmarshal(body, &document); err != nil {
 		return nil, fmt.Errorf("decode body: %w", err)
 	}
-	page, err := checkCommunityPage(document.Communities)
+	var views []lemmyCommunityView
+	if document.Communities != nil {
+		views = make([]lemmyCommunityView, len(document.Communities))
+		for index, item := range document.Communities {
+			views[index] = item.lemmyCommunityView
+			var counts lemmyListedCounts
+			if decodeListedCounts(item.Counts, &counts) {
+				views[index].counts = counts.originCounts()
+			}
+		}
+	}
+	page, err := checkCommunityPage(views)
 	if err != nil {
 		return nil, err
 	}
@@ -596,7 +679,7 @@ func (l *LemmyLister) fetch(ctx context.Context, host, path string, query url.Va
 }
 
 // keepHostCommunities adds the page's actor ids that belong to host, with their
-// NSFW flags, to listing, and logs the rest.
+// NSFW flags and counts, to listing, and logs the rest.
 func (l *LemmyLister) keepHostCommunities(host string, page []lemmyCommunityView, listing *CommunityListing) {
 	for _, view := range page {
 		if !l.onHost(host, view.Community.ActorID, "community listing dropped a result from another host") {
@@ -608,6 +691,12 @@ func (l *LemmyLister) keepHostCommunities(host string, page []lemmyCommunityView
 				listing.NSFW = make(map[string]bool)
 			}
 			listing.NSFW[view.Community.ActorID] = true
+		}
+		if view.counts != nil {
+			if listing.Counts == nil {
+				listing.Counts = make(map[string]store.OriginCounts)
+			}
+			listing.Counts[view.Community.ActorID] = *view.counts
 		}
 	}
 }

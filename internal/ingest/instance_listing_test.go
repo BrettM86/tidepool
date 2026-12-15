@@ -82,9 +82,10 @@ func newFixtureListerWith(t *testing.T, fixture *lemmyFixture, options LemmyList
 	return newListerOverClient(t, client, options)
 }
 
-// newListerOverClient builds a real lister over client with the scheme https,
-// the listing user agent and a JSON logger, so a test can read the log lines'
-// level and attributes. An unset Limiter or IDWalkWait never waits.
+// newListerOverClient builds a real lister over client with the listing user
+// agent and a JSON logger, so a test can read the log lines' level and
+// attributes. The scheme is https unless options sets one. An unset Limiter or
+// IDWalkWait never waits.
 func newListerOverClient(t *testing.T, client *http.Client, options LemmyListerOptions) (*LemmyLister, *syncBuffer) {
 	t.Helper()
 	logs := &syncBuffer{}
@@ -95,7 +96,9 @@ func newListerOverClient(t *testing.T, client *http.Client, options LemmyListerO
 	if options.IDWalkWait == nil {
 		options.IDWalkWait = noWait
 	}
-	options.Scheme = "https"
+	if options.Scheme == "" {
+		options.Scheme = "https"
+	}
 	options.UserAgent = listingUserAgent
 	options.Logger = slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	lister, err := NewLemmyLister(options)

@@ -44,6 +44,8 @@ const (
 	inlineImageCommentLanesNA = "The inline-image comment e2e runs on the Lemmy 0.19.20 lane only (PRD_INLINE_IMAGES task 03 definition of done: make e2e); comment image placement and the removal withhold of a comment's image are peer-independent and owned by the internal/materialize integration tests (comment_images*_test.go)"
 	// The inline-image carry-forward e2e runs on the lemmy019 lane only.
 	inlineCarryForwardLanesNA = "The inline-image carry-forward e2e runs on the Lemmy 0.19.20 lane only (PRD_INLINE_IMAGES task 04 definition of done: make e2e); it deletes the image through Lemmy 0.19's pictrs delete token, and carry-forward and the drop to a link on removal at origin are peer-independent and owned by the internal/materialize integration tests (inline_carry_forward_test.go)"
+	// The single-community read e2e runs on the lemmy019 lane only.
+	singleCommunityReadLemmy019NA = "The single-community read e2e runs on the Lemmy 0.19.20 lane only (docs/PRD_COMMUNITY_STATS.md Tests, Tidepool e2e \"a community reachable only by the single-community read gets a record\", which is not per peer; PRD_COMMUNITY_STATS task 02 definition of done: make e2e); per-API parsing and the identity check are owned by the pinned single-community fixtures of each peer (internal/ingest/community_read_test.go, internal/ap/testdata/*/MANIFEST.md)"
 )
 
 // coverage is the reviewed scenario × peer table, keyed by top-level test name
@@ -106,6 +108,9 @@ var coverage = map[string]map[string]coverageCell{
 	"TestLabels_InstanceRemovalWithholdsTheBridgedImageUntilTheRestore":           {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": coverageCell{na: mbinUserPostsNA}},
 	"TestFollowList_HostSwitchParksDeliveriesWithoutRestart":                      {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": run},
 	"TestFollowList_InstanceEntryFollowsEveryLocalCommunity":                      {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": run},
+	"TestCommunityOriginStats_ListingObservationMatchesThePeer":                   {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": run},
+	"TestCommunityStats_WriterLifecycle":                                          {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": run},
+	"TestCommunityStats_SingleCommunityReadObservesAnUnlistedCommunity":           {"lemmy019": run, "lemmy10": coverageCell{na: singleCommunityReadLemmy019NA}, "piefed": coverageCell{na: singleCommunityReadLemmy019NA}, "pylova": coverageCell{na: singleCommunityReadLemmy019NA}, "mbin": coverageCell{na: singleCommunityReadLemmy019NA}},
 	"TestFollowList_SkipNSFWLeavesNSFWCommunitiesOut":                             {"lemmy019": run, "lemmy10": coverageCell{na: skipNSFWLemmy019NA}, "piefed": coverageCell{na: skipNSFWLemmy019NA}, "pylova": coverageCell{na: skipNSFWLemmy019NA}, "mbin": coverageCell{na: skipNSFWLemmy019NA}},
 	"TestFollowList_SkipNSFWUnfollowsACommunitySwitchedToNSFW":                    {"lemmy019": run, "lemmy10": coverageCell{na: skipNSFWLemmy019NA}, "piefed": coverageCell{na: skipNSFWLemmy019NA}, "pylova": coverageCell{na: skipNSFWLemmy019NA}, "mbin": coverageCell{na: skipNSFWLemmy019NA}},
 	"TestPostWalk_FindsCommunitiesOfLocalPosts":                                   {"lemmy019": run, "lemmy10": run, "piefed": run, "pylova": run, "mbin": run},

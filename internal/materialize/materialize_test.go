@@ -322,6 +322,7 @@ func newHarnessWithClientMediaCap(t *testing.T, repoOptions []repo.Option, clien
 		ServiceDID:       testServiceDID,
 		StrictValidation: true, // tests always validate against the vendored lexicons
 		Instances:        store.NewInstances(database),
+		OriginStats:      store.NewCommunityOriginStats(database),
 		// Same rewrite as the AP client: nodeinfo discovery for any host
 		// lands on the fixture server, never the network.
 		NodeInfoClient: &http.Client{Transport: rewriteTransport{target: fixtures.Listener.Addr().String()}},

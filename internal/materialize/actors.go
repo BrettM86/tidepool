@@ -181,6 +181,9 @@ func (m *Materializer) ensureKnownActorDoc(ctx context.Context, stored *store.Br
 		if _, err := m.scrubListedRecords(ctx, mappings); err != nil {
 			return nil, nil, err
 		}
+		if err := m.scrubCommunityStats(ctx, stored); err != nil {
+			return nil, nil, err
+		}
 		if err := m.scrubActorVotes(ctx, stored.APActorID); err != nil {
 			return nil, nil, err
 		}
@@ -226,7 +229,7 @@ func (m *Materializer) ensureKnownActorDoc(ctx context.Context, stored *store.Br
 			if err := m.actors.MarkProfileSynced(ctx, stored.APActorID, time.Time{}, ""); err != nil {
 				return nil, nil, fmt.Errorf("materialize: mark opt-out of %s unfinished: %w", stored.APActorID, err)
 			}
-			if _, err := m.scrubActorRecords(ctx, stored.DID); err != nil {
+			if _, err := m.scrubActorRecords(ctx, stored); err != nil {
 				return nil, nil, err
 			}
 			if err := m.scrubActorVotes(ctx, stored.APActorID); err != nil {
@@ -239,7 +242,7 @@ func (m *Materializer) ensureKnownActorDoc(ctx context.Context, stored *store.Br
 			// Again after the flip: a vote may have become a record
 			// meanwhile, and a direct Create that read the old state commits
 			// before the flip (which takes the account lock it holds).
-			if _, err := m.scrubActorRecords(ctx, stored.DID); err != nil {
+			if _, err := m.scrubActorRecords(ctx, stored); err != nil {
 				return nil, nil, err
 			}
 			if err := m.scrubActorVotes(ctx, stored.APActorID); err != nil {

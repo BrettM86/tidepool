@@ -532,6 +532,8 @@ type FollowReconcilerOptions struct {
 	IDWalks store.InstanceIDWalks
 	// IDReader reads a host's community ids by id.
 	IDReader CommunityIDReader
+	// OriginStats stores the origin counts each sweep's listings report.
+	OriginStats store.CommunityOriginStats
 	// Now defaults to time.Now.
 	Now func() time.Time
 }
@@ -560,7 +562,9 @@ type FollowReconciler struct {
 	budget    *identity.PLCWriteBudget
 	idWalks   store.InstanceIDWalks
 	idReader  CommunityIDReader
-	now       func() time.Time
+	// originStats stores the counts of each sweep's listings.
+	originStats store.CommunityOriginStats
+	now         func() time.Time
 	// swapMu makes each parse-and-swap one step, so a sweep holding an older
 	// parse cannot overwrite the sets from a newer one. It is held only for the
 	// file read and the swap, and is separate from mu so that a swap does not
@@ -631,6 +635,9 @@ func NewFollowReconciler(opts FollowReconcilerOptions) (*FollowReconciler, error
 	if opts.IDReader == nil {
 		return nil, errors.NewValidationError("id_reader", "must not be nil")
 	}
+	if opts.OriginStats == nil {
+		return nil, errors.NewValidationError("origin_stats", "must not be nil")
+	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -644,24 +651,25 @@ func NewFollowReconciler(opts FollowReconcilerOptions) (*FollowReconciler, error
 		now = time.Now
 	}
 	return &FollowReconciler{
-		admin:      opts.Admin,
-		path:       opts.Path,
-		interval:   interval,
-		logger:     logger,
-		parse:      ParseFollowList,
-		switches:   opts.Switches,
-		hostRates:  opts.HostRates,
-		backfill:   opts.Backfill,
-		lister:     opts.Lister,
-		posts:      opts.Posts,
-		budget:     opts.Budget,
-		idWalks:    opts.IDWalks,
-		idReader:   opts.IDReader,
-		now:        now,
-		positions:  make(map[string]ListingPosition),
-		skips:      make(map[string]time.Time),
-		postMarks:  make(map[string]PostMark),
-		discovered: make(map[string]discoveredCommunity),
+		admin:       opts.Admin,
+		path:        opts.Path,
+		interval:    interval,
+		logger:      logger,
+		parse:       ParseFollowList,
+		switches:    opts.Switches,
+		hostRates:   opts.HostRates,
+		backfill:    opts.Backfill,
+		lister:      opts.Lister,
+		posts:       opts.Posts,
+		budget:      opts.Budget,
+		idWalks:     opts.IDWalks,
+		idReader:    opts.IDReader,
+		originStats: opts.OriginStats,
+		now:         now,
+		positions:   make(map[string]ListingPosition),
+		skips:       make(map[string]time.Time),
+		postMarks:   make(map[string]PostMark),
+		discovered:  make(map[string]discoveredCommunity),
 	}, nil
 }
 
@@ -817,6 +825,7 @@ func (r *FollowReconciler) Sweep(ctx context.Context) (SweepResult, error) {
 	if err != nil {
 		return result, err
 	}
+	r.storeOriginCounts(ctx, listings)
 	if err := r.walkPosts(ctx, list.Instances); err != nil {
 		return result, err
 	}
@@ -971,6 +980,23 @@ func removedCommunity(err error) (groupIRI string, removed bool) {
 		return refusal.groupIRI, true
 	}
 	return "", false
+}
+
+// storeOriginCounts stores the counts of every listing, failed reads included
+// for the pages they kept, as observed now. A store failure is logged and does
+// not fail the sweep: the counts are read again next sweep.
+func (r *FollowReconciler) storeOriginCounts(ctx context.Context, listings map[string]CommunityListing) {
+	counts := map[string]store.OriginCounts{}
+	for _, listing := range listings {
+		maps.Copy(counts, listing.Counts)
+	}
+	if len(counts) == 0 {
+		return
+	}
+	if err := r.originStats.UpsertObservations(ctx, r.now(), counts); err != nil {
+		r.logger.Warn("follow reconciler: community origin stats upsert failed",
+			"communities", len(counts), "error", err)
+	}
 }
 
 // listInstances reads each host from its position. It returns an error only when

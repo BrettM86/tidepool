@@ -1,0 +1,76 @@
+{
+  "community_view": {
+    "community": {
+      "id": 2,
+      "name": "statsread",
+      "title": "Stats read",
+      "removed": false,
+      "published": "2026-12-15T08:03:49.695442Z",
+      "deleted": false,
+      "nsfw": false,
+      "actor_id": "http://lemmy/c/statsread",
+      "local": true,
+      "hidden": false,
+      "posting_restricted_to_mods": false,
+      "instance_id": 1,
+      "visibility": "Public"
+    },
+    "subscribed": "NotSubscribed",
+    "blocked": false,
+    "counts": {
+      "community_id": 2,
+      "subscribers": 2,
+      "posts": 3,
+      "comments": 4,
+      "published": "2026-12-15T08:03:49.695442Z",
+      "users_active_day": 0,
+      "users_active_week": 0,
+      "users_active_month": 0,
+      "users_active_half_year": 0,
+      "subscribers_local": 1
+    },
+    "banned_from_community": false
+  },
+  "site": {
+    "id": 1,
+    "name": "tidepool-e2e",
+    "published": "2026-12-15T08:03:18.626361Z",
+    "updated": "2026-12-15T08:03:49.599638Z",
+    "actor_id": "http://lemmy/",
+    "last_refreshed_at": "2026-12-15T08:03:18.625557Z",
+    "inbox_url": "http://lemmy/inbox",
+    "public_key": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuHGEDaHLGwl3Lz9WWDAw\nrLqLN4scNEIKHkxY/nReVCWJkjCNM61PD7GkkM3L0qHuPUotKkggNMV2J2iWzQPg\nCvElo8Ck8td9JK0sJGte8FM2qOi593Qeawem5Lu6IdyBB+BbkJq8iNh+T6XzrL4X\nm3oSvL2X7FUbRmeTKFr1LgInE0RY44uzKaUv8mVD3KdEoHX+u33/Kwh9X4XOw3e/\n/zKJDRqlzn1PSf5TH6GygLVZCmKXXbmIhr5RgQxRvcu5FRbnt5tM27sQy+ukplJj\n+rAAcQ+9WQlmtu6SaGKkhhbNaO8rFiTlVr2NQkgGKWY6y+DfFLdft7xT1n4J512/\nlQIDAQAB\n-----END PUBLIC KEY-----\n",
+    "instance_id": 1
+  },
+  "moderators": [
+    {
+      "community": {
+        "id": 2,
+        "name": "statsread",
+        "title": "Stats read",
+        "removed": false,
+        "published": "2026-12-15T08:03:49.695442Z",
+        "deleted": false,
+        "nsfw": false,
+        "actor_id": "http://lemmy/c/statsread",
+        "local": true,
+        "hidden": false,
+        "posting_restricted_to_mods": false,
+        "instance_id": 1,
+        "visibility": "Public"
+      },
+      "moderator": {
+        "id": 2,
+        "name": "admin",
+        "banned": false,
+        "published": "2026-12-15T08:03:18.397303Z",
+        "actor_id": "http://lemmy/u/admin",
+        "local": true,
+        "deleted": false,
+        "bot_account": false,
+        "instance_id": 1
+      }
+    }
+  ],
+  "discussion_languages": []
+}

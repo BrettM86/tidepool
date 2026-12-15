@@ -379,6 +379,41 @@ Every `bridgedStats` write goes through the same lexicon validation and
 mapping bookkeeping as any other record commit. A Lemmy edit that rebuilds a
 record keeps its existing `bridgedStats`.
 
+## Community origin counts (`bridgedStats` record)
+
+Each bridged community's repo holds one
+`social.coves.community.bridgedStats/self` record: the subscribers, and
+where the home instance reports them the posts, comments and monthly active
+users, that its home instance reports for it. `asOf` is when Tidepool read the
+counts. Two readings feed `community_origin_stats`: the follow-list sweep
+stores the counts each community listing reports, and a daily
+single-community read covers every community no listing has observed in the
+last 24 hours (a pass every `COMMUNITY_STATS_READ_INTERVAL`, default 1h,
+reads each such community once from its home instance). The community stats
+writer commits the stored reading.
+
+- Write rule. Every `COMMUNITY_STATS_INTERVAL` the writer takes up to
+  `COMMUNITY_STATS_BATCH` communities with consent `ok` and a live profile,
+  never-written first, then the oldest writes, and commits the record when
+  no record was written yet; or the last write is at least
+  `COMMUNITY_STATS_MIN_AGE` (24h) old and the subscriber count moved by at
+  least `COMMUNITY_STATS_MIN_DELTA` (5) and `COMMUNITY_STATS_MIN_PERCENT` (2%)
+  of the written count; or the last write is at least
+  `COMMUNITY_STATS_MAX_AGE` (7 days) old and any count differs. An unchanged
+  record is never rewritten, and nothing expires one.
+- Consent. The commit takes the community's account lock and re-checks
+  consent and the profile before it lands; a community that opted out in the
+  meantime gets no record.
+- Scrub. Every community scrub (`#nobridge`, suppression, `Delete(Actor)`)
+  deletes the record after the profile and before the consent state changes;
+  a failed delete leaves the scrub to be retried. The writer writes a new
+  record only once consent is `ok` and the profile is bridged again (a live
+  profile mapping); withdrawing `#nobridge` alone does not re-commit the
+  profile, so the record does not come back with it.
+- Reemit. `POST /admin/reemit` re-creates the record after the profile, then
+  marks it unwritten, so the next pass writes the current counts over the
+  re-emitted snapshot.
+
 ## Outbound: native Coves content to the fediverse
 
 When `CONSUMER_ENABLED` is on, the bridge reads native Coves repos from a

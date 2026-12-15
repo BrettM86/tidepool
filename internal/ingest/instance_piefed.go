@@ -22,6 +22,16 @@ const (
 	alphaPostListEndpoint      = "/api/alpha/post/list"
 )
 
+// alphaListedCounts is an alpha list item's counts object. Each count is kept
+// raw (see originCounts). total_subscriptions_count counts every instance's
+// subscribers; subscriptions_count only local ones.
+type alphaListedCounts struct {
+	Subscribers      json.RawMessage `json:"total_subscriptions_count"`
+	Posts            json.RawMessage `json:"post_count"`
+	Comments         json.RawMessage `json:"post_reply_count"`
+	ActiveUsersMonth json.RawMessage `json:"active_monthly"`
+}
+
 // alphaCommunityListResponse is one alpha community list response.
 type alphaCommunityListResponse struct {
 	Communities []struct {
@@ -30,6 +40,9 @@ type alphaCommunityListResponse struct {
 			Published time.Time `json:"published"`
 			NSFW      bool      `json:"nsfw"`
 		} `json:"community"`
+		// Counts is decoded per item into alphaListedCounts so one malformed
+		// member never fails the page.
+		Counts json.RawMessage `json:"counts"`
 	} `json:"communities"`
 	NextPage *string `json:"next_page"`
 }
@@ -61,6 +74,11 @@ func (l *LemmyLister) readCommunityPageAlpha(ctx context.Context, host string, p
 			views[index].Community.ActorID = strings.ToLower(item.Community.ActorID)
 			views[index].Community.Published = item.Community.Published
 			views[index].Community.NSFW = item.Community.NSFW
+			var counts alphaListedCounts
+			if decodeListedCounts(item.Counts, &counts) {
+				views[index].counts = originCounts(counts.Subscribers, counts.Posts,
+					counts.Comments, counts.ActiveUsersMonth)
+			}
 		}
 	}
 	views, err = checkCommunityPage(views)

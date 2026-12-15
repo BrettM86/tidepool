@@ -68,6 +68,13 @@ type instanceRigOptions struct {
 	maxPostPages int
 	// idWalkWait is the lister's IDWalkWait; nil never waits.
 	idWalkWait func(ctx context.Context, d time.Duration) error
+	// lister replaces the fixture lister as the reconciler's CommunityLister,
+	// and post walks then walk nothing; id reads still go to the fixture.
+	lister CommunityLister
+	// originStats is the observation store; nil keeps nothing.
+	originStats store.CommunityOriginStats
+	// logger is the reconciler's logger; nil discards.
+	logger *slog.Logger
 }
 
 func newInstanceRig(t *testing.T, h *harness, followList string, options instanceRigOptions) *instanceRig {
@@ -104,11 +111,24 @@ func newInstanceRig(t *testing.T, h *harness, followList string, options instanc
 	})
 	rig.listerLogs = logs
 	rig.posts = &recordingPostReader{reader: lister}
+	var communityLister CommunityLister = lister
+	if options.lister != nil {
+		communityLister = options.lister
+		rig.posts = &recordingPostReader{reader: noPostsReader{}}
+	}
+	originStats := options.originStats
+	if originStats == nil {
+		originStats = noOriginStats{}
+	}
+	logger := options.logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	rig.newReconciler = func() *FollowReconciler {
 		reconciler, err := NewFollowReconciler(FollowReconcilerOptions{
-			Admin: admin, Path: rig.path, Backfill: backfill, Lister: lister, Posts: rig.posts, Budget: rig.budget,
-			IDWalks: store.NewInstanceIDWalks(h.db), IDReader: lister,
-			Now: rig.clock.Now, Logger: slog.New(slog.DiscardHandler),
+			Admin: admin, Path: rig.path, Backfill: backfill, Lister: communityLister, Posts: rig.posts, Budget: rig.budget,
+			IDWalks: store.NewInstanceIDWalks(h.db), IDReader: lister, OriginStats: originStats,
+			Now: rig.clock.Now, Logger: logger,
 		})
 		require.NoError(t, err)
 		return reconciler

@@ -82,6 +82,7 @@ type lemmyV4CommunityListResponse struct {
 			APID        string    `json:"ap_id"`
 			PublishedAt time.Time `json:"published_at"`
 			NSFW        bool      `json:"nsfw"`
+			lemmyListedCounts
 		} `json:"community"`
 	} `json:"items"`
 	NextPage string `json:"next_page"`
@@ -115,6 +116,7 @@ func (l *LemmyLister) readCommunityPageV4(ctx context.Context, host, cursor stri
 			views[index].Community.ActorID = item.Community.APID
 			views[index].Community.Published = item.Community.PublishedAt
 			views[index].Community.NSFW = item.Community.NSFW
+			views[index].counts = item.Community.originCounts()
 		}
 	}
 	page, err := checkCommunityPage(views)

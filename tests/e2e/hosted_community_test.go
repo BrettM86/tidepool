@@ -1682,17 +1682,23 @@ func (h *harness) groupFollowersTotalItems(t *testing.T, groupActorID string) (s
 }
 
 // peerStoredSubscriberCount reads the subscriber count the peer stores for
-// its community communityID, by id, which never refetches the Group: Lemmy's
-// community view counts.subscribers (GET /api/v3/community?id=), PieFed's
-// counts.total_subscriptions_count (GET /api/alpha/community?id=).
-func peerStoredSubscriberCount(reader lemmyPeer, communityID int) (string, error) {
+// its community communityID, by id, which never refetches the Group: Lemmy
+// 0.19's community view counts.subscribers (GET /api/v3/community?id=), Lemmy
+// 1.0's community.subscribers (GET /api/v4/community?id=), PieFed's
+// counts.total_subscriptions_count (GET /api/alpha/community?id=), Mbin's
+// subscriptionsCount (GET /api/magazine/{id}).
+func peerStoredSubscriberCount(reader peer, communityID int) (string, error) {
 	var out struct {
 		CommunityView struct {
 			Counts struct {
 				Subscribers             *int64 `json:"subscribers"`
 				TotalSubscriptionsCount *int64 `json:"total_subscriptions_count"`
 			} `json:"counts"`
+			Community struct {
+				Subscribers *int64 `json:"subscribers"`
+			} `json:"community"`
 		} `json:"community_view"`
+		SubscriptionsCount *int64 `json:"subscriptionsCount"`
 	}
 	var count *int64
 	switch client := reader.(type) {
@@ -1706,6 +1712,16 @@ func peerStoredSubscriberCount(reader lemmyPeer, communityID int) (string, error
 			return "", err
 		}
 		count = out.CommunityView.Counts.TotalSubscriptionsCount
+	case *lemmy10Client:
+		if err := client.do(http.MethodGet, fmt.Sprintf("/api/v4/community?id=%d", communityID), nil, &out); err != nil {
+			return "", err
+		}
+		count = out.CommunityView.Community.Subscribers
+	case *mbinClient:
+		if err := client.do(http.MethodGet, "/api/magazine/"+strconv.Itoa(communityID), nil, &out); err != nil {
+			return "", err
+		}
+		count = out.SubscriptionsCount
 	default:
 		return "", fmt.Errorf("no community count read for peer %T", reader)
 	}

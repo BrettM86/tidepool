@@ -80,6 +80,11 @@
           "minimum": 0,
           "description": "Total number of posts in the community"
         },
+        "bridgedStats": {
+          "type": "ref",
+          "ref": "#bridgedStats",
+          "description": "Counts the community's home instance reports, from its social.coves.community.bridgedStats record. Present only for a community a trusted bridge controls; subscriberCount stays the atproto count."
+        },
         "viewer": {
           "type": "object",
           "description": "Simplified viewer state for list views",
@@ -233,6 +238,11 @@
           "type": "string",
           "format": "datetime"
         },
+        "bridgedStats": {
+          "type": "ref",
+          "ref": "#bridgedStats",
+          "description": "Counts the community's home instance reports, from its social.coves.community.bridgedStats record. Present only for a community a trusted bridge controls; withheld while the community is removed. subscriberCount stays the atproto count."
+        },
         "stats": {
           "type": "ref",
           "ref": "#communityStats",
@@ -248,7 +258,43 @@
           "knownValues": [
             "removed"
           ],
-          "description": "Absent for a live community. 'removed' while the instance has removed the community: displayName, description, descriptionFacets, avatar and banner are withheld."
+          "description": "Absent for a live community. 'removed' while the instance has removed the community: displayName, description, descriptionFacets, avatar, banner and bridgedStats are withheld."
+        }
+      }
+    },
+    "bridgedStats": {
+      "type": "object",
+      "description": "Counts that a community's home instance, on a platform outside atproto, reports for the community, as its trusted bridge wrote them. Kept separate from the atproto counts.",
+      "required": ["subscribers", "asOf"],
+      "properties": {
+        "subscribers": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000,
+          "description": "Subscriptions to the community that its home instance reports. Does not include atproto subscriptions."
+        },
+        "posts": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000,
+          "description": "Posts in the community that its home instance reports. Absent when the home instance does not report it."
+        },
+        "comments": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000,
+          "description": "Comments in the community that its home instance reports. Absent when the home instance does not report it."
+        },
+        "activeUsersMonth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000000,
+          "description": "Users active in the community over the last month, as its home instance reports it. Absent when the home instance does not report it."
+        },
+        "asOf": {
+          "type": "string",
+          "format": "datetime",
+          "description": "When the counts were read from the home instance."
         }
       }
     },

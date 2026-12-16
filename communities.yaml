@@ -186,3 +186,12 @@ instances:
   - host: "lemmy.dbzer0.com"
     skip_nsfw: true
     requests_per_second: 1
+  # added 2026-12-16 on request: twelfth whole instance, German and English
+  # general interest (grew out of feddit.de). Lemmy 0.19.22, 475 local
+  # communities, about 1.5k monthly active users, instance rule against porn.
+  # Its 3 NSFW-flagged communities are skipped; a name/title scan of the rest
+  # found nothing explicit. Paced at 1 request a second like the other new
+  # hosts.
+  - host: "feddit.org"
+    skip_nsfw: true
+    requests_per_second: 1

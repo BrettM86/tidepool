@@ -195,3 +195,10 @@ instances:
   - host: "feddit.org"
     skip_nsfw: true
     requests_per_second: 1
+  # added 2026-12-19 on request: thirteenth whole instance, Star Trek and
+  # other sci-fi fandoms. Lemmy 0.19.22, 8 local communities including the
+  # existing Star Trek subscription, about 140 monthly active users. None
+  # flagged NSFW; a review of names and descriptions found nothing explicit.
+  - host: "startrek.website"
+    skip_nsfw: true
+    requests_per_second: 1

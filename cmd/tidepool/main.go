@@ -1777,6 +1777,13 @@ func startDelegation(ctx context.Context, cfg *config.Config, actors store.Bridg
 // Any other ensure error fails start.
 func startPersonas(ctx context.Context, cfg *config.Config, opts personas.Options, logger *slog.Logger) (*personas.Service, error) {
 	opts.NativeCommunityFederation = cfg.NativeCommunityFederationEnabled
+	if cfg.ConsumerEnabled {
+		resolver, err := newHandleResolver(cfg, logger)
+		if err != nil {
+			return nil, err
+		}
+		opts.FetchProfile = resolver.FetchProfile
+	}
 	service, err := personas.New(opts)
 	if err != nil {
 		return nil, err
@@ -1862,9 +1869,10 @@ func dispatcherOptions(cfg *config.Config, database *sql.DB, communityRecords co
 		RemoteDeleter: seams.Purger,
 		// Reads committed records so a subject's community resolves for
 		// mappings written before migration 016 filled community_did.
-		Records:    seams.Records,
-		UserOrigin: cfg.APUserOrigin,
-		Logger:     seams.Logger,
+		Records:      seams.Records,
+		UserOrigin:   cfg.APUserOrigin,
+		MediaBaseURL: cfg.CovesMediaBaseURL,
+		Logger:       seams.Logger,
 		// A transient #account status is confirmed against the DID's PDS
 		// before it moves an object takedown source, in both directions.
 		AccountStatus:    seams.Resolver,

@@ -532,6 +532,20 @@ func (s *Service) handleActorDocument(w http.ResponseWriter, r *http.Request, di
 		return
 	}
 
+	if !actor.AvatarChecked && s.fetchProfile != nil && did != ModerationPersonDID && actor.Enabled && !actor.DeliveryPaused {
+		// A profile may predate the first federating interaction. Re-read after
+		// the network call so a concurrent removal or withdrawal wins.
+		s.backfillAvatar(r.Context(), did)
+		actor, err = s.actors.GetByDID(r.Context(), did)
+		if err != nil {
+			s.writeStoreError(w, r, err)
+			return
+		}
+		if actor.IsTombstoned() {
+			s.writeActorTombstone(w, actor)
+			return
+		}
+	}
 	inbox := origin + inboxPath
 	// The display name falls back to the local part: Lemmy renders `name`,
 	// and an empty one shows as a blank user until task 14's profile sync
@@ -573,6 +587,19 @@ func (s *Service) handleActorDocument(w http.ResponseWriter, r *http.Request, di
 	}
 
 	writeJSON(w, ap.ContentTypeActivityJSON, doc)
+}
+
+func (s *Service) backfillAvatar(ctx context.Context, did string) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	record, err := s.fetchProfile(ctx, did)
+	if err == nil {
+		media := apobject.MediaSource{BaseURL: s.mediaBaseURL, AuthorDID: did}
+		err = s.actors.BackfillAvatar(ctx, did, media.AvatarURL(record))
+	}
+	if err != nil {
+		s.logger.Warn("could not backfill actor avatar", "did", did, "error", err)
+	}
 }
 
 // splitActorCollection splits rest ("{did}/{collection}") into the DID and a

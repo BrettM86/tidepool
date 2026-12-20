@@ -31,6 +31,21 @@ type MediaSource struct {
 	AuthorDID string
 }
 
+// AvatarURL uses the same image proxy as galleries, with the avatar preset.
+func (m MediaSource) AvatarURL(record map[string]any) string {
+	if m.BaseURL == "" {
+		return ""
+	}
+	if _, err := syntax.ParseDID(m.AuthorDID); err != nil {
+		return ""
+	}
+	blobCID, ok := servableBlobCID(record["avatar"])
+	if !ok {
+		return ""
+	}
+	return m.BaseURL + "/img/avatar/plain/" + m.AuthorDID + "/" + blobCID
+}
+
 // GalleryImage is one record gallery entry: its proxy URL ("" when the entry
 // is skipped) and its alt text.
 type GalleryImage struct {

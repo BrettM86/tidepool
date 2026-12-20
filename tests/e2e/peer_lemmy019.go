@@ -1440,6 +1440,7 @@ func (c *lemmyClient) FeaturePostLocal(postID int, featured bool) error {
 
 // lemmyPostFields is the subset of a Lemmy post this suite asserts on.
 type lemmyPostFields struct {
+	CreatorAvatar  string `json:"-"`
 	ID             int    `json:"id"`
 	Name           string `json:"name"`
 	Body           string `json:"body"`
@@ -1460,7 +1461,10 @@ func (c *lemmyClient) PostByTitle(communityID int, title string) (post lemmyPost
 	}
 	var out struct {
 		Posts []struct {
-			Post lemmyPostFields `json:"post"`
+			Post    lemmyPostFields `json:"post"`
+			Creator struct {
+				Avatar string `json:"avatar"`
+			} `json:"creator"`
 		} `json:"posts"`
 	}
 	if err := c.do(http.MethodGet, "/api/v3/post/list?"+query.Encode(), nil, &out); err != nil {
@@ -1468,6 +1472,7 @@ func (c *lemmyClient) PostByTitle(communityID int, title string) (post lemmyPost
 	}
 	for _, p := range out.Posts {
 		if p.Post.Name == title {
+			p.Post.CreatorAvatar = p.Creator.Avatar
 			return p.Post, true, nil
 		}
 	}

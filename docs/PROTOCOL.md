@@ -679,8 +679,16 @@ is set once and never changes:
 - Any other handle keeps its full name (`bretton.dev` stays `bretton.dev`).
 - Collisions get `-2`, `-3`, and so on. Names are unique per actor kind
   (migration 085), so a Group named `tech` does not push a Person to `tech-2`.
-- A later handle change updates only the cached display name, summary and
-  avatar.
+- A later handle change fills only a missing display name.
+
+The Person's `icon` is an `Image` served from the Coves image proxy at
+`/img/avatar/plain/<did>/<cid>`. Profile writes replace the cached URL;
+removing the avatar or deleting the profile clears it. For existing users
+and profiles written before their first federated interaction, the first
+Person fetch reads `social.coves.actor.profile/self` from the user's PDS.
+Tidepool caches even a missing avatar. A failed read leaves the Person
+available and retries on the next fetch. Peers see changes when they
+refresh the Person.
 
 The RSA private key is encrypted with `BRIDGE_KEK` (AES-256-GCM, bound to the
 DID) and never stored in plain text. Only the public PEM is published.

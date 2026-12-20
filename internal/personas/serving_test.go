@@ -1,6 +1,7 @@
 package personas
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -130,6 +131,31 @@ func TestServeActorDocument_Shape(t *testing.T) {
 	require.NoError(t, err, "published must be RFC3339, got %q", published)
 	assert.WithinDuration(t, actor.CreatedAt, publishedAt, time.Second,
 		"published is the row's created_at")
+}
+
+func TestServeActorDocument_AvatarBackfillRespectsRemoval(t *testing.T) {
+	database := personasTestDB(t)
+	svc, _ := newTestService(t, database)
+	actor := mintTestActor(t, svc, testHandle)
+	svc.mediaBaseURL = "https://img.example"
+	calls := 0
+	svc.fetchProfile = func(ctx context.Context, did string) (map[string]any, error) {
+		calls++
+		if calls == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		// A Jetstream deletion lands while the old record is in flight.
+		require.NoError(t, svc.actors.UpdateProfile(ctx, did, store.APActorProfile{}))
+		return map[string]any{"avatar": map[string]any{
+			"mimeType": "image/png", "ref": map[string]any{"$link": "bafkreihak3l6grklnl53pnqjtrwfph7wyojvrsaazb7nmptucuhobephqy"},
+		}}, nil
+	}
+	for range 3 {
+		rec := serveOnUserOrigin(svc, http.MethodGet, actorPath(actor.DID), nil)
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.NotContains(t, decodeJSON(t, rec), "icon")
+	}
+	assert.Equal(t, 2, calls, "retry a timeout, but not a known removal")
 }
 
 // TestServeActorDocument_ProfileCache covers the fields that appear once

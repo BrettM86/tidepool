@@ -72,6 +72,8 @@ type Options struct {
 	// outbound Translator uses, so a re-fetched object matches the delivered
 	// one. Empty renders placements as their covered text.
 	MediaBaseURL string
+	// FetchProfile reads the native profile for a Person whose avatar is unknown.
+	FetchProfile func(context.Context, string) (map[string]any, error)
 	// NativeCommunityFederation is NATIVE_COMMUNITY_FEDERATION_ENABLED, the
 	// global switch for native community federation. Off, the service
 	// moderation Person is never minted.
@@ -116,6 +118,7 @@ type Service struct {
 	groupCache *groupcache.Cache
 	// mediaBaseURL is Options.MediaBaseURL.
 	mediaBaseURL string
+	fetchProfile func(context.Context, string) (map[string]any, error)
 	// nativeCommunityFederation is Options.NativeCommunityFederation.
 	nativeCommunityFederation bool
 	logger                    *slog.Logger
@@ -166,6 +169,7 @@ func New(opts Options) (*Service, error) {
 		announceStates:     store.NewAnnounceStates(opts.DB),
 		groupCache:         opts.GroupCache,
 		mediaBaseURL:       opts.MediaBaseURL,
+		fetchProfile:       opts.FetchProfile,
 		logger:             logger,
 
 		nativeCommunityFederation: opts.NativeCommunityFederation,

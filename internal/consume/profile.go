@@ -3,10 +3,15 @@ package consume
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/url"
 	"strconv"
 
+	"tidepool/internal/apobject"
 	"tidepool/internal/errors"
 	"tidepool/internal/store"
 )
@@ -19,6 +24,47 @@ import (
 // ≤24h actor refetch, which means this cache only has to be right when it is
 // READ.
 
+// FetchProfile reads the current self record when a profile predates its
+// Person. Only a confirmed missing record counts as an empty profile.
+func (r *HandleResolver) FetchProfile(ctx context.Context, did string) (map[string]any, error) {
+	base, err := r.PDSEndpoint(ctx, did)
+	if err != nil {
+		return nil, err
+	}
+	endpoint, err := url.JoinPath(base, "xrpc/com.atproto.repo.getRecord")
+	if err != nil {
+		return nil, err
+	}
+	query := url.Values{"repo": {did}, "collection": {CollectionProfile}, "rkey": {"self"}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+query.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", r.userAgent)
+	client := *r.httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch profile: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var result struct {
+		URI   string         `json:"uri"`
+		Value map[string]any `json:"value"`
+		Error string         `json:"error"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
+		return nil, fmt.Errorf("decode profile (HTTP %d): %w", resp.StatusCode, err)
+	}
+	if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound) && result.Error == "RecordNotFound" {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK || result.URI != "at://"+did+"/"+CollectionProfile+"/self" || result.Value == nil {
+		return nil, fmt.Errorf("unexpected profile response (HTTP %d)", resp.StatusCode)
+	}
+	return result.Value, nil
+}
+
 // handleProfile refreshes the ap_actors profile CACHE from a
 // social.coves.actor.profile record.
 //
@@ -26,18 +72,15 @@ import (
 // a federating interaction, and minting here would give an AP identity to
 // every Coves user who ever set a display name.
 //
-// That skip CLAIMS its gate row, unlike the transient skips errSkipUnclaimed
-// covers, and the trade is deliberate. The actor could exist tomorrow, so the
-// skip is technically recoverable — but what is lost is one cached display
-// name, the actor document already falls back to the local part, and the next
-// profile write refreshes it. Against that: a profile edit by a user who never
-// federates anything is one of the most common events on this stream, and
-// releasing the claim would put every one of them in the unclaimed-skip counter
-// and an INFO log, drowning the signal that counter exists to carry.
+// The skip claims its gate row. If the user federates later, the first
+// Person fetch backfills the avatar and the name falls back to the local part.
 //
 // The tx is unused for the same reason handleProfile writes no outbound state:
 // this handler only refreshes a cache, and UpdateProfile is last-write-wins.
 func (d *Dispatcher) handleProfile(ctx context.Context, _ *sql.Tx, did string, commit *CommitEvent) error {
+	if commit.RKey != "self" {
+		return nil
+	}
 	if _, err := d.apActors.GetByDID(ctx, did); err != nil {
 		if errors.IsNotFound(err) {
 			d.logger.Debug("profile record for a DID with no actor", slog.String("did", did))
@@ -55,10 +98,8 @@ func (d *Dispatcher) handleProfile(ctx context.Context, _ *sql.Tx, did string, c
 		// The lexicon's description IS the AP summary — same thing, two
 		// vocabularies.
 		profile.Summary = stringField(commit.Record, "description")
-		// avatar is deliberately NOT cached. It is a blob REF (a CID), not a
-		// URL, and turning it into one needs the author's PDS host plus a
-		// getBlob convention this task has not established; a half-derived URL
-		// would serve every peer a broken image.
+		media := apobject.MediaSource{BaseURL: d.mediaBaseURL, AuthorDID: did}
+		profile.AvatarURL = media.AvatarURL(commit.Record)
 	}
 
 	// The record is a whole DOCUMENT, not a patch: every field is written,
@@ -160,11 +201,7 @@ func (d *Dispatcher) handleIdentity(ctx context.Context, event *JetstreamEvent) 
 		return nil
 	}
 
-	if err := d.apActors.UpdateProfile(ctx, did, store.APActorProfile{
-		DisplayName: handle,
-		Summary:     actor.Summary,
-		AvatarURL:   actor.AvatarURL,
-	}); err != nil {
+	if err := d.apActors.SetFallbackName(ctx, did, handle); err != nil {
 		if errors.IsNotFound(err) {
 			return nil
 		}

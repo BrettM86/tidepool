@@ -313,12 +313,16 @@ func TestAPActors_LocalPartUniquePerKind(t *testing.T) {
 
 	require.NoError(t, db.MigrateDownTo(ctx, database, 84))
 	seed := testAPActor()
-	seed.LocalPart = "tech"
-	_, err := repo.Create(ctx, seed)
+	// Seed only the columns that existed at 084, before avatar_checked.
+	_, err := database.ExecContext(ctx, `INSERT INTO ap_actors
+		(did, kind, actor_id, normalized_origin, local_part, rsa_key_sealed, rsa_key_version, public_key_pem)
+		VALUES ($1, 'person', $2, $3, 'tech', $4, $5, $6)`, seed.DID, seed.ActorID,
+		seed.NormalizedOrigin, seed.RSAKeySealed, seed.RSAKeyVersion, seed.PublicKeyPEM)
 	require.NoError(t, err, "seed the Person at version 084")
 	require.NoError(t, db.MigrateUp(ctx, database))
 
 	after := mustGetByDID(t, repo, testDID)
+	assert.False(t, after.AvatarChecked, "existing people still need avatar backfill")
 	assert.Equal(t, "tech", after.LocalPart)
 	assert.Equal(t, "https://coves.social/ap/actor/did:plc:ewvi7nxzyoun6zhxrhs64oiz", after.ActorID)
 	assert.Equal(t, []byte{0x01, 0xde, 0xad, 0xbe, 0xef}, after.RSAKeySealed)

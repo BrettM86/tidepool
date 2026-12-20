@@ -81,23 +81,29 @@ func TestProfileHandler_UpdateOverwritesAndOmissionsClear(t *testing.T) {
 			"not a patch, so a merge would keep a bio the user deleted")
 }
 
-func TestProfileHandler_AvatarBlobIsNotCachedYet(t *testing.T) {
+func TestProfileHandler_AvatarUsesMediaProxy(t *testing.T) {
 	database := dispatchTestDB(t)
 	seedAPActor(t, database, dispatchNativeDID, "alice")
-	fixture := newDispatchFixture(t, database)
+	fixture := newDispatchFixture(t, database, func(opts *Options) { opts.MediaBaseURL = "https://img.example" })
 
-	// avatar is a BLOB ref in atproto: {$type, ref:{$link:cid}, mimeType, size}.
+	const cid = "bafkreihak3l6grklnl53pnqjtrwfph7wyojvrsaazb7nmptucuhobephqy"
 	require.NoError(t, fixture.handle(t, profileFrame(dispatchNativeDID, dispatchRev, "create",
 		`,"displayName":"Alice","avatar":{"$type":"blob",`+
-			`"ref":{"$link":"bafkreiabc123"},"mimeType":"image/png","size":1234}`)))
+			`"ref":{"$link":"`+cid+`"},"mimeType":"image/png","size":1234}`)))
 
 	displayName, _, avatarURL := profileCache(t, database, dispatchNativeDID)
 	assert.Equal(t, "Alice", displayName)
-	assert.Empty(t, avatarURL,
-		"a blob ref is a CID, not a URL. Turning it into one needs the author's PDS "+
-			"host plus a getBlob convention this task has not established, and a "+
-			"half-derived URL would serve peers a broken avatar. Follow-up — see the "+
-			"cycle F report")
+	assert.Equal(t, "https://img.example/img/avatar/plain/"+dispatchNativeDID+"/"+cid, avatarURL)
+
+	other := parseFrame(t, profileFrame(dispatchNativeDID, dispatchRevHigher, "delete", ""))
+	other.Commit.RKey = "other"
+	require.NoError(t, fixture.dispatcher.HandleEvent(t.Context(), other))
+	_, _, unchanged := profileCache(t, database, dispatchNativeDID)
+	assert.Equal(t, avatarURL, unchanged, "only the self record controls the avatar")
+
+	require.NoError(t, fixture.handle(t, profileFrame(dispatchNativeDID, dispatchRevHigher, "delete", "")))
+	_, _, removed := profileCache(t, database, dispatchNativeDID)
+	assert.Empty(t, removed)
 }
 
 func TestProfileHandler_DeleteClearsTheCache(t *testing.T) {

@@ -58,9 +58,10 @@ type APActor struct {
 	// resurrection.
 	TombstonedAt *time.Time
 	// Profile cache, refreshed from the appview/PDS (task 14 owns sync).
-	DisplayName string
-	Summary     string
-	AvatarURL   string
+	DisplayName   string
+	Summary       string
+	AvatarURL     string
+	AvatarChecked bool
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -87,7 +88,7 @@ var apActorColumns = `
 	rsa_key_sealed, rsa_key_version, public_key_pem,
 	enabled, enabled_at, disabled_at, delivery_paused,
 	` + takedownPauseSourceCondition("pause_sources") + `, tombstoned_at,
-	display_name, summary, avatar_url, created_at, updated_at`
+	display_name, summary, avatar_url, avatar_checked, created_at, updated_at`
 
 func (r *postgresAPActors) Create(ctx context.Context, actor APActor) (*APActor, error) {
 	// The lifecycle and profile columns are deliberately absent from the
@@ -304,16 +305,27 @@ func (r *postgresAPActors) SetPaused(ctx context.Context, did string, paused boo
 }
 
 func (r *postgresAPActors) UpdateProfile(ctx context.Context, did string, profile APActorProfile) error {
-	// The SET list is the profile cache and nothing else. local_part and
-	// actor_id are absent on purpose: task 14 reaches this method on handle
-	// changes, and re-deriving the local part there would break every
-	// federated mention of the old handle.
+	// Mark even a removal as checked so a slower backfill can't restore it.
 	query := `
 		UPDATE ap_actors SET
-			display_name = $2, summary = $3, avatar_url = $4, updated_at = now()
+			display_name = $2, summary = $3, avatar_url = $4, avatar_checked = true, updated_at = now()
 		WHERE did = $1`
 	return r.execOne(ctx, "update profile", did, query,
 		did, profile.DisplayName, profile.Summary, profile.AvatarURL)
+}
+
+func (r *postgresAPActors) SetFallbackName(ctx context.Context, did, handle string) error {
+	return r.execOne(ctx, "set fallback name", did, `UPDATE ap_actors SET display_name = $2, updated_at = now()
+		WHERE did = $1 AND display_name = ''`, did, handle)
+}
+
+func (r *postgresAPActors) BackfillAvatar(ctx context.Context, did, avatarURL string) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE ap_actors SET avatar_url = $2, avatar_checked = true, updated_at = now()
+		WHERE did = $1 AND NOT avatar_checked AND enabled AND tombstoned_at IS NULL AND NOT delivery_paused`, did, avatarURL)
+	if err != nil {
+		return fmt.Errorf("backfill avatar for %s: %w", did, err)
+	}
+	return nil
 }
 
 // execOne runs a single-row mutator and reports a missed DID as NotFound.
@@ -347,7 +359,7 @@ func scanAPActor(row rowScanner) (*APActor, error) {
 		&actor.NormalizedOrigin, &actor.LocalPart,
 		&actor.RSAKeySealed, &actor.RSAKeyVersion, &actor.PublicKeyPEM,
 		&actor.Enabled, &enabledAt, &disabledAt, &actor.DeliveryPaused, &actor.TakedownPaused, &tombstonedAt,
-		&actor.DisplayName, &actor.Summary, &actor.AvatarURL,
+		&actor.DisplayName, &actor.Summary, &actor.AvatarURL, &actor.AvatarChecked,
 		&actor.CreatedAt, &actor.UpdatedAt,
 	)
 	if err != nil {

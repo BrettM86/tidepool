@@ -439,11 +439,13 @@ type APActors interface {
 	TombstoneTx(ctx context.Context, tx *sql.Tx, did string) error
 
 	// UpdateProfile refreshes the cached display name, summary, and avatar
-	// and bumps updated_at. It NEVER touches local_part — the identity
-	// handler (task 14) reaches this method on handle changes, and the
-	// frozen local part is what keeps federated mentions resolving.
+	// and bumps updated_at. The local part is frozen.
 	// A missing actor is an error satisfying errors.IsNotFound.
 	UpdateProfile(ctx context.Context, did string, profile APActorProfile) error
+	// SetFallbackName fills an empty name without claiming the profile has been read.
+	SetFallbackName(ctx context.Context, did, handle string) error
+	// BackfillAvatar never overwrites a profile event, including a removal.
+	BackfillAvatar(ctx context.Context, did, avatarURL string) error
 }
 
 // CommunityBans is one community's exclusion of one native author (migration

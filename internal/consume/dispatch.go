@@ -304,7 +304,8 @@ type Options struct {
 	Moderation store.ObjectModeration
 	// UserOrigin is AP_USER_ORIGIN: the origin every deterministic activity
 	// id is minted under.
-	UserOrigin string
+	UserOrigin   string
+	MediaBaseURL string
 	// Logger receives the drop reasons nobody sees from a metric.
 	Logger *slog.Logger
 	// AccountStatus confirms a transient #account status against the DID's
@@ -395,6 +396,7 @@ type Dispatcher struct {
 	hosted        *hostedRepos
 	gate          *RevGate
 	userOrigin    string
+	mediaBaseURL  string
 	// groupCache is Options.GroupCache; groupsShowing finds the Groups it
 	// invalidates.
 	groupCache    groupcache.Invalidator
@@ -480,6 +482,7 @@ func NewDispatcher(opts Options) (*Dispatcher, error) {
 		hosted:              newHostedRepos(opts.DB),
 		gate:                NewRevGate(opts.DB),
 		userOrigin:          opts.UserOrigin,
+		mediaBaseURL:        opts.MediaBaseURL,
 		groupCache:          opts.GroupCache,
 		groupsShowing:       store.NewAnnounceStates(opts.DB),
 		logger:              logger,

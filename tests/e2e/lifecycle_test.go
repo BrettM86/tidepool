@@ -402,8 +402,8 @@ func TestDeleteActor_ScrubsAndTombstones(t *testing.T) {
 // Lemmy's per-instance federation worker delivers sequentially (the
 // control post's Announce leaving Lemmy implies the dead post's delivery
 // window already passed — if Lemmy sent it at all to a lost follower);
-// the stream-derived preEv.TimeUs floor (nothing on the unsubscribed
-// community's repo strictly newer than its last legitimate event); and
+// the stream-derived preAcceptEv.TimeUs floor (no new content or
+// acceptances after the pre-post's acceptance); and
 // the bounded trailing drain.
 func TestUnsubscribe_StopsBridging(t *testing.T) {
 	if !peerRunsScenario(t) {
@@ -449,8 +449,8 @@ func TestUnsubscribe_StopsBridging(t *testing.T) {
 		t.Fatalf("community %s still in the admin list after unsubscribe: %+v (the list reports accepted/pending only)", handle, state)
 	}
 
-	// Fresh listener for the negative window, cursored ON the pre-post
-	// event itself — STREAM-derived, never the host clock. This pinned
+	// Fresh listener for the negative window, cursored ON the pre-post's
+	// acceptance — STREAM-derived, never the host clock. This pinned
 	// Jetstream's cursor semantics (measured live with a ws probe against
 	// the running stack): a cursor at or before the newest stored event
 	// replays precisely from it (inclusive, µs-exact), a cursor beyond
@@ -458,7 +458,7 @@ func TestUnsubscribe_StopsBridging(t *testing.T) {
 	// now — which is what any "cursor = now" subscription hits on a quiet
 	// stream — replays the ENTIRE store. An existing event's time_us is
 	// therefore the only cursor that reliably bounds this window; the one
-	// known replayed event (the pre-post itself) is excluded by timestamp
+	// known replayed event (the acceptance) is excluded by timestamp
 	// in the sweep below.
 	l := h.newListener(t, preAcceptEv.TimeUs)
 
@@ -476,37 +476,27 @@ func TestUnsubscribe_StopsBridging(t *testing.T) {
 		t.Errorf("control post community = %q, want the still-subscribed community %q", got, ctlSub.DID)
 	}
 
-	// Bounded negative: nothing on the unsubscribed community's repo
-	// STRICTLY NEWER than that repo's own newest legitimate event (the
-	// pre-post's acceptance), and the dead post's title nowhere (belt
-	// against it landing in a wrong repo).
+	// Check the dead title in every repo, even outside the community sweep.
 	for _, ev := range l.drain(negativeWindow) {
 		if ev.Kind != kindCommit || ev.Commit == nil {
 			continue
 		}
-		if ev.Did == unsSub.DID && ev.TimeUs > preAcceptEv.TimeUs {
-			// ONE late event is still legitimate here: the vote-stats
-			// refresher settling the pre-post's seeded counts
-			// (SEED_COUNTS_FROM_API is on) rewrites that post — in the
-			// AUTHOR's repo — which moves its CID, and its acceptance is
-			// re-pinned to follow, in THIS repo. Unsubscribe stops NEW
-			// content; it does not roll back a settle already in flight.
-			// Tolerated ONLY for the pre-post's own subject, so an
-			// acceptance for anything else (the dead post above all) still
-			// fails. The stats stamp itself can no longer appear on this
-			// repo at all — content lives in the author's repo now — so
-			// there is nothing else to excuse.
-			if !isAcceptanceRepinOf(ev, preEv.atURI()) {
-				t.Errorf("unsubscribed community repo %s emitted after Undo{Follow}: %s", unsSub.DID, ev)
-			} else {
-				// Logged, not silent: if this stops firing across runs the
-				// tolerance is dead weight, and a tolerance nobody can see
-				// exercised is indistinguishable from a hole.
-				t.Logf("tolerated in-flight stats repin of the pre-post's acceptance: %s", ev)
-			}
-		}
 		if got, _ := fieldOf(ev.Commit.Record, "title"); got == deadTitle {
 			t.Errorf("post in unsubscribed community reached the firehose: %s", ev)
+		}
+		if ev.Did != unsSub.DID || ev.TimeUs <= preAcceptEv.TimeUs {
+			continue
+		}
+		switch {
+		case ev.Commit.Collection == colCommunityBridgedStats && ev.Commit.RKey == rkeySelf &&
+			(ev.Commit.Operation == opCreate || ev.Commit.Operation == opUpdate):
+			// The origin-count writer follows consent and a live profile, not follow_state.
+			t.Logf("tolerated independent community stats write: %s", ev)
+		case isAcceptanceRepinOf(ev, preEv.atURI()):
+			// Settling seeded votes changes the pre-post's CID in the author's repo.
+			t.Logf("tolerated in-flight stats repin of the pre-post's acceptance: %s", ev)
+		default:
+			t.Errorf("unsubscribed community repo %s emitted after Undo{Follow}: %s", unsSub.DID, ev)
 		}
 	}
 }

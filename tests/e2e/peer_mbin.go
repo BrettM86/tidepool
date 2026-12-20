@@ -363,7 +363,8 @@ type mbinEntry struct {
 	MagazineName string
 	// AuthorAPID is the ActivityPub id of the entry's author (user.apId,
 	// or the local actor URL for a local author).
-	AuthorAPID string
+	AuthorAPID   string
+	AuthorAvatar string
 }
 
 // mbinEntryCounts are an entry's vote counts as Mbin's API returns them: uv
@@ -1052,6 +1053,9 @@ type mbinEntryResponse struct {
 	User struct {
 		Username    string `json:"username"`
 		APProfileID string `json:"apProfileId"`
+		Avatar      struct {
+			SourceURL string `json:"sourceUrl"`
+		} `json:"avatar"`
 	} `json:"user"`
 	Upvotes      int   `json:"uv"`
 	Downvotes    int   `json:"dv"`
@@ -1074,6 +1078,7 @@ func (response mbinEntryResponse) entry() mbinEntry {
 		APID:         response.APID,
 		MagazineName: response.Magazine.Name,
 		AuthorAPID:   response.User.APProfileID,
+		AuthorAvatar: response.User.Avatar.SourceURL,
 	}
 	if entry.APID == "" {
 		entry.APID = "https://" + mbinLane.host + "/m/" + entry.MagazineName + "/t/" + strconv.Itoa(entry.ID)

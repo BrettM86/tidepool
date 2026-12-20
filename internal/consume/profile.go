@@ -20,9 +20,8 @@ import (
 //
 // Neither enqueues anything. Lemmy has no Update{Person} handler — verified
 // against 0.19.20 and 1.0 main, it 400s — so an outbound profile activity
-// would be a guaranteed-failed delivery. Peers refresh through their own lazy
-// ≤24h actor refetch, which means this cache only has to be right when it is
-// READ.
+// would be a guaranteed-failed delivery. Lemmy refetches a stale actor on
+// demand. The 24-hour cache lifetime is not a deadline for propagation.
 
 // FetchProfile reads the current self record when a profile predates its
 // Person. Only a confirmed missing record counts as an empty profile.
@@ -59,7 +58,7 @@ func (r *HandleResolver) FetchProfile(ctx context.Context, did string) (map[stri
 	if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound) && result.Error == "RecordNotFound" {
 		return nil, nil
 	}
-	if resp.StatusCode != http.StatusOK || result.URI != "at://"+did+"/"+CollectionProfile+"/self" || result.Value == nil {
+	if resp.StatusCode != http.StatusOK || result.URI != "at://"+did+"/"+CollectionProfile+"/self" || result.Value["$type"] != CollectionProfile {
 		return nil, fmt.Errorf("unexpected profile response (HTTP %d)", resp.StatusCode)
 	}
 	return result.Value, nil

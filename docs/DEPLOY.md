@@ -497,6 +497,15 @@ a post from that one response:
 curl -sI https://img.coves.social/img/content_full/plain/<did>/<cid> | grep -iE '^(HTTP|content-type)'
 ```
 
+For native avatars, use a public Coves profile with a picture. Check that
+the Person returns an `Image` and its URL serves nonempty image bytes through
+the public proxy. Use the user's DID in place of `<did>`:
+
+```sh
+avatar=$(curl -fsS -H 'Accept: application/activity+json' 'https://coves.social/ap/actor/<did>' | jq -er '.icon | select(.type == "Image") | .url') &&
+  curl -fsSL -o /dev/null -w '%{http_code} %{content_type} %{size_download}\n' "$avatar"
+```
+
 ### Step 1: consumer on, delivery off
 
 ```

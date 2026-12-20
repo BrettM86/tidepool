@@ -311,7 +311,7 @@ is left with the Group-actor AP surface and the admission-policy wiring.
       first federating interaction;
     - `actor.profile`, which only refreshes the served actor document. Lemmy
       has no `Update{Person}` handler (verified on 0.19.20 and 1.0 main) and
-      refreshes remote profiles through its own refetch within 24 hours, so
+      refetches remote profiles on demand once older than 24 hours, so
       Tidepool does not deliver an activity Lemmy would reject;
     - `community.postv2` targeting a bridged community, which goes to the
       acceptance engine (decision 13);

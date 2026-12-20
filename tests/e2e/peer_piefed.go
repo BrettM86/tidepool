@@ -400,7 +400,8 @@ type piefedPostView struct {
 		Removed      bool   `json:"removed"`
 	} `json:"post"`
 	Creator struct {
-		ID int `json:"id"`
+		ID     int    `json:"id"`
+		Avatar string `json:"avatar"`
 	} `json:"creator"`
 	Counts struct {
 		Score *int `json:"score"`
@@ -411,12 +412,13 @@ type piefedPostView struct {
 // PieFed has no url_content_type.
 func (view piefedPostView) fields() lemmyPostFields {
 	return lemmyPostFields{
-		ID:           view.Post.ID,
-		Name:         view.Post.Title,
-		Body:         view.Post.Body,
-		URL:          view.Post.URL,
-		AltText:      view.Post.AltText,
-		ThumbnailURL: view.Post.ThumbnailURL,
+		CreatorAvatar: view.Creator.Avatar,
+		ID:            view.Post.ID,
+		Name:          view.Post.Title,
+		Body:          view.Post.Body,
+		URL:           view.Post.URL,
+		AltText:       view.Post.AltText,
+		ThumbnailURL:  view.Post.ThumbnailURL,
 	}
 }
 

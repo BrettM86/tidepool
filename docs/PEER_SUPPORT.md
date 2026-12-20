@@ -259,9 +259,27 @@ e2e.
 
 ### Outbound profile updates
 
-Outbound profile changes are not sent: Lemmy rejects `Update{Person}`, so peers
-pick up a native user's new display name, bio, or avatar on their own actor
-re-fetch (typically within a day).
+Tidepool serves the current `Person` rather than sending `Update{Person}`,
+which Lemmy rejects. A peer can keep an inactive author's cached profile
+indefinitely. The following ages make an actor eligible for a refresh on
+lookup; they do not schedule a daily or hourly fetch.
+
+- Lemmy 0.19.20 and 1.0: 24 hours in release builds. A new post or comment
+  dereferences its author (`activitypub_federation`, `fetch/object_id.rs`).
+- PieFed 1.8.8 and PyLova 0.3.0: one day before `schedule_actor_refresh`
+  queues an asynchronous lookup.
+- Mbin 1.11.0: one hour before `findActorOrCreate` requests a refresh,
+  subject to the instance's rate limiter.
+
+`TestNativeAvatar_PersonIcon` checks the served `Person`, image bytes and
+post author's avatar on first delivery across all five lanes. Mbin needs
+`mediaType: image/webp` to recognize the extensionless avatar proxy URL.
+On Lemmy 0.19.20 the test also ages the cached author and checks replacements
+after a comment and a post.
+
+Removing the picture drops `icon` from Tidepool's document. A peer may
+retain its previous picture: Lemmy 0.19.20 kept the
+old URL even after refetching a document without `icon`.
 
 ## Cosmetic gaps
 

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -133,6 +134,60 @@ func TestServeActorDocument_Shape(t *testing.T) {
 		"published is the row's created_at")
 }
 
+func TestAvatarBackfillOutage(t *testing.T) {
+	svc, _ := newTestService(t, personasTestDB(t))
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		svc.fetchProfile = func(ctx context.Context, did string) (map[string]any, error) {
+			calls++
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		for range 20 {
+			go svc.backfillAvatar(t.Context(), "did:plc:one")
+		}
+		synctest.Wait()
+		assert.Equal(t, 1, calls)
+		for range cap(svc.avatarSlots) - 1 {
+			svc.avatarSlots <- struct{}{}
+		}
+		assert.False(t, svc.backfillAvatar(t.Context(), "did:plc:other"), "saturation must not queue unrelated requests")
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		svc.backfillAvatar(t.Context(), "did:plc:one")
+		assert.Equal(t, 1, calls, "repeated requests during the cooldown do not retry")
+		time.Sleep(time.Minute)
+		svc.backfillAvatar(t.Context(), "did:plc:one")
+		assert.Equal(t, 2, calls)
+	})
+}
+
+func TestServeActorDocument_AvatarInvalidThenAbsent(t *testing.T) {
+	svc, _ := newTestService(t, personasTestDB(t))
+	actor := mintTestActor(t, svc, testHandle)
+	svc.mediaBaseURL = "https://img.example"
+	calls := 0
+	svc.fetchProfile = func(context.Context, string) (map[string]any, error) {
+		calls++
+		if calls == 1 {
+			return map[string]any{"avatar": "broken"}, nil
+		}
+		return nil, nil
+	}
+	for i, checked := range []bool{false, false, true, true} {
+		if i == 2 {
+			svc.avatarRetry.Remove(actor.DID)
+		}
+		rec := serveOnUserOrigin(svc, http.MethodGet, actorPath(actor.DID), nil)
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.NotContains(t, decodeJSON(t, rec), "icon")
+		cached, err := svc.actors.GetByDID(t.Context(), actor.DID)
+		require.NoError(t, err)
+		assert.Equal(t, checked, cached.AvatarChecked)
+	}
+	assert.Equal(t, 2, calls, "cache the confirmed absence, not the malformed response")
+}
+
 func TestServeActorDocument_AvatarBackfillRespectsRemoval(t *testing.T) {
 	database := personasTestDB(t)
 	svc, _ := newTestService(t, database)
@@ -141,11 +196,8 @@ func TestServeActorDocument_AvatarBackfillRespectsRemoval(t *testing.T) {
 	calls := 0
 	svc.fetchProfile = func(ctx context.Context, did string) (map[string]any, error) {
 		calls++
-		if calls == 1 {
-			return nil, context.DeadlineExceeded
-		}
 		// A Jetstream deletion lands while the old record is in flight.
-		require.NoError(t, svc.actors.UpdateProfile(ctx, did, store.APActorProfile{}))
+		assert.NoError(t, svc.actors.UpdateProfile(ctx, did, store.APActorProfile{}))
 		return map[string]any{"avatar": map[string]any{
 			"mimeType": "image/png", "ref": map[string]any{"$link": "bafkreihak3l6grklnl53pnqjtrwfph7wyojvrsaazb7nmptucuhobephqy"},
 		}}, nil
@@ -155,7 +207,17 @@ func TestServeActorDocument_AvatarBackfillRespectsRemoval(t *testing.T) {
 		require.Equal(t, http.StatusOK, rec.Code)
 		assert.NotContains(t, decodeJSON(t, rec), "icon")
 	}
-	assert.Equal(t, 2, calls, "retry a timeout, but not a known removal")
+	assert.Equal(t, 1, calls, "a confirmed removal suppresses further reads")
+}
+
+func TestServeActorDocument_AvatarOriginChange(t *testing.T) {
+	svc, _ := newTestService(t, personasTestDB(t))
+	actor := mintTestActor(t, svc, testHandle)
+	path := "/img/avatar/plain/" + actor.DID + "/bafkreihak3l6grklnl53pnqjtrwfph7wyojvrsaazb7nmptucuhobephqy"
+	require.NoError(t, svc.actors.BackfillAvatar(t.Context(), actor.DID, "https://old.example"+path))
+	svc.mediaBaseURL = "https://new.example"
+	rec := serveOnUserOrigin(svc, http.MethodGet, actorPath(actor.DID), nil)
+	assert.Equal(t, map[string]any{"type": "Image", "url": "https://new.example" + path, "mediaType": "image/webp"}, decodeJSON(t, rec)["icon"])
 }
 
 // TestServeActorDocument_ProfileCache covers the fields that appear once

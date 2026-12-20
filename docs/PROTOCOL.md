@@ -686,9 +686,16 @@ The Person's `icon` is an `Image` served from the Coves image proxy at
 removing the avatar or deleting the profile clears it. For existing users
 and profiles written before their first federated interaction, the first
 Person fetch reads `social.coves.actor.profile/self` from the user's PDS.
-Tidepool caches even a missing avatar. A failed read leaves the Person
-available and retries on the next fetch. Peers see changes when they
-refresh the Person.
+Tidepool caches a confirmed absence. Concurrent lookups share one read per
+DID. Each process allows eight simultaneous backfills, each with a three-second
+deadline. When busy, it serves the cached Person immediately. Failed reads
+and malformed avatar references enter a one-minute retry cooldown in a
+bounded, in-memory cache. Profile events bypass this cooldown.
+
+Avatar URLs use the current media origin even after a proxy move. A newly
+uploaded image can briefly return 404 until the AppView indexes it. Unlike
+attachments, an avatar does not hold up a post or comment. See [peer refresh
+and removal behavior](PEER_SUPPORT.md#outbound-profile-updates).
 
 The RSA private key is encrypted with `BRIDGE_KEK` (AES-256-GCM, bound to the
 DID) and never stored in plain text. Only the public PEM is published.

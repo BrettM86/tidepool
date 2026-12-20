@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -14,9 +16,56 @@ import (
 //
 // Neither enqueues anything. Lemmy has no Update{Person} handler — verified
 // against 0.19.20 and 1.0 main, it 400s — so an outbound profile activity
-// would be a guaranteed-failed delivery. Peers refresh through their own lazy
-// ≤24h actor refetch, which means this cache only has to be right when it is
-// READ.
+// would be a guaranteed-failed delivery. Peers refresh on their own schedule.
+
+func TestFetchProfile(t *testing.T) {
+	const uri = "at://" + dispatchNativeDID + "/social.coves.actor.profile/self"
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		wantError bool
+	}{
+		{"no avatar", 200, `{"uri":"` + uri + `","value":{"$type":"social.coves.actor.profile"}}`, false},
+		{"absent", 400, `{"error":"RecordNotFound"}`, false},
+		{"absent 404", 404, `{"error":"RecordNotFound"}`, false},
+		{"unrelated 404", 404, `{"error":"NotFound"}`, true},
+		{"outage", 503, `{"error":"RecordNotFound"}`, true},
+		{"malformed", 200, `{`, true},
+		{"other record", 200, `{"uri":"` + uri + `2","value":{}}`, true},
+		{"missing value", 200, `{"uri":"` + uri + `"}`, true},
+		{"wrong type", 200, `{"uri":"` + uri + `","value":{"$type":"app.bsky.actor.profile"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			mux.HandleFunc("/"+dispatchNativeDID, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = fmt.Fprintf(w, `{"service":[{"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":%q}]}`, server.URL+"/pds")
+			})
+			mux.HandleFunc("/pds/xrpc/com.atproto.repo.getRecord", func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, dispatchNativeDID, r.URL.Query().Get("repo"))
+				assert.Equal(t, CollectionProfile, r.URL.Query().Get("collection"))
+				assert.Equal(t, "self", r.URL.Query().Get("rkey"))
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			})
+			resolver, err := NewHandleResolver(ResolverOptions{PLCDirectoryURL: server.URL, HTTPClient: server.Client(), AllowInsecureStatusEndpoint: true})
+			require.NoError(t, err)
+			record, err := resolver.FetchProfile(t.Context(), dispatchNativeDID)
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			if tc.status == 200 {
+				assert.Equal(t, CollectionProfile, record["$type"])
+			} else {
+				assert.Nil(t, record)
+			}
+		})
+	}
+}
 
 func profileFrame(did, rev, operation string, fields string) []byte {
 	record := ""

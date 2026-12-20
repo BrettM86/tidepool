@@ -490,7 +490,8 @@ func (c *lemmy10Client) DeleteAccount(t *testing.T) {
 type lemmy10ListedPost struct {
 	Post    lemmyPostFields `json:"post"`
 	Creator struct {
-		ID int `json:"id"`
+		ID     int    `json:"id"`
+		Avatar string `json:"avatar"`
 	} `json:"creator"`
 }
 
@@ -872,6 +873,7 @@ func (c *lemmy10Client) PostByTitle(communityID int, title string) (post lemmyPo
 	}
 	for _, p := range posts {
 		if p.Post.Name == title {
+			p.Post.CreatorAvatar = p.Creator.Avatar
 			return p.Post, true, nil
 		}
 	}

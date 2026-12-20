@@ -14,8 +14,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bluesky-social/indigo/atproto/syntax"
+	lru "github.com/hashicorp/golang-lru/v2"
+	"golang.org/x/sync/singleflight"
 
 	"tidepool/internal/ap"
 	"tidepool/internal/errors"
@@ -119,6 +122,9 @@ type Service struct {
 	// mediaBaseURL is Options.MediaBaseURL.
 	mediaBaseURL string
 	fetchProfile func(context.Context, string) (map[string]any, error)
+	avatarFlight singleflight.Group
+	avatarSlots  chan struct{}
+	avatarRetry  *lru.Cache[string, time.Time]
 	// nativeCommunityFederation is Options.NativeCommunityFederation.
 	nativeCommunityFederation bool
 	logger                    *slog.Logger
@@ -154,6 +160,10 @@ func New(opts Options) (*Service, error) {
 			"so peers cannot deliver instance-wide activities (account deletions) here",
 			"user_origin", origin)
 	}
+	avatarRetry, err := lru.New[string, time.Time](4096)
+	if err != nil {
+		return nil, fmt.Errorf("create avatar retry cache: %w", err)
+	}
 	return &Service{
 		actors:     store.NewAPActors(opts.DB),
 		custodian:  opts.Custodian,
@@ -170,6 +180,8 @@ func New(opts Options) (*Service, error) {
 		groupCache:         opts.GroupCache,
 		mediaBaseURL:       opts.MediaBaseURL,
 		fetchProfile:       opts.FetchProfile,
+		avatarSlots:        make(chan struct{}, 8),
+		avatarRetry:        avatarRetry,
 		logger:             logger,
 
 		nativeCommunityFederation: opts.NativeCommunityFederation,

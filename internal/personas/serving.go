@@ -532,10 +532,10 @@ func (s *Service) handleActorDocument(w http.ResponseWriter, r *http.Request, di
 		return
 	}
 
-	if !actor.AvatarChecked && s.fetchProfile != nil && did != ModerationPersonDID && actor.Enabled && !actor.DeliveryPaused {
+	canBackfill := s.fetchProfile != nil && did != ModerationPersonDID && actor.Enabled && !actor.DeliveryPaused
+	if canBackfill && !actor.AvatarChecked && s.backfillAvatar(r.Context(), did) {
 		// A profile may predate the first federating interaction. Re-read after
 		// the network call so a concurrent removal or withdrawal wins.
-		s.backfillAvatar(r.Context(), did)
 		actor, err = s.actors.GetByDID(r.Context(), did)
 		if err != nil {
 			s.writeStoreError(w, r, err)
@@ -581,25 +581,61 @@ func (s *Service) handleActorDocument(w http.ResponseWriter, r *http.Request, di
 		doc["summary"] = actor.Summary
 	}
 	if actor.AvatarURL != "" {
-		// An Image object, not a bare URL string: Lemmy's parser rejects
-		// the string form.
-		doc["icon"] = map[string]any{"type": ap.TypeImage, "url": actor.AvatarURL}
+		icon := map[string]any{"type": ap.TypeImage, "url": actor.AvatarURL}
+		// A proxy move doesn't change the blob or generate a profile event.
+		if cached, err := url.Parse(actor.AvatarURL); err == nil && s.mediaBaseURL != "" && strings.HasPrefix(cached.Path, "/img/avatar/plain/"+did+"/") {
+			icon["url"] = s.mediaBaseURL + cached.EscapedPath()
+			// Mbin needs a media type for extensionless URLs. The avatar
+			// preset renders WebP regardless of the source blob's format.
+			icon["mediaType"] = "image/webp"
+		}
+		doc["icon"] = icon
 	}
 
 	writeJSON(w, ap.ContentTypeActivityJSON, doc)
 }
 
-func (s *Service) backfillAvatar(ctx context.Context, did string) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
+// backfillAvatar reports whether the caller waited on I/O and should re-read
+// the actor. Never queue a public key request behind unrelated profiles.
+func (s *Service) backfillAvatar(ctx context.Context, did string) bool {
+	result := s.avatarFlight.DoChan(did, func() (any, error) {
+		if until, ok := s.avatarRetry.Get(did); ok && time.Now().Before(until) {
+			return false, nil
+		}
+		select {
+		case s.avatarSlots <- struct{}{}:
+			defer func() { <-s.avatarSlots }()
+		default:
+			return false, nil
+		}
+		// One disconnected peer must not cancel the lookup for every waiter.
+		lookup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if err := s.loadAvatar(lookup, did); err != nil {
+			s.avatarRetry.Add(did, time.Now().Add(time.Minute))
+			s.logger.Warn("could not backfill actor avatar", "did", did, "error", err)
+		}
+		return true, nil
+	})
+	select {
+	case res := <-result:
+		return res.Val.(bool)
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *Service) loadAvatar(ctx context.Context, did string) error {
 	record, err := s.fetchProfile(ctx, did)
-	if err == nil {
-		media := apobject.MediaSource{BaseURL: s.mediaBaseURL, AuthorDID: did}
-		err = s.actors.BackfillAvatar(ctx, did, media.AvatarURL(record))
-	}
 	if err != nil {
-		s.logger.Warn("could not backfill actor avatar", "did", did, "error", err)
+		return err
 	}
+	media := apobject.MediaSource{BaseURL: s.mediaBaseURL, AuthorDID: did}
+	avatar := media.AvatarURL(record)
+	if _, present := record["avatar"]; present && avatar == "" {
+		return fmt.Errorf("invalid profile avatar")
+	}
+	return s.actors.BackfillAvatar(ctx, did, avatar)
 }
 
 // splitActorCollection splits rest ("{did}/{collection}") into the DID and a

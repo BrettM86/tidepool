@@ -11,9 +11,10 @@
 # Migrations: production does NOT migrate on server start. The migrate
 # one-shot and the server share one locally-built image; the server only
 # starts after a successful migration run (service_completed_successfully),
-# so the deploy command is a single targeted:
+# but Compose can remove the old server before that gate passes. Plan for
+# downtime and follow docs/DEPLOY.md, including its image rollback checks.
 #
-#   docker compose -f docker-compose.prod.yml up -d --build tidepool
+#   bash scripts/build-prod.sh && docker compose -f docker-compose.prod.yml up -d --no-build tidepool
 #
 # Follow list: communities.yaml is read through a DIRECTORY bind mount
 # (./:/repo:ro), not a single-file mount — docker pins single-file mounts to
@@ -36,8 +37,9 @@
 # Caddy edge. Tracked in FOLLOWUPS.md; acceptable at current scale.
 
 x-tidepool-image: &tidepool-image
-  build: .
+  # Only the archive build supplies this local alias. Fail if it is absent.
   image: tidepool:prod
+  pull_policy: never
 
 # journald keeps container logs across recreates (json-file logs are deleted
 # with the container); rotation is journald's SystemMaxUse. `docker logs`

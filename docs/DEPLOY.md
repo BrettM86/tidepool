@@ -62,30 +62,40 @@ AP_USER_ORIGIN=https://coves.social
 
 ### Deploy command
 
-Always name the service. Never run a bare `up -d`:
+**Plan for downtime.** Compose can remove the old container before migration
+finishes. `service_completed_successfully` gates only the replacement's
+start. A failed migration can leave the bridge offline. Production never
+migrates on server start; outside Compose, run `tidepool migrate` first.
+
+Before upgrading, check the migration notes, backup and [image rollback](#image-rollback)
+requirements. Record the running container's image ID and revision (older
+images may lack the label). Keep the image locally; do not prune it.
+
+```sh
+docker inspect -f '{{.Image}} {{index .Config.Labels "org.opencontainers.image.revision"}}' tidepool-prod
+```
+
+Serialize builds and deploys. Always name the service. Never run a bare `up -d`:
 
 ```sh
 cd /opt/tidepool && git pull --ff-only && bash scripts/build-prod.sh &&
   docker compose -f docker-compose.prod.yml up -d --no-build tidepool
 ```
 
-The build keeps `tidepool:<full Git SHA>` alongside `tidepool:prod`. Rebuilding
-the same revision can replace both tags. Record the image ID before upgrading.
-Check the container, not the alias, and confirm `running healthy` before
-treating the revision as live:
+The script builds a Git archive of HEAD, not the working directory, and
+checks that `tidepool:<full Git SHA>` and `tidepool:prod` identify the same
+local image and revision. Rebuilding the same revision can replace both tags.
+Compose neither builds nor pulls the bridge or migration image. Do not override
+the pull policy. For config-only recreates below, check that `docker image
+inspect -f '{{.Id}}' tidepool:prod` still matches the running image ID first:
+even a failed deploy can leave the alias pointing at a new build.
+
+Confirm `running healthy` and match the container's image ID and revision
+to the build output before treating the revision as live:
 
 ```sh
 docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}} {{.Image}} {{index .Config.Labels "org.opencontainers.image.revision"}}' tidepool-prod
 ```
-
-Check migration and federation safety under [Rollback](#rollback) before
-retagging a previous image as `tidepool:prod` and repeating the `up` step.
-
-The migrate one-shot and the server share one locally built image. The server
-starts only after the migration reports `service_completed_successfully`.
-If migration fails, check whether Compose already stopped the old container.
-The production server never migrates on start;
-outside compose, run `tidepool migrate` before starting it.
 
 Confirm the boot got past config:
 
@@ -93,6 +103,31 @@ Confirm the boot got past config:
 docker logs --tail 50 tidepool-prod | grep -E 'listening|config:'
 curl -sf localhost:8091/xrpc/_health
 ```
+
+### Image rollback
+
+On failure, check `docker compose -f docker-compose.prod.yml ps -a`,
+`docker logs tidepool-prod-migrate` and the health endpoint. Do not assume
+the old server is still running. Check which migrations committed and whether
+a non-transactional file partially applied (see [085–114](#migrations-085-to-114)).
+Prefer fixing forward and retrying the targeted `up` with the corrected image
+or configuration. For federation incidents use [outbound controls](#outbound-rollback)
+or [native community controls](#native-community-rollback) first.
+
+Only revert an image if the old migrator and server support the actual schema,
+current Compose file, `.env`, blob storage mode and queued federation work.
+An image change cannot undo deliveries, minted identities or database writes.
+If compatibility is unknown, stop and escalate. Do not run down migrations.
+
+From `/opt/tidepool`, set `PREVIOUS_IMAGE_ID` to the recorded `sha256:…` ID,
+not a mutable tag. Reuse the local image without pulling or rebuilding:
+
+```sh
+docker image tag "${PREVIOUS_IMAGE_ID:?set the recorded image ID}" tidepool:prod &&
+  docker compose -f docker-compose.prod.yml up -d --no-build tidepool
+```
+
+Repeat the [deploy checks](#deploy-command) against the recorded ID and revision.
 
 ---
 
@@ -151,7 +186,7 @@ actually made.
 ⚠️ **A held switch is a continuous write load.** The worker re-claims and
 re-parks each parked ordering-key head every `parkDelay` (5 seconds). That is
 one claim plus one `UPDATE` per parked head every 5 seconds, for as long as the
-switch is held. This is why [Rollback](#rollback) prefers `OUTBOUND_WORKERS=0`
+switch is held. This is why [outbound rollback](#outbound-rollback) prefers `OUTBOUND_WORKERS=0`
 for stopping everything. The reason is cost, not safety.
 
 `POST /admin/outbound/redrive` repairs poisoned deliveries, not parked ones.
@@ -692,7 +727,7 @@ What to look for:
   the gauges keep their previous values, so a growing sweep age with quiet
   gauges is a silent failure. The sweep only reports; it never repairs.
 
-### Rollback
+### Outbound rollback
 
 Roll back with kill switches, not by un-deploying. The steps are in escalation
 order. Step 1 is a `communities.yaml` edit plus
@@ -739,7 +774,7 @@ Do not roll back by cancelling deliveries. `POST /admin/outbound/cancel` is
 for consent withdrawal and community removal, and a cancelled delivery cannot
 be resumed the way a parked one can.
 
-Redeploy the previous image only if the failure is a code defect. For a
+Consider [image rollback](#image-rollback) only for a code defect. For a
 federation problem the kill switches act faster and raise no schema-version
 question.
 
@@ -793,13 +828,12 @@ Before turning it on:
      "SELECT did FROM ap_actors WHERE normalized_origin = 'coves.social' AND kind = 'person' AND local_part = 'moderation' AND did <> 'did:tidepool:moderation';"
    ```
 
-#### Migrations 085–114
+#### Migrations 085 to 114
 
 The deploy that brings this code runs migrations 085–114 (there is no 107
-or 112). The [deploy command](#deploy-command) is unchanged: the migrate
-one-shot runs them while the previous server still serves, and no
-maintenance window is needed. The new server starts only after 114
-completes.
+or 112). Allow a maintenance window for the [deploy command](#deploy-command):
+the bridge may be offline throughout these migrations. The new server starts
+only after all pending migrations complete.
 
 1. 085–106, 109, 111, 113 and 114 are transactional. Those that alter an
    existing table set `SET LOCAL lock_timeout = '5s'` and take only brief
@@ -817,8 +851,9 @@ completes.
    starts.
 
 If a lock timeout fails a transactional file, the migrate container exits
-non-zero, the file rolls back, the old server keeps running, and rerunning
-the deploy command resumes at that file.
+non-zero and that file rolls back. Earlier files remain committed. Check
+availability and resolve the lock before retrying the targeted `up` with
+the same image; migration resumes at that file.
 
 If 108 or 110 fails part way, a concurrent build may leave an `INVALID`
 index that `IF NOT EXISTS` would skip. Before rerunning, list the invalid
@@ -835,10 +870,6 @@ docker exec tidepool-prod-postgres psql -U tidepool -d tidepool -c \
 The rest of either file is safe to rerun. Both end with a check that raises
 while any of their indexes is `INVALID`, so a rerun over one fails instead
 of recording the file applied.
-
-Between 085 and the new server's start, the old binary does not recognise
-the renamed constraint, so a persona mint whose local part collides fails
-instead of taking `name-2`. The event retries and the new server mints it.
 
 #### Turn it on
 
@@ -905,9 +936,10 @@ The gauges `tidepool_outbound_hosts_in_outage`, `tidepool_outbound_hosts_dead`,
 `/admin/metrics` and refresh on each probe pass. See
 [PROTOCOL.md](PROTOCOL.md#dead-follower-shedding).
 
-#### Rollback
+#### Native community rollback
 
-Use the [emergency stops](#emergency-stops) first; they lose nothing.
+Prefer reversible delivery holds in [emergency stops](#emergency-stops).
+Disabling federation entirely skips some events that are not replayed.
 
 1. To stop federating entirely, set
    `NATIVE_COMMUNITY_FEDERATION_ENABLED=false` and run `up -d tidepool`.
@@ -915,8 +947,8 @@ Use the [emergency stops](#emergency-stops) first; they lose nothing.
    again serves the same actors and keys.
 2. Do not roll back the schema. The down migrations drop the federation
    tables and their data.
-3. Redeploy an image from before this branch only for a code defect the
-   switches cannot contain, and treat it as untested: it does not know
+3. Do not assume [image rollback](#image-rollback) to a pre-federation
+   build is safe: it does not know
    hosted Group deliveries, and it does not recognise the renamed
    `ap_actors` constraint, so a persona mint whose local part collides
    keeps failing instead of taking `name-2` until the new image is back.
@@ -1296,8 +1328,8 @@ copy. Never commit them; this repo is mirrored publicly.
 
 #### Switching to s3 mode
 
-Run from `/opt/tidepool`. The bridge keeps serving traffic throughout,
-except for the short `VACUUM FULL` in step 7.
+Run from `/opt/tidepool`. Allow for downtime during the deploy and recreate
+in steps 1 and 3, and a short stall during `VACUUM FULL` in step 7.
 
 1. **Deploy the release in postgres mode first**, with the usual
    [deploy command](#deploy-command) and no `BLOB_*` lines in `.env`. Migration

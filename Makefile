@@ -5,6 +5,10 @@ GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$
 
 .DEFAULT_GOAL := help
 
+.PHONY: release release-notes
+release release-notes: ## Create a local milestone tag or preview notes (VERSION=x.y.z)
+	@bash scripts/release.sh $@
+
 CYAN := \033[36m
 RESET := \033[0m
 GREEN := \033[32m

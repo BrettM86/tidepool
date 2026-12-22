@@ -65,14 +65,26 @@ AP_USER_ORIGIN=https://coves.social
 Always name the service. Never run a bare `up -d`:
 
 ```sh
-cd /opt/tidepool && git pull
-docker compose -f docker-compose.prod.yml up -d --build tidepool
+cd /opt/tidepool && git pull --ff-only && bash scripts/build-prod.sh &&
+  docker compose -f docker-compose.prod.yml up -d --no-build tidepool
 ```
 
+The build keeps `tidepool:<full Git SHA>` alongside `tidepool:prod`. Rebuilding
+the same revision can replace both tags. Record the image ID before upgrading.
+Check the container, not the alias, and confirm `running healthy` before
+treating the revision as live:
+
+```sh
+docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}} {{.Image}} {{index .Config.Labels "org.opencontainers.image.revision"}}' tidepool-prod
+```
+
+Check migration and federation safety under [Rollback](#rollback) before
+retagging a previous image as `tidepool:prod` and repeating the `up` step.
+
 The migrate one-shot and the server share one locally built image. The server
-starts only after the migration reports `service_completed_successfully`, so a
-failed migration leaves the old container running instead of starting a new one
-against an unmigrated schema. The production server never migrates on start;
+starts only after the migration reports `service_completed_successfully`.
+If migration fails, check whether Compose already stopped the old container.
+The production server never migrates on start;
 outside compose, run `tidepool migrate` before starting it.
 
 Confirm the boot got past config:

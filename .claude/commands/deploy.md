@@ -57,8 +57,7 @@ Cross-reference the pulled commits against the Service → Source Map. If a comm
 ### Step 5: Rebuild + restart (Go changes)
 
 ```sh
-ssh <PROD_HOST> "cd /opt/tidepool && docker compose -f docker-compose.prod.yml build tidepool"
-ssh <PROD_HOST> "cd /opt/tidepool && docker compose -f docker-compose.prod.yml up -d tidepool"
+ssh <PROD_HOST> "cd /opt/tidepool && bash scripts/build-prod.sh && docker compose -f docker-compose.prod.yml up -d --no-build tidepool"
 ```
 
 `up -d tidepool` re-runs `tidepool-migrate` first (shared image, `service_completed_successfully` gate) — the server only restarts on a successful migration. Never run bare `docker compose up -d` on prod.

@@ -208,6 +208,9 @@ Select another peer lane on demand with `PEER=lemmy10`, `PEER=piefed`,
 
 ## Self-hosting and documentation
 
+See the [changelog](CHANGELOG.md) and [release guide](RELEASING.md) for
+bridge milestones and upgrade notes.
+
 Production deploys via [docker-compose.prod.yml](docker-compose.prod.yml) and an
 `.env` derived from [.env.prod.example](.env.prod.example), with a declarative
 follow list ([communities.yaml](communities.yaml)) and a self-hosted relay and

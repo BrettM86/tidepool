@@ -5,10 +5,6 @@ GOLANGCI_LINT := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$
 
 .DEFAULT_GOAL := help
 
-.PHONY: release release-notes
-release release-notes: ## Create a local milestone tag or preview notes (VERSION=x.y.z)
-	@bash scripts/release.sh $@
-
 CYAN := \033[36m
 RESET := \033[0m
 GREEN := \033[32m
@@ -31,6 +27,12 @@ TEST_S3_ENV := TIDEPOOL_TEST_S3_ENDPOINT="$(TEST_S3_ENDPOINT)" \
 	TIDEPOOL_TEST_S3_REGION=us-east-1
 
 ##@ General
+
+.PHONY: release release-notes
+release: ## Create a local milestone tag (VERSION=x.y.z)
+release-notes: ## Preview milestone notes (VERSION=x.y.z)
+release release-notes:
+	@bash scripts/release.sh $@
 
 help: ## Show this help message
 	@echo ""

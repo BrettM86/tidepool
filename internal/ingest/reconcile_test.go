@@ -962,6 +962,7 @@ func TestParseFollowList_RepoFile(t *testing.T) {
 		{Host: "lemmy.dbzer0.com", SkipNSFW: true, RequestsPerSecond: 1},
 		{Host: "feddit.org", SkipNSFW: true, RequestsPerSecond: 1},
 		{Host: "startrek.website", SkipNSFW: true, RequestsPerSecond: 1},
+		{Host: "feddit.uk", SkipNSFW: true, RequestsPerSecond: 1},
 	}, list.Instances)
 	assert.False(t, list.Desires("https://sh.itjust.works/c/boysjerking", "sh.itjust.works", "", false))
 	assert.False(t, list.Desires("https://sh.itjust.works/c/combatvideos", "sh.itjust.works", "", false))
@@ -992,6 +993,8 @@ func TestParseFollowList_RepoFile(t *testing.T) {
 	assert.False(t, list.Desires("https://feddit.org/c/Ageplay", "feddit.org", "", true))
 	assert.True(t, list.Desires("https://startrek.website/c/risa", "startrek.website", "", false))
 	assert.False(t, list.Desires("https://startrek.website/c/somensfw", "startrek.website", "", true))
+	assert.True(t, list.Desires("https://feddit.uk/c/casualuk", "feddit.uk", "", false))
+	assert.False(t, list.Desires("https://feddit.uk/c/somensfw", "feddit.uk", "", true))
 	assert.Empty(t, list.OutboundDisabledHosts)
 	assert.Empty(t, list.OutboundDisabledCommunities)
 }

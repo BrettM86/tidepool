@@ -202,3 +202,10 @@ instances:
   - host: "startrek.website"
     skip_nsfw: true
     requests_per_second: 1
+  # added 2026-12-22 on request: fourteenth whole instance, UK news, culture
+  # and local discussion. Lemmy 0.19.22, 360 local communities, about 370
+  # monthly active users. None of the 324 publicly listed communities were
+  # NSFW-flagged; a name/title/description scan found nothing explicit.
+  - host: "feddit.uk"
+    skip_nsfw: true
+    requests_per_second: 1

@@ -227,3 +227,28 @@ var ErrBlobStoreUnavailable = errors.New("blob store unavailable")
 // IsBlobStoreUnavailable reports a blob store that failed because the byte
 // store or its database was unavailable.
 func IsBlobStoreUnavailable(err error) bool { return errors.Is(err, ErrBlobStoreUnavailable) }
+
+// ErrTooLarge marks a record or commit refused for its size.
+var ErrTooLarge = errors.New("too large")
+
+// TooLargeError reports a record or commit over a size limit. It is also
+// invalid input: the same value is refused however often it is retried.
+type TooLargeError struct {
+	What  string
+	Size  int
+	Limit int
+}
+
+func (e TooLargeError) Error() string {
+	return fmt.Sprintf("%s too large: %d exceeds the limit of %d", e.What, e.Size, e.Limit)
+}
+
+// Unwrap makes errors.Is true for both ErrTooLarge and ErrInvalidInput.
+func (e TooLargeError) Unwrap() []error { return []error{ErrTooLarge, ErrInvalidInput} }
+
+func NewTooLargeError(what string, size, limit int) error {
+	return TooLargeError{What: what, Size: size, Limit: limit}
+}
+
+// IsTooLarge reports whether err is, wraps, or unwraps to ErrTooLarge.
+func IsTooLarge(err error) bool { return errors.Is(err, ErrTooLarge) }

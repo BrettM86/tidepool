@@ -268,8 +268,10 @@ func originalAuthorOf(author *store.BridgedActor, authorDoc *ap.Object) map[stri
 	// would let any remote host hang an arbitrary display name on a real
 	// account in a field consumers render. A document that asserts no name
 	// leaves the field absent: an absence is not licence to substitute one.
-	if authorDoc != nil && authorDoc.Name != "" {
-		out["displayName"] = authorDoc.Name
+	if authorDoc != nil {
+		if displayName := truncateText(authorDoc.Name, 64, 640); displayName != "" {
+			out["displayName"] = displayName
+		}
 	}
 	return out
 }
@@ -902,13 +904,19 @@ func (m *Materializer) mediaSubjectURI(ctx context.Context, did, collection, rke
 	return subjectURI, nil
 }
 
+// maxLinkURIBytes is the length limit of the lexicon's format:"uri".
+const maxLinkURIBytes = 8192
+
 // isSafeLinkScheme restricts bridge-authored clickable URIs (external
-// embeds, link facets) to http/https. The lexicon's format:"uri" accepts
-// javascript:/data:/vbscript:, which a downstream client rendering the
-// remote-actor-controlled link as clickable would treat as a scripting URI.
-// Fail closed: an unsafe scheme drops the embed or facet rather than
-// erroring the whole record.
+// embeds, link facets) to http/https of at most maxLinkURIBytes. The
+// lexicon's format:"uri" accepts javascript:/data:/vbscript:, which a
+// downstream client rendering the remote-actor-controlled link as clickable
+// would treat as a scripting URI. Fail closed: an unsafe scheme or an
+// overlong URI drops the embed or facet rather than erroring the whole record.
 func isSafeLinkScheme(uri string) bool {
+	if len(uri) > maxLinkURIBytes {
+		return false
+	}
 	lower := strings.ToLower(strings.TrimSpace(uri))
 	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
 }

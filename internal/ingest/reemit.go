@@ -181,6 +181,12 @@ func reemitRepo(ctx context.Context, repos RepoReemitter, bans StandingBanReader
 				continue
 			}
 		}
+		// A stored record over today's limits would be deleted and then
+		// refused by the recreate.
+		if err := repo.CheckRecord(e.Value); err != nil {
+			res.Error = fmt.Sprintf("check %s/%s: %v", e.Collection, e.Rkey, err)
+			return res
+		}
 		if _, err := repos.DeleteRecord(ctx, did, e.Collection, e.Rkey); err != nil {
 			// A vanished record (raced by a concurrent scrub) is fine to
 			// skip; anything else aborts this repo so the operator sees it.

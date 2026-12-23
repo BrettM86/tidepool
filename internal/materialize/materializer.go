@@ -17,6 +17,7 @@
 package materialize
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -868,7 +869,18 @@ func (m *Materializer) carryForwardFields(ctx context.Context, did, collection, 
 			// Page is proposed by whoever delivered the update, so rebuilding
 			// provenance from it would let one delivery reattribute a post to
 			// somebody who never wrote it.
+			// Only the display name's length cap is applied again, for posts
+			// stored before it existed.
 			if author, ok := stored["originalAuthor"]; ok {
+				if fields, ok := author.(map[string]any); ok {
+					if name, ok := fields["displayName"].(string); ok {
+						if name = truncateText(name, 64, 640); name != "" {
+							fields["displayName"] = name
+						} else {
+							delete(fields, "displayName")
+						}
+					}
+				}
 				record["originalAuthor"] = author
 			}
 		}
@@ -887,11 +899,15 @@ func (m *Materializer) carryForwardFields(ctx context.Context, did, collection, 
 // validateRecord checks the record against the vendored Coves lexicons —
 // the same indigo validator Coves' own lexicon tooling runs. In strict mode
 // (dev/tests) a failure is an error; otherwise it is logged loudly and the
-// record proceeds (visibility without dropping content in production).
+// record proceeds (visibility without dropping content in production). A record
+// over a size limit is an error in both modes (errors.IsTooLarge).
 func (m *Materializer) validateRecord(record map[string]any) error {
 	recordType, _ := record["$type"].(string)
 	if recordType == "" {
 		return errors.NewValidationError("record", "must carry a non-empty $type")
+	}
+	if err := repo.CheckRecord(record); err != nil {
+		return fmt.Errorf("materialize: check record: %w", err)
 	}
 	data, err := jsonRoundTrip(record)
 	if err != nil {
@@ -916,13 +932,19 @@ func (m *Materializer) validateRecord(record map[string]any) error {
 // jsonRoundTrip re-parses a record through the atproto data model
 // (atdata.UnmarshalJSON), which is the shape indigo's lexicon validator
 // expects: blob refs become typed atdata.Blob values, $link maps become
-// CIDLinks, and numbers become int64.
+// CIDLinks, and numbers become int64. HTML characters are left unescaped: the
+// six-byte escapes would push a legal record over UnmarshalJSON's size limit.
 func jsonRoundTrip(record map[string]any) (map[string]any, error) {
-	raw, err := json.Marshal(record)
-	if err != nil {
+	var raw bytes.Buffer
+	encoder := json.NewEncoder(&raw)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(record); err != nil {
 		return nil, err
 	}
-	return atdata.UnmarshalJSON(raw)
+	if raw.Len() > atdata.MAX_JSON_RECORD_SIZE {
+		return nil, errors.NewTooLargeError("record JSON bytes", raw.Len(), atdata.MAX_JSON_RECORD_SIZE)
+	}
+	return atdata.UnmarshalJSON(raw.Bytes())
 }
 
 // recordDatetime renders a timestamp in the atproto datetime format

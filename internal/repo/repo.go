@@ -229,14 +229,7 @@ func (m *Manager) PutRecordCAS(ctx context.Context, did, collection, rkey string
 }
 
 func (m *Manager) putRecord(ctx context.Context, did, collection, rkey string, record map[string]any, pre *casPrecondition, sideEffect TxSideEffect) (*CommitResult, error) {
-	if err := validateRecord(record); err != nil {
-		return nil, err
-	}
-	recordBytes, err := atdata.MarshalCBOR(record)
-	if err != nil {
-		return nil, fmt.Errorf("repo: encode record: %w", err)
-	}
-	c, err := cidForBlock(recordBytes)
+	c, recordBytes, err := encodeRecord(record)
 	if err != nil {
 		return nil, err
 	}
@@ -328,16 +321,9 @@ func (m *Manager) ApplyOpsTx(ctx context.Context, did string, ops []RecordOp, si
 		if op.Action != OpActionDelete {
 			// Same gate PutRecord applies, run here so a malformed record in
 			// op 5 cannot be discovered halfway through mutating the tree.
-			if err := validateRecord(op.Record); err != nil {
-				return nil, err
-			}
-			recordBytes, err := atdata.MarshalCBOR(op.Record)
+			c, recordBytes, err := encodeRecord(op.Record)
 			if err != nil {
-				return nil, fmt.Errorf("repo: encode record %s: %w", path, err)
-			}
-			c, err := cidForBlock(recordBytes)
-			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("repo: op %s: %w", path, err)
 			}
 			next.newCID, next.bytes = &c, recordBytes
 			use = KeyUseWrite
@@ -1068,6 +1054,36 @@ func validatePath(did, collection, rkey string) (string, syntax.DID, error) {
 		return "", "", errors.NewValidationError("rkey", err.Error())
 	}
 	return nsid.String() + "/" + parsedRKey.String(), parsedDID, nil
+}
+
+// maxRecordBytes caps one record's CBOR encoding.
+const maxRecordBytes = 1 << 20
+
+// CheckRecord reports why a write of record would be refused before any
+// commit work: a missing $type, an unencodable value, or its encoded size
+// (errors.IsTooLarge).
+func CheckRecord(record map[string]any) error {
+	_, _, err := encodeRecord(record)
+	return err
+}
+
+// encodeRecord validates record and returns its CID and CBOR bytes.
+func encodeRecord(record map[string]any) (cid.Cid, []byte, error) {
+	if err := validateRecord(record); err != nil {
+		return cid.Undef, nil, err
+	}
+	recordBytes, err := atdata.MarshalCBOR(record)
+	if err != nil {
+		return cid.Undef, nil, fmt.Errorf("repo: encode record: %w", err)
+	}
+	if len(recordBytes) > maxRecordBytes {
+		return cid.Undef, nil, errors.NewTooLargeError("record bytes", len(recordBytes), maxRecordBytes)
+	}
+	c, err := cidForBlock(recordBytes)
+	if err != nil {
+		return cid.Undef, nil, err
+	}
+	return c, recordBytes, nil
 }
 
 // validateRecord applies the checks record maps must pass before encoding:

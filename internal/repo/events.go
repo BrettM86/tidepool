@@ -75,14 +75,29 @@ type firehoseEvent struct {
 	blocks []blockformat.Block
 }
 
+// indigo's SyncSubscribeRepos_Commit.MarshalCBOR refuses Blocks over 2097152
+// bytes and Ops over 8192, and a stored event it refuses stops every
+// subscriber at that seq.
+const (
+	maxCommitCARBytes = 2 << 20
+	maxCommitOps      = 8192
+)
+
 // appendFirehoseEvent inserts the event row inside the commit transaction —
 // commit and event are atomic by construction, so the stream can never miss
-// a commit or observe one that later rolled back. It returns the seq cursor
-// postgres assigned to the event.
+// a commit or observe one that later rolled back. A commit over the frame
+// limits is refused (errors.IsTooLarge), which rolls it back. It returns the
+// seq cursor postgres assigned to the event.
 func appendFirehoseEvent(ctx context.Context, tx *sql.Tx, ev firehoseEvent) (int64, error) {
+	if len(ev.ops) > maxCommitOps {
+		return 0, errors.NewTooLargeError("commit ops", len(ev.ops), maxCommitOps)
+	}
 	carSlice, err := writeCARSlice(ev.commitCID, ev.blocks)
 	if err != nil {
 		return 0, err
+	}
+	if len(carSlice) > maxCommitCARBytes {
+		return 0, errors.NewTooLargeError("commit CAR bytes", len(carSlice), maxCommitCARBytes)
 	}
 	opsJSON, err := json.Marshal(ev.ops)
 	if err != nil {

@@ -640,6 +640,11 @@ func (b *Backfill) walk(ctx context.Context, community *store.Community) (stampe
 		case !hostGone && materialize.IsSkip(err):
 			skipped++
 			b.logger.Info("backfill item skipped", "community", community.APGroupID, "reason", err.Error())
+		case errors.IsTooLarge(err):
+			// The refusal is the same on every re-walk.
+			skipped++
+			b.logger.Warn("backfill item skipped: too large",
+				"community", community.APGroupID, "item", item.ID, "error", err)
 		default:
 			failures++
 			b.logger.Warn("backfill item failed", "community", community.APGroupID, "error", err)
@@ -1747,6 +1752,9 @@ func (b *Backfill) retryDeferredItem(ctx context.Context, item store.DeferredIte
 	case !hostGone && materialize.IsSkip(err):
 		b.logger.Info("backfill deferred item skipped",
 			"object", item.ObjectIRI, "community", item.CommunityAPID, "reason", err.Error())
+	case errors.IsTooLarge(err):
+		b.logger.Warn("backfill deferred item skipped: too large",
+			"object", item.ObjectIRI, "community", item.CommunityAPID, "error", err)
 	case hostGone || isOriginFailure(err):
 		return b.rescheduleDeferredItem(ctx, item, err)
 	default:

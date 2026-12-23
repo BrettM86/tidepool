@@ -14,7 +14,7 @@ import (
 )
 
 // TestSubscribeRepos_LargestAcceptedCommitIsDelivered: a commit whose CAR is
-// exactly the 2097152 bytes the manager accepts reaches a subscriber, and the
+// exactly the 2000000 bytes the manager accepts reaches a subscriber, and the
 // commit after it does too.
 func TestSubscribeRepos_LargestAcceptedCommitIsDelivered(t *testing.T) {
 	h := newHarness(t)
@@ -34,14 +34,14 @@ func TestSubscribeRepos_LargestAcceptedCommitIsDelivered(t *testing.T) {
 	stored, err := h.manager.ListEvents(ctx, measured.Seq-1, 1)
 	require.NoError(t, err)
 	require.Len(t, stored, 1)
-	largest := commit(testDID, 600000+2097152-len(stored[0].CAR))
+	largest := commit(testDID, 600000+2000000-len(stored[0].CAR))
 	next := putRecord(t, h, "after", "a small commit")
 
 	conn := h.dial(t, strconv.FormatInt(measured.Seq, 10))
 	frame := readFrame(t, conn, 5*time.Second)
 	require.NotNil(t, frame.RepoCommit)
 	assert.Equal(t, largest.Seq, frame.RepoCommit.Seq)
-	assert.Len(t, []byte(frame.RepoCommit.Blocks), 2097152)
+	assert.Len(t, []byte(frame.RepoCommit.Blocks), 2000000)
 	frame = readFrame(t, conn, 5*time.Second)
 	require.NotNil(t, frame.RepoCommit)
 	assert.Equal(t, next.Seq, frame.RepoCommit.Seq)

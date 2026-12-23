@@ -77,8 +77,8 @@ func TestOversizedRecordIsRefused(t *testing.T) {
 }
 
 // TestOversizedCommitIsRefused: records legal on their own whose commit CAR is
-// one byte over the 2097152 a subscribeRepos frame may carry. Acceptance of
-// exactly 2097152 is TestSubscribeRepos_LargestAcceptedCommitIsDelivered in
+// one byte over the 2000000 a relay accepts. Acceptance of
+// exactly 2000000 is TestSubscribeRepos_LargestAcceptedCommitIsDelivered in
 // internal/sync.
 func TestOversizedCommitIsRefused(t *testing.T) {
 	manager, database, _ := testManager(t)
@@ -105,7 +105,7 @@ func TestOversizedCommitIsRefused(t *testing.T) {
 	measuredCAR := len(eventsSince(t, manager, testOtherDID, measured.Seq-1)[0].CAR)
 	before := snapshotRepo(t, manager, database)
 
-	_, err = manager.ApplyOpsTx(ctx, testDID, batch(600000+2097153-measuredCAR), writeMarker(ctx, "oversized", nil))
+	_, err = manager.ApplyOpsTx(ctx, testDID, batch(600000+2000001-measuredCAR), writeMarker(ctx, "oversized", nil))
 	requireTooLarge(t, err)
 	assert.Equal(t, before, snapshotRepo(t, manager, database), "a refused commit changes nothing")
 	assert.Zero(t, markerCount(t, database), "the side effect's write does not survive the refusal")
@@ -137,10 +137,10 @@ func TestFirehoseEventOverTheOpCapIsRefused(t *testing.T) {
 	tx, err := database.BeginTx(t.Context(), nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
-	_, err = appendFirehoseEvent(t.Context(), tx, event(8192))
-	require.NoError(t, err, "8192 ops are accepted")
+	_, err = appendFirehoseEvent(t.Context(), tx, event(200))
+	require.NoError(t, err, "200 ops are accepted")
 
-	require.NotPanics(t, func() { _, err = appendFirehoseEvent(t.Context(), nil, event(8193)) },
-		"8193 ops must be refused before the transaction is used")
+	require.NotPanics(t, func() { _, err = appendFirehoseEvent(t.Context(), nil, event(201)) },
+		"201 ops must be refused before the transaction is used")
 	requireTooLarge(t, err)
 }

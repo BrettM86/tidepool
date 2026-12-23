@@ -75,12 +75,13 @@ type firehoseEvent struct {
 	blocks []blockformat.Block
 }
 
-// indigo's SyncSubscribeRepos_Commit.MarshalCBOR refuses Blocks over 2097152
-// bytes and Ops over 8192, and a stored event it refuses stops every
-// subscriber at that seq.
+// indigo's relay drops a commit over these limits (MaxMessageBlocksBytes and
+// MaxCommitOps in cmd/relay/relay/verify.go). They are below what
+// SyncSubscribeRepos_Commit.MarshalCBOR refuses (2097152 bytes, 8192 ops); a
+// stored event it refuses would stop every subscriber at that seq.
 const (
-	maxCommitCARBytes = 2 << 20
-	maxCommitOps      = 8192
+	maxCommitCARBytes = 2_000_000
+	maxCommitOps      = 200
 )
 
 // appendFirehoseEvent inserts the event row inside the commit transaction —

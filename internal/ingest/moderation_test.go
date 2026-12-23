@@ -391,6 +391,63 @@ func TestRestoreDeletesRemovalAndReacceptsAtomically(t *testing.T) {
 	assert.False(t, mapping.IsDeleted(), "a restored post's mapping is live")
 }
 
+// TestRestoreOverMarkdownLimitPreservesRemoval distinguishes a moderation
+// removal (live author record) from an author deletion (no record to keep).
+func TestRestoreOverMarkdownLimitPreservesRemoval(t *testing.T) {
+	h := newHarness(t)
+	post := setupModeratedPost(t, h)
+	ctx := context.Background()
+	const deleteID = "https://lemmy.world/activities/announce/delete/deep"
+	const undoID = "https://lemmy.world/activities/announce/undo/deep"
+	reason := "removed pending edit"
+	h.announceDeleteWithSummary(post.group, deleteID, pageID, &reason)
+	_, removalCID, err := h.manager.GetRecord(ctx, post.communityDID, materialize.CollectionRemoval, post.digestRKey)
+	require.NoError(t, err)
+
+	page := loadFixture(t, "page_lemmy_world.json")
+	page["source"] = map[string]any{"mediaType": "text/markdown", "content": strings.Repeat(">", 65) + "deep"}
+	h.serveObjectIRI(pageID, page)
+	h.announceUndoDelete(post.group, undoID, deleteID+"/delete", pageID, &reason)
+
+	require.NotNil(t, queuedEventOf(t, h, undoID).ProcessedAt)
+	mapping, err := h.objects.GetByAPID(ctx, pageID)
+	require.NoError(t, err)
+	assert.False(t, mapping.IsDeleted())
+	assert.Empty(t, h.tombstoneAnnouncers(pageID))
+	_, cid, err := h.manager.GetRecord(ctx, post.authorDID, materialize.CollectionPostV2, post.rkey)
+	require.NoError(t, err)
+	assert.Equal(t, post.postCID, cid)
+	_, cid, err = h.manager.GetRecord(ctx, post.communityDID, materialize.CollectionRemoval, post.digestRKey)
+	require.NoError(t, err)
+	assert.Equal(t, removalCID, cid)
+}
+
+func TestRestoreOverMarkdownLimitPreservesAuthorDeletion(t *testing.T) {
+	h := newHarness(t)
+	post := setupModeratedPost(t, h)
+	ctx := context.Background()
+	const deleteID = "https://lemmy.world/activities/announce/delete/author-deep"
+	const undoID = "https://lemmy.world/activities/announce/undo/author-deep"
+	h.announceDelete(post.group, deleteID, personID, pageID)
+	mapping, err := h.objects.GetByAPID(ctx, pageID)
+	require.NoError(t, err)
+	require.True(t, mapping.IsDeleted())
+
+	page := loadFixture(t, "page_lemmy_world.json")
+	page["source"] = map[string]any{"mediaType": "text/markdown", "content": strings.Repeat(">", 65) + "deep"}
+	h.serveObjectIRI(pageID, page)
+	h.announceUndoDeleteBy(post.group, undoID, deleteID+"/delete", pageID, personID, nil)
+
+	require.NotNil(t, queuedEventOf(t, h, undoID).ProcessedAt)
+	require.Positive(t, h.hitCountIRI(pageID))
+	mapping, err = h.objects.GetByAPID(ctx, pageID)
+	require.NoError(t, err)
+	assert.True(t, mapping.IsDeleted())
+	assert.Equal(t, []string{groupID}, h.tombstoneAnnouncers(pageID))
+	_, _, err = h.manager.GetRecord(ctx, post.authorDID, materialize.CollectionPostV2, post.rkey)
+	assert.True(t, errors.IsNotFound(err))
+}
+
 // TestALemmyCommunitysSummarylessUndoDeleteLeavesTheModeratorsRemoval: Lemmy
 // reads a summary-less Undo{Delete} as an author undelete, never an
 // un-remove. It checks only that the inner actor shares the post's domain

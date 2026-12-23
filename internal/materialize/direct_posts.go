@@ -76,6 +76,8 @@ func (m *Materializer) WriteDirectPost(ctx context.Context, page *ap.Object, com
 		converted := convertRichText(content, m.originPlatform(ctx, page), math.MaxInt32, math.MaxInt32)
 		body, whole := converted.text, converted.uncut
 		switch {
+		case converted.tooDeep:
+			return nil, ErrContentTooDeep
 		case len(whole) > apobject.MaximumPostContentBytes || graphemeCount(whole) > apobject.MaximumPostContentGraphemes:
 			return nil, ErrContentTooLong
 		case body != whole:

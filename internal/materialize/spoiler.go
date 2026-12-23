@@ -32,6 +32,10 @@ import (
 // the degradation (inner closes first) keeps every range well-formed.
 const spoilerParserPriority = 750 // between FencedCodeBlock (700) and Blockquote (800)
 
+const maxBlockDepth = 64
+
+var blockDepthExceeded = parser.NewContextKey()
+
 // spoilerOpenRe matches an opening fence, capturing the colon run and the
 // optional title. `\b` after the container name keeps ":::spoilered" from
 // opening a spoiler; a bare "::: spoiler" (no title) is valid and titleless.
@@ -53,6 +57,24 @@ func (n *spoilerNode) Dump(source []byte, level int) {
 	ast.DumpHelper(n, source, level, map[string]string{"Reason": n.Reason}, nil)
 }
 
+// Goldmark retains line state for every open ancestor before rendering.
+// Count the actual parent chain: OpenedBlocks can still include siblings
+// being closed. Stop at EOF on overflow so later lines cost nothing and
+// unmatched fences cannot turn hidden content into ordinary text.
+func exceedsBlockDepth(parent ast.Node, reader text.Reader, pc parser.Context) bool {
+	for depth := 0; parent.Parent() != nil; parent = parent.Parent() {
+		depth++
+		if depth == maxBlockDepth {
+			pc.Set(blockDepthExceeded, true)
+			line, _ := reader.Position()
+			end := len(reader.Source())
+			reader.SetPosition(line, text.NewSegment(end, end))
+			return true
+		}
+	}
+	return false
+}
+
 // spoilerBlockParser parses the container as a child-bearing block, so its
 // contents keep their normal markdown structure (images, emphasis, lists).
 type spoilerBlockParser struct{}
@@ -66,7 +88,7 @@ func (spoilerBlockParser) Open(parent ast.Node, reader text.Reader, pc parser.Co
 		return nil, parser.NoChildren
 	}
 	m := spoilerOpenRe.FindSubmatch(util.TrimRightSpace(line[pos:]))
-	if m == nil {
+	if m == nil || exceedsBlockDepth(parent, reader, pc) {
 		return nil, parser.NoChildren
 	}
 	// The fence line is metadata, not content: consume it whole so the title
@@ -254,6 +276,9 @@ func (p redditSpoilerBlockquoteParser) Open(parent ast.Node, reader text.Reader,
 	// goldmark sets BlockOffset for the current line just before Open.
 	line, _ := reader.PeekLine()
 	if pos := pc.BlockOffset(); pos >= 0 && redditSpoilerLineRe.Match(line[pos:]) {
+		return nil, parser.NoChildren
+	}
+	if exceedsBlockDepth(parent, reader, pc) {
 		return nil, parser.NoChildren
 	}
 	return p.BlockParser.Open(parent, reader, pc)

@@ -238,6 +238,7 @@ type imagePlacement struct {
 // survived intact. dropped counts the facets lost to the spoiler cut and the
 // facet cap.
 type richTextConversion struct {
+	tooDeep    bool
 	text       string
 	uncut      string
 	facets     []any
@@ -276,7 +277,14 @@ func convertRichText(md, platform string, maxGraphemes, maxBytes int) richTextCo
 	if platform == pylovaPlatform {
 		markdown = pylovaRichTextMarkdown
 	}
-	plain, spans, placements := richTextFromMarkdown(markdown, md)
+	source := []byte(md)
+	pc := parser.NewContext()
+	root := markdown.Parser().Parse(text.NewReader(source), parser.WithContext(pc))
+	if pc.Get(blockDepthExceeded) != nil {
+		// Never expose a rejected spoiler through the raw-text fallback.
+		return richTextConversion{tooDeep: true}
+	}
+	plain, spans, placements := renderRichText(root, source)
 	if strings.TrimSpace(plain) == "" {
 		stripped := truncateText(strings.TrimSpace(stripTags(md)), maxGraphemes, maxBytes)
 		return richTextConversion{text: stripped, uncut: stripped}
@@ -488,12 +496,10 @@ func countFacetRanges(spans []facetSpan) int {
 	return len(seen)
 }
 
-// richTextFromMarkdown parses markdown and renders it to plaintext plus raw
+// renderRichText renders the parsed document to plaintext plus raw
 // facet spans (unmerged, unsorted — finalizeFacets produces the wire form)
 // and the inline images' placements in body order.
-func richTextFromMarkdown(markdown goldmark.Markdown, md string) (string, []facetSpan, []imagePlacement) {
-	source := []byte(md)
-	root := markdown.Parser().Parse(text.NewReader(source))
+func renderRichText(root ast.Node, source []byte) (string, []facetSpan, []imagePlacement) {
 	c := &richTextConverter{source: source}
 	c.renderBlocks(root, 0)
 	rendered := c.b.String()

@@ -19,6 +19,8 @@ import (
 // directly to a hosted community, each for good. The comment record must
 // hold what the Group re-announces verbatim, so the text is never cut.
 var (
+	// ErrContentTooDeep means a spoiler or quote exceeded the block nesting limit.
+	ErrContentTooDeep = stderrors.New("materialize: markdown nesting exceeds the parser limit")
 	// ErrContentTooLong: the comment converts to text over the comment
 	// lexicon's bounds.
 	ErrContentTooLong = stderrors.New("materialize: comment content is over the lexicon's bounds")
@@ -94,6 +96,8 @@ func (m *Materializer) WriteDirectComment(ctx context.Context, note *ap.Object, 
 	converted := convertRichText(content, m.originPlatform(ctx, note), math.MaxInt32, math.MaxInt32)
 	body, whole := converted.text, converted.uncut
 	switch {
+	case converted.tooDeep:
+		return nil, ErrContentTooDeep
 	case whole == "":
 		return nil, ErrCommentEmpty
 	case len(whole) > apobject.MaximumCommentContentBytes || graphemeCount(whole) > apobject.MaximumCommentContentGraphemes:

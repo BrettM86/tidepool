@@ -499,21 +499,12 @@ func TestRichTextByteCapTruncation(t *testing.T) {
 	requireWholeLines(t, content, quote)
 }
 
-// TestRichTextDeepQuoteNestingBounded: recursion is depth-guarded, so a
-// nesting bomb converts quickly and without panic. Below the guard the
-// emitted levels still clamp at the lexicon's 6.
+// TestRichTextDeepQuoteNestingBounded keeps the lexicon level clamp independent of the parser limit.
 func TestRichTextDeepQuoteNestingBounded(t *testing.T) {
-	content, facets, _ := todayRichText(strings.Repeat("> ", 60)+"deep", "", 10000, 100000)
+	content, facets, _ := todayRichText(strings.Repeat("> ", 64)+"deep", "", 10000, 100000)
 	assert.Equal(t, "deep", content)
 	quote := requireOneFacet(t, facets, "blockquote")
 	assert.Equal(t, maxQuoteLevel, facetFeatures(t, quote)[0]["level"])
-
-	// 500 levels sails past maxRenderDepth: whatever comes out, it must come
-	// out fast, panic-free, and with every facet in bounds.
-	content, facets, _ = todayRichText(strings.Repeat("> ", 500)+"deep", "", 10000, 100000)
-	for _, f := range facets {
-		facetText(t, content, f)
-	}
 }
 
 // TestRichTextOverCapInputTruncated: input beyond maxBytes+parseSlack is cut
@@ -1137,14 +1128,24 @@ func TestRichTextBareURLTailTrimmed(t *testing.T) {
 	}
 }
 
-// TestRichTextDeepSpoilerNestingBounded mirrors the deep-quote guard: an
-// adversarial container nest must terminate against maxRenderDepth rather
-// than exhaust the stack, and every surviving facet must stay in bounds.
-func TestRichTextDeepSpoilerNestingBounded(t *testing.T) {
-	md := strings.Repeat("::: spoiler x\n", 5000) + "deep"
-	content, facets, _ := todayRichText(md, "", 10000, 100000)
-	for _, f := range facets {
-		facetText(t, content, f) // asserts bounds
+// TestRichTextBlockNestingLimit checks that quotes and spoilers share one budget.
+func TestRichTextBlockNestingLimit(t *testing.T) {
+	const fence = "::: spoiler\n"
+	content, facets, _ := todayRichText(strings.Repeat(fence, 64)+"secret", "", 10000, 100000)
+	require.Equal(t, "secret", content)
+	requireOneFacet(t, facets, "spoiler")
+
+	for _, md := range []string{
+		strings.Repeat(fence, 65),
+		strings.Repeat(">", 65),
+		strings.Repeat(fence, 32) + strings.Repeat(">", 33),
+		strings.Repeat(">", 64) + fence,
+	} {
+		for _, platform := range []string{"", pylovaPlatform} {
+			got := convertRichText("prefix\n\n"+md+"secret", platform, 10000, 100000)
+			require.True(t, got.tooDeep)
+			require.Empty(t, got.text, "neither partial text nor raw spoilers should escape")
+		}
 	}
 }
 

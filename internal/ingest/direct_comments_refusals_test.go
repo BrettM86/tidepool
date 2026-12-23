@@ -297,6 +297,18 @@ func TestDirectCommentRefusals(t *testing.T) {
 				return lemmyTestUser(w.h, groupFollowBobID, "bob"), groupFollowBobID, create
 			},
 			wantKey: "not_public"},
+		{name: "excessive spoiler nesting",
+			arrange: func(t *testing.T, w *groupFollowWorld) (*remoteActor, string, map[string]any) {
+				return lemmyTestUser(w.h, groupFollowBobID, "bob"), groupFollowBobID,
+					reply(830, groupFollowBobID, "https://lemmy.test/comment/9830", directPostObjectID,
+						strings.Repeat("::: spoiler\n", 20000))
+			},
+			wantKey: "malformed_body",
+			after: func(t *testing.T, w *groupFollowWorld) {
+				event := queuedEventOf(t, w.h, directCommentActivityID("create", 830))
+				assert.Equal(t, 1, event.Attempts)
+				assert.NotNil(t, event.ProcessedAt, "the queue must not retry the rejected body")
+			}},
 		{name: "more spoilers than the facet cap",
 			arrange: func(t *testing.T, w *groupFollowWorld) (*remoteActor, string, map[string]any) {
 				return lemmyTestUser(w.h, groupFollowBobID, "bob"), groupFollowBobID,

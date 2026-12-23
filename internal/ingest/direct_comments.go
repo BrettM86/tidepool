@@ -624,7 +624,7 @@ func (w *directCommentWrite) outcome(err error) error {
 		return w.h.refuseDirect(w.activity, w.signer, refusalTooManySpoilers)
 	case stderrors.Is(err, materialize.ErrCommentEmpty):
 		return w.h.refuseDirect(w.activity, w.signer, refusalCommentEmpty)
-	case stderrors.Is(err, materialize.ErrCommentUndated):
+	case stderrors.Is(err, materialize.ErrCommentUndated), stderrors.Is(err, materialize.ErrContentTooDeep):
 		return w.h.refuseDirect(w.activity, w.signer, refusalMalformedBody)
 	case stderrors.Is(err, materialize.ErrAuthorNotBridgeable):
 		w.h.logger.Info("direct comment refused: its author cannot be bridged", "activity", w.activity.ID, "error", err)

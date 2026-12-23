@@ -43,10 +43,11 @@ const defaultDirectPostMediaBudget = 45 * time.Second
 // outlast the inbox queue's lease.
 //
 // The record must hold what the Group later re-announces verbatim, so its
-// text is never cut: a title or content over the lexicon's bounds is
-// ErrContentTooLong, excessive block depth or work is ErrMarkdownLimit,
-// and more spoilers than facets fit is ErrTooManySpoilers. All are
-// checked before the author is minted; no published time is
+// text is never cut: a title or content over the lexicon's bounds, or a Page
+// with an AdmissionError, is ErrContentTooLong, excessive block depth or work
+// is ErrMarkdownLimit, and more spoilers than facets fit is
+// ErrTooManySpoilers. All are checked before the author is minted; no
+// published time is
 // ErrCommentUndated. An author EnsureActor skips is ErrAuthorNotBridgeable.
 // The author is bridged through EnsureActor (and so through the mint gate)
 // outside any transaction, as is the embed's media; then the record, its
@@ -55,6 +56,9 @@ func (m *Materializer) WriteDirectPost(ctx context.Context, page *ap.Object, com
 	sideEffect DirectCommentSideEffect) (*Result, error) {
 	if page == nil || page.ID == "" {
 		return nil, errors.NewValidationError("page", "must carry an AP object id")
+	}
+	if err := page.AdmissionError(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrContentTooLong, err)
 	}
 	rkey, err := recordRKey(page)
 	if IsSkip(err) {

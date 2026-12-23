@@ -571,6 +571,8 @@ Community takedowns:
   - 410 or a `Tombstone` body: a `moderator-discretion` removal record is
     written and the record kept, unless a removal record already stands, on
     any instance;
+  - a copy over a size or shape cap: nothing, and not retried (another fetch
+    would be refused the same way);
   - anything else (401/403, 429/5xx, any other 400, an off-authority
     redirect, a transport error, a dead instance): nothing; a later pass
     fetches it again. The pinned-authority GET does not report a gone host,
@@ -581,7 +583,7 @@ Community takedowns:
   reconcile pending for its own pass), when every kept object got one of
   the final outcomes above and every write succeeded. Until 72 hours
   (DeadHostAfter, used only by the reconcile) have passed since the first
-  pass, any fetch failure keeps it; after that, a pass whose only non-final
+  pass, any fetch failure to be retried keeps it; after that, a pass whose only non-final
   objects are fetch failures counts them `unreachable`, logs one warning
   naming their ap ids, changes nothing for them, and clears the mark. A failed write
   keeps the mark however old it is, and a fetch failure never deletes or
@@ -1640,6 +1642,11 @@ queue's jsonb column cannot hold:
   `id`, `actor` and `object`, each `to`, `cc` and `audience` entry, and an
   `Undo`'s inner `id`, `actor` and `object` (peers' IRIs are under 200
   bytes; a few-KB one cannot be a key of the `vote_events` indexes);
+- any other string longer than 2,048 bytes, unless it is text: `content`,
+  `summary`, `name`, `description`, `publicKeyPem`, `_misskey_content`,
+  `_misskey_summary`, or a value in `contentMap`, `summaryMap` or `nameMap`.
+  The parser clears an IRI over 8 KiB, so the gate cannot see one that the
+  re-announce would carry;
 - invalid UTF-8, a `\u0000` escape, or an unpaired surrogate escape;
 - objects and arrays nested deeper than 32 (the outermost object is depth
   1; the inbox door applies the same cap to every payload);

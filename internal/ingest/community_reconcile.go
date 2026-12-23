@@ -36,6 +36,9 @@ import (
 //     deleted (HandleDeleteRecord);
 //   - 410 or a Tombstone body: a moderator-discretion removal (RemovePost,
 //     RemoveBridgedComment), unless a removal record already stands;
+//   - a copy refused for being over a size or shape cap (ap.ErrPayloadShape):
+//     nothing, and not retried. It says neither that the object is live nor
+//     that it is gone, and another fetch would be refused the same way;
 //   - anything else (a transport failure, including a dead instance; 5xx/429;
 //     401/403; any other 400; an off-authority redirect): nothing, retried
 //     by a later pass. The pinned-authority fetch never reports host-gone, so
@@ -76,6 +79,7 @@ const (
 	OriginLive                       // 200 with the requested id and a content type ingest accepts for the collection
 	OriginGone404                    // 404, or Lemmy's 400 not-found code for the collection
 	OriginGone410                    // 410, or a 200 Tombstone body
+	OriginRefused                    // a body or field over a size or shape cap (ap.ErrPayloadShape); final, and changes nothing
 )
 
 // defaultCommunityReconcileInterval is Run's sweep period when none is set.
@@ -83,7 +87,8 @@ const defaultCommunityReconcileInterval = 10 * time.Minute
 
 // Community reconcile counters: each kept object a pass reaches adds to at
 // most one of the outcome counters (a gone answer under a standing removal
-// record adds to none), and each cleared marker adds one completed pass.
+// record and a copy refused for being over a cap add to none), and each
+// cleared marker adds one completed pass.
 var (
 	CommunityReconcileLive            = expvar.NewInt("tidepool_community_reconcile_live")
 	CommunityReconcileRestored        = expvar.NewInt("tidepool_community_reconcile_restored")
@@ -114,6 +119,9 @@ var (
 // couldnt_find_person, couldnt_find_community or the other collection's code
 // (Lemmy can return those while serializing an object that exists), is a
 // retry.
+//
+// A copy the client refused for being over a size or shape cap
+// (ap.ErrPayloadShape) is OriginRefused, not a retry.
 func ClassifyOrigin(collection, apID string, obj *ap.Object, err error) OriginState {
 	var refused ap.AccessRefusedError
 	switch {
@@ -134,6 +142,8 @@ func ClassifyOrigin(collection, apID string, obj *ap.Object, err error) OriginSt
 		return OriginRetry
 	case errors.IsNotFound(err):
 		return OriginGone404
+	case stderrors.Is(err, ap.ErrPayloadShape):
+		return OriginRefused
 	default:
 		return OriginRetry
 	}
@@ -427,6 +437,10 @@ func (r *CommunityReconciler) pass(ctx context.Context, pending store.PendingCom
 			fetchRetries = append(fetchRetries, mapping.APID)
 			continue
 		}
+		if state == OriginRefused {
+			r.logger.Warn("community reconcile: the origin's copy is over a size or shape cap; nothing changed for it",
+				"community", pending.DID, "ap_id", mapping.APID, "error", fetchErr)
+		}
 		counts.add(outcome)
 	}
 	if applyFailed {
@@ -481,7 +495,7 @@ func (r *CommunityReconciler) removedAgain(ctx context.Context, did string) (boo
 type reconcileOutcome int
 
 const (
-	outcomeNone reconcileOutcome = iota // a gone answer under a standing removal
+	outcomeNone reconcileOutcome = iota // a gone answer under a standing removal, or a copy refused for being over a cap
 	outcomeLive
 	outcomeRestored
 	outcomeDeleted
@@ -545,6 +559,8 @@ func (r *CommunityReconciler) apply(ctx context.Context, mapping *store.APObject
 		return outcomeDeleted, nil
 	case OriginGone410:
 		return r.remove(ctx, mapping, removalBefore)
+	case OriginRefused:
+		return outcomeNone, nil
 	default:
 		return outcomeRetry, nil
 	}

@@ -334,10 +334,11 @@ func (ib *Inbox) receive(w http.ResponseWriter, r *http.Request, covesInbox bool
 			return
 		case stderrors.Is(err, ap.ErrPayloadShape):
 			// The signer's actor (key) document exceeds the parser's shape
-			// budget (nesting depth, element count): definitive, since
-			// re-fetching yields the same document. Checked before
-			// IsValidation, which ErrPayloadShape also satisfies, so it is
-			// not reported as a bad signature. The body is never logged.
+			// budget (nesting depth, element count) or a size cap:
+			// definitive, since re-fetching yields the same document.
+			// Checked before IsValidation, which ErrPayloadShape also
+			// satisfies, so it is not reported as a bad signature. The
+			// body is never logged.
 			// The keyId is unverified and header-sized (up to 1 MiB), and
 			// err's text embeds it, so log a truncated keyId and host (an
 			// IPv6 zone identifier survives Hostname()) and a fixed reason
@@ -350,6 +351,10 @@ func (ib *Inbox) receive(w http.ResponseWriter, r *http.Request, covesInbox bool
 				reason = ap.ErrPayloadTooDeep.Error()
 			case stderrors.Is(err, ap.ErrPayloadTooManyElements):
 				reason = ap.ErrPayloadTooManyElements.Error()
+			case stderrors.Is(err, ap.ErrResponseTooLarge):
+				reason = ap.ErrResponseTooLarge.Error()
+			case stderrors.Is(err, ap.ErrFieldTooLarge):
+				reason = ap.ErrFieldTooLarge.Error()
 			}
 			ib.logger.Warn("inbox delivery rejected: signer key document payload shape",
 				"key_id", truncateUTF8(keyID, maxLoggedKeyIDBytes),

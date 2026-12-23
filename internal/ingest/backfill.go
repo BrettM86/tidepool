@@ -1404,7 +1404,8 @@ func embeddedTrusted(obj *ap.Object, sourceIRI string) bool {
 
 // fetchFromOrigin fetches obj from its origin with the self-asserted-id
 // binding. obj.Type, when known, selects Lemmy's not-found code. An object
-// the origin no longer has, or does not serve, is a skip.
+// the origin no longer has, or does not serve, or whose document is over a
+// size or shape cap, is a skip.
 func (b *Backfill) fetchFromOrigin(ctx context.Context, obj *ap.Object) (*ap.Object, error) {
 	fetched, err := b.fetcher.FetchObject(ctx, obj.ID)
 	switch {
@@ -1417,6 +1418,8 @@ func (b *Backfill) fetchFromOrigin(ctx context.Context, obj *ap.Object) (*ap.Obj
 		return nil, skip(obj.ID, "object is purged upstream")
 	case b.objectNotServed(ctx, obj.ID, err):
 		return nil, skip(obj.ID, "the origin host is up but does not serve the object")
+	case stderrors.Is(err, ap.ErrPayloadShape):
+		return nil, &materialize.SkipError{APID: obj.ID, Reason: "object is over a size or shape cap", Cause: err}
 	default:
 		// A host-gone error is returned as is (wrapped): the caller decides,
 		// once per failure, whether it was recorded into the host's streak

@@ -30,9 +30,11 @@ import (
 
 // Client defaults. All are overridable through ClientOptions.
 const (
-	// DefaultMaxResponseBytes caps AP response bodies. Lemmy objects are a
-	// few KB; a 50-item outbox page is a few hundred KB. Anything past a few
-	// MB is either abuse or a collection we should be paging through.
+	// DefaultMaxResponseBytes caps collection and collection page bodies, and
+	// is the default client-wide cap (the other fetches have lower caps, see
+	// MaxObjectResponseBytes). A 50-item outbox page is a few hundred KB.
+	// Anything past a few MB is either abuse or a collection we should be
+	// paging through.
 	DefaultMaxResponseBytes = 5 << 20 // 5 MiB
 	// DefaultPerHostRPS is the fetch rate per remote host of the gate a
 	// client without one builds.
@@ -183,7 +185,7 @@ func isConnectionLevelReason(reason string) bool {
 // answer also drops host from ctx's unreachable-host cache.
 func (c *Client) ProbeNodeInfo(ctx context.Context, host string) error {
 	probeURL := (&url.URL{Scheme: "https", Host: bracketIPv6Literal(host), Path: "/.well-known/nodeinfo"}).String()
-	body, err := c.getDedupedMode(ctx, probeURL, fetchModeObjectPinnedAuthority)
+	body, err := c.getDedupedMode(ctx, probeURL, fetchModeObjectPinnedAuthority, MaxDiscoveryResponseBytes)
 	if err != nil {
 		return fmt.Errorf("ap: probe nodeinfo of %s: %w", host, err)
 	}
@@ -208,17 +210,18 @@ func bracketIPv6Literal(host string) string {
 }
 
 // ErrCollectionTruncated marks a FetchCollection walk that stopped before
-// reaching the end of the collection (page cap or a next-pointer loop). It is
-// distinct from a clean completion so backfill (task 05) can resume or log
-// rather than silently miss older items. Use errors.As to recover the
-// *CollectionTruncatedError for the resume point.
+// reaching the end of the collection (page cap, a next-pointer loop, or a page
+// pointer over MaxIRIBytes). It is distinct from a clean completion so backfill
+// (task 05) can resume or log rather than silently miss older items. Use
+// errors.As to recover the *CollectionTruncatedError for the resume point.
 var ErrCollectionTruncated = stderrors.New("ap: collection truncated")
 
 // CollectionTruncatedError carries where a truncated walk stopped.
 type CollectionTruncatedError struct {
 	// Pages is how many pages were walked before stopping.
 	Pages int
-	// Next is the unfetched next-page IRI (empty if truncation was a loop).
+	// Next is the unfetched next-page IRI (empty if truncation was a loop or an
+	// oversized pointer).
 	Next string
 }
 
@@ -361,7 +364,8 @@ type ClientOptions struct {
 	// handled by Client itself; any CheckRedirect on this client is
 	// replaced.
 	HTTPClient *http.Client
-	// MaxResponseBytes caps AP object/collection response bodies.
+	// MaxResponseBytes caps every non-media response body, on top of the
+	// lower cap of each kind of fetch (MaxObjectResponseBytes, ...).
 	MaxResponseBytes int64
 	// MaxMediaBytes caps FetchMedia response bodies (avatars, banners, post
 	// images) independently of MaxResponseBytes, so raising the media
@@ -593,8 +597,12 @@ func guardedTransport(base http.RoundTripper, guard *egressGuard) http.RoundTrip
 //   - a redirect off the IRI's host ending at a non-JSON 2xx page (a dead
 //     instance parking every URL) → errors.IsHostGone (parked_redirect);
 //   - any other 2xx non-JSON page → NonJSONResponseError;
-//   - a body over ParseObject's shape caps → ErrPayloadShape, which
-//     errors.IsValidation (deterministic, so terminal: never re-fetch);
+//   - a body over ParseObject's shape caps → ErrPayloadShape, a 2xx JSON body
+//     over MaxObjectResponseBytes → ErrResponseTooLarge, and an object with an
+//     AdmissionError → that error (ErrFieldTooLarge). All are ErrPayloadShape
+//     and errors.IsValidation (deterministic, so terminal: never re-fetch). An
+//     actor that still has its id is returned instead, its AdmissionError set,
+//     so one already bridged keeps verifying signatures and refreshing;
 //   - the IsHostGone cases apply to FetchObject, FetchActor,
 //     FetchActorSameAuthorityReportingHostGone (every case but
 //     parked_redirect, whose off-host hop it refuses), FetchCollection
@@ -607,20 +615,20 @@ func guardedTransport(base http.RoundTripper, guard *egressGuard) http.RoundTrip
 //     reused for the rest of the walk;
 //   - other non-2xx → HTTPError.
 func (c *Client) FetchObject(ctx context.Context, iri string) (*Object, error) {
-	return c.fetchObject(ctx, iri, fetchModeObject)
+	return c.fetchObject(ctx, iri, fetchModeObject, MaxObjectResponseBytes)
 }
 
 // fetchObject is FetchObject parameterized by fetch mode (status mapping and
-// redirect policy — see fetchMode).
-func (c *Client) fetchObject(ctx context.Context, iri string, mode fetchMode) (*Object, error) {
-	obj, _, err := c.fetchObjectWithBody(ctx, iri, mode)
+// redirect policy — see fetchMode) and response cap in bytes.
+func (c *Client) fetchObject(ctx context.Context, iri string, mode fetchMode, responseCap int64) (*Object, error) {
+	obj, _, err := c.fetchObjectWithBody(ctx, iri, mode, responseCap)
 	return obj, err
 }
 
 // fetchObjectWithBody is fetchObject that also returns the raw response body,
 // for callers that must decide on what was on the wire rather than on the
 // decoded Object (FetchCollection's empty-document check).
-func (c *Client) fetchObjectWithBody(ctx context.Context, iri string, mode fetchMode) (*Object, []byte, error) {
+func (c *Client) fetchObjectWithBody(ctx context.Context, iri string, mode fetchMode, responseCap int64) (*Object, []byte, error) {
 	var cache *unreachableHostCache
 	if mode.reportsHostGone() && iriOnDefaultPort(iri) {
 		// A verdict is about the host's default port: a fetch on another
@@ -632,7 +640,7 @@ func (c *Client) fetchObjectWithBody(ctx context.Context, iri string, mode fetch
 			return nil, nil, fmt.Errorf("ap: GET %s: %w: %w", iri, verdict, ErrCachedHostVerdict)
 		}
 	}
-	body, err := c.getDedupedMode(ctx, iri, mode)
+	body, err := c.getDedupedMode(ctx, iri, mode, responseCap)
 	if err != nil {
 		cache.record(err)
 		return nil, nil, err
@@ -644,6 +652,9 @@ func (c *Client) fetchObjectWithBody(ctx context.Context, iri string, mode fetch
 	}
 	if obj.IsTombstone() {
 		return nil, nil, errors.NewTombstonedError("ap_object", iri)
+	}
+	if err := obj.AdmissionError(); err != nil && (!obj.IsActor() || obj.ID == "") {
+		return nil, nil, fmt.Errorf("ap: fetch %s: %w", iri, err)
 	}
 	return obj, body, nil
 }
@@ -658,7 +669,7 @@ func (c *Client) fetchObjectWithBody(ctx context.Context, iri string, mode fetch
 // serves 410. Same-authority redirects (a path move within the origin) are
 // still followed; ordinary fetches keep the permissive redirect behavior.
 func (c *Client) FetchObjectSameAuthority(ctx context.Context, iri string) (*Object, error) {
-	return c.fetchObject(ctx, iri, fetchModeObjectPinnedAuthority)
+	return c.fetchObject(ctx, iri, fetchModeObjectPinnedAuthority, MaxObjectResponseBytes)
 }
 
 // RefusesRedirects reports whether every non-media fetch refuses redirects
@@ -673,7 +684,8 @@ func SameAuthority(a, b string) bool { return sameAuthority(a, b) }
 
 // FetchActor fetches an AP actor document and validates that it is one
 // (Group/Person/Application/Service with an id). A gone host maps to
-// errors.IsHostGone as in FetchObject.
+// errors.IsHostGone as in FetchObject. The returned actor may carry an
+// AdmissionError; a caller about to bridge it must check.
 func (c *Client) FetchActor(ctx context.Context, iri string) (*Object, error) {
 	return c.fetchActor(ctx, iri, fetchModeObject)
 }
@@ -704,7 +716,7 @@ func (c *Client) FetchActorSameAuthorityReportingHostGone(ctx context.Context, i
 
 // fetchActor is FetchActor parameterized by fetch mode.
 func (c *Client) fetchActor(ctx context.Context, iri string, mode fetchMode) (*Object, error) {
-	obj, err := c.fetchObject(ctx, iri, mode)
+	obj, err := c.fetchObject(ctx, iri, mode, MaxActorResponseBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -723,7 +735,8 @@ func (c *Client) fetchActor(ctx context.Context, iri string, mode fetchMode) (*O
 // single OrderedCollection with orderedItems) and paged collections
 // (first/next chains, Mastodon style). Paging stops after MaxCollectionPages
 // pages, when next is absent, or when visit returns an error (ErrStop stops
-// silently; anything else propagates).
+// silently; anything else propagates). A next or first pointer over
+// MaxIRIBytes cannot be followed, so it ends the walk as truncated.
 func (c *Client) FetchCollection(ctx context.Context, iri string, visit func(*Object) error) error {
 	return c.fetchCollection(ctx, iri, fetchModeObject, visit)
 }
@@ -744,7 +757,7 @@ func (c *Client) FetchCollectionSameAuthority(ctx context.Context, iri string, v
 // fetchCollection is FetchCollection parameterized by fetch mode. A mode that
 // pins the authority also binds the collection id and every page IRI to iri.
 func (c *Client) fetchCollection(ctx context.Context, iri string, mode fetchMode, visit func(*Object) error) error {
-	coll, body, err := c.fetchObjectWithBody(ctx, iri, mode)
+	coll, body, err := c.fetchObjectWithBody(ctx, iri, mode, DefaultMaxResponseBytes)
 	if err != nil {
 		return err
 	}
@@ -788,6 +801,8 @@ func (c *Client) fetchCollection(ctx context.Context, iri string, mode fetchMode
 		switch {
 		case page.Next != nil && page.Next.ID != "":
 			nextIRI = page.Next.ID
+		case page.Next.AdmissionError() != nil:
+			return &CollectionTruncatedError{Pages: pageCount}
 		case len(page.Items)+len(page.OrderedItems) == 0 && page.First != nil:
 			// A collection header without inline items: descend into first,
 			// which may be an inline page object or a bare IRI.
@@ -801,6 +816,9 @@ func (c *Client) fetchCollection(ctx context.Context, iri string, mode fetchMode
 					seen[page.ID] = true
 				}
 				continue
+			}
+			if first.AdmissionError() != nil {
+				return &CollectionTruncatedError{Pages: pageCount}
 			}
 			nextIRI = first.ID
 		}
@@ -824,7 +842,7 @@ func (c *Client) fetchCollection(ctx context.Context, iri string, mode fetchMode
 				fmt.Sprintf("collection page %s is not on the authority of %s", nextIRI, iri))
 		}
 
-		page, err = c.fetchObject(ctx, nextIRI, mode)
+		page, err = c.fetchObject(ctx, nextIRI, mode, DefaultMaxResponseBytes)
 		if err != nil {
 			return fmt.Errorf("ap: fetch collection page %s: %w", nextIRI, err)
 		}
@@ -1377,17 +1395,22 @@ func sameAuthority(a, b string) bool {
 // others. Each caller still selects on its own ctx.Done, so an individual
 // caller that cancels stops waiting immediately; it just doesn't poison the
 // shared request. Values from the caller's ctx are preserved for the fetch.
-func (c *Client) getDedupedMode(ctx context.Context, iri string, mode fetchMode) ([]byte, error) {
+//
+// responseCap is the kind of fetch's own body cap in bytes; a lower
+// client-wide cap wins.
+func (c *Client) getDedupedMode(ctx context.Context, iri string, mode fetchMode, responseCap int64) ([]byte, error) {
+	responseCap = min(responseCap, c.maxResponseBytes)
 	// The dedupe key includes the mode: a pinned-authority fetch must never
 	// share the result of a plain fetch for the same IRI (the plain fetch may
 	// have followed a cross-authority redirect the pinned one forbids). It
 	// includes the class too, so a higher class never waits on a lower
-	// class's turn.
-	key := fmt.Sprintf("%d\x00%d\x00%s", hostgate.ClassFrom(ctx), mode, iri)
+	// class's turn, and the response cap, so an object fetch and a collection
+	// fetch of one IRI each apply their own.
+	key := fmt.Sprintf("%d\x00%d\x00%d\x00%s", hostgate.ClassFrom(ctx), mode, responseCap, iri)
 	ch := c.inflight.DoChan(key, func() (any, error) {
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.requestBudget)
 		defer cancel()
-		return c.get(fetchCtx, iri, mode)
+		return c.get(fetchCtx, iri, mode, responseCap)
 	})
 	select {
 	case <-ctx.Done():
@@ -1438,15 +1461,15 @@ func (mode fetchMode) pinsAuthority() bool {
 }
 
 // get performs a signed GET with retries, redirects, a gate turn per hop,
-// and the response-size cap, returning the response body. ctx is the request
-// budget: it bounds the turn waits and backoffs, and a sent request runs past
+// and responseCap, the body cap in bytes, returning the response body. ctx is
+// the request budget: it bounds the turn waits and backoffs, and a sent request runs past
 // it by the time spent waiting (see sendContext). A failure getOnce
 // attributes to the IRI's own host is wrapped as errors.HostGoneError only
 // once it is final: after the last attempt for a retryable class, at once for
 // a non-retryable one, or when a later attempt's turn is refused. A refused
 // turn after a remote failure returns that failure, not the refusal. A 429 is
 // not retried.
-func (c *Client) get(ctx context.Context, iri string, mode fetchMode) ([]byte, error) {
+func (c *Client) get(ctx context.Context, iri string, mode fetchMode, responseCap int64) ([]byte, error) {
 	var lastErr error
 	var lastReason string
 	var waited time.Duration
@@ -1459,7 +1482,7 @@ func (c *Client) get(ctx context.Context, iri string, mode fetchMode) ([]byte, e
 			}
 			return nil, err
 		}
-		body, retryable, err := c.getAttempt(ctx, iri, mode, &waited)
+		body, retryable, err := c.getAttempt(ctx, iri, mode, responseCap, &waited)
 		if err == nil {
 			return body, nil
 		}
@@ -1517,7 +1540,7 @@ func (e hostAttributedError) Unwrap() error { return e.err }
 // the first hop and only when the IRI uses its scheme's default port.
 func (c *Client) getOnce(ctx context.Context, iri string, mode fetchMode) (body []byte, retryable bool, err error) {
 	var waited time.Duration
-	return c.getAttempt(ctx, iri, mode, &waited)
+	return c.getAttempt(ctx, iri, mode, c.maxResponseBytes, &waited)
 }
 
 // sendContext returns the context one sent request runs on: ctx's deadline
@@ -1536,8 +1559,9 @@ func (c *Client) sendContext(ctx context.Context, waited time.Duration) (context
 // *waited, the running total across get's attempts. Every hop takes a turn of
 // ctx's class on the hop's host, allowed to create the host's stored row
 // except for a WebFinger lookup (Decided default 5 names object, actor and
-// collection GETs only).
-func (c *Client) getAttempt(ctx context.Context, iri string, mode fetchMode, waited *time.Duration) (body []byte, retryable bool, err error) {
+// collection GETs only). responseCap applies only to a 2xx JSON body: every
+// other answer keeps its own mapping whatever its size.
+func (c *Client) getAttempt(ctx context.Context, iri string, mode fetchMode, responseCap int64, waited *time.Duration) (body []byte, retryable bool, err error) {
 	class := hostgate.ClassFrom(ctx)
 	var turnOptions []hostgate.TurnOption
 	if mode != fetchModeWebFinger {
@@ -1667,7 +1691,7 @@ func (c *Client) getAttempt(ctx context.Context, iri string, mode fetchMode, wai
 			return nil, false, err
 		}
 
-		body, err := c.readBody(resp)
+		body, overCap, err := readBody(resp, responseCap)
 		if err != nil {
 			return nil, false, fmt.Errorf("ap: GET %s: %w", target, err)
 		}
@@ -1676,6 +1700,9 @@ func (c *Client) getAttempt(ctx context.Context, iri string, mode fetchMode, wai
 		case resp.StatusCode >= 200 && resp.StatusCode < 300:
 			mediaType := nonJSONMediaType(resp, body)
 			if mediaType == "" {
+				if overCap {
+					return nil, false, fmt.Errorf("ap: GET %s: over %d bytes: %w", target, responseCap, ErrResponseTooLarge)
+				}
 				return body, false, nil
 			}
 			switch {
@@ -1828,17 +1855,19 @@ func nonJSONMediaType(resp *http.Response, body []byte) string {
 	return mediaType
 }
 
-// readBody drains the response body through the size cap and closes it.
-func (c *Client) readBody(resp *http.Response) ([]byte, error) {
+// readBody reads at most limit bytes of the response body, plus one to tell
+// whether there is more, and closes it. overLimit reports that body is only
+// the first limit bytes.
+func readBody(resp *http.Response, limit int64) (body []byte, overLimit bool, err error) {
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, c.maxResponseBytes+1))
+	body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, false, fmt.Errorf("read response: %w", err)
 	}
-	if int64(len(body)) > c.maxResponseBytes {
-		return nil, fmt.Errorf("response exceeds %d byte cap", c.maxResponseBytes)
+	if int64(len(body)) > limit {
+		return body[:limit], true, nil
 	}
-	return body, nil
+	return body, false, nil
 }
 
 // backoff sleeps before retry attempts (none before the first), honoring ctx.

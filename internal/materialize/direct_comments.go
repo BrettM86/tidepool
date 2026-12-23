@@ -60,10 +60,11 @@ type DirectCommentSideEffect func(ctx context.Context, tx *sql.Tx, commit Direct
 // it keeps its repo and key, and the commit carries the stored record's
 // reply refs forward over reply.
 //
-// The content is checked before the author is minted: excessive block
-// nesting or parsing work is ErrMarkdownLimit,
-// text over the lexicon's bounds is ErrContentTooLong, more spoilers than
-// facets fit is ErrTooManySpoilers, no text is ErrCommentEmpty and no
+// The content is converted whole and checked before the author is minted:
+// excessive block nesting or parsing work is ErrMarkdownLimit, text over the
+// lexicon's bounds, or a Note with an AdmissionError, is ErrContentTooLong,
+// more spoilers than facets fit is ErrTooManySpoilers, no text is
+// ErrCommentEmpty and no
 // published time ErrCommentUndated. An author EnsureActor skips is
 // ErrAuthorNotBridgeable (still a skip). The author is bridged through
 // EnsureActor (and so through the mint gate) outside any transaction; then
@@ -74,6 +75,9 @@ type DirectCommentSideEffect func(ctx context.Context, tx *sql.Tx, commit Direct
 // in one transaction.
 func (m *Materializer) WriteDirectComment(ctx context.Context, note *ap.Object, reply map[string]any, communityDID string,
 	sideEffect DirectCommentSideEffect) (*Result, error) {
+	if err := note.AdmissionError(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrContentTooLong, err)
+	}
 	rkey, err := recordRKey(note)
 	if IsSkip(err) {
 		return nil, fmt.Errorf("%w: %w", ErrCommentUndated, err)

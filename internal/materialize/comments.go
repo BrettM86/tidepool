@@ -2,6 +2,7 @@ package materialize
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 
 	"tidepool/internal/ap"
@@ -47,6 +48,9 @@ func (m *Materializer) MaterializeComment(ctx context.Context, note *ap.Object, 
 	if note.Type != ap.TypeNote {
 		return nil, errors.NewValidationError("note",
 			"object "+note.ID+" has type "+note.Type+", want Note")
+	}
+	if err := note.AdmissionError(); err != nil {
+		return nil, skipRefusedDocument(note.ID, "comment is over a size cap", err)
 	}
 	if note.InReplyTo == nil || note.InReplyTo.ID == "" {
 		return nil, skip(note.ID, "comment has no inReplyTo")
@@ -198,6 +202,8 @@ func (m *Materializer) collectUnmappedAncestors(ctx context.Context, note *ap.Ob
 			return nil, skip(note.ID, fmt.Sprintf("ancestor %s is tombstoned upstream", parentID))
 		case errors.IsNotFound(err):
 			return nil, skip(note.ID, fmt.Sprintf("ancestor %s is unavailable upstream", parentID))
+		case stderrors.Is(err, ap.ErrPayloadShape):
+			return nil, skipRefusedDocument(note.ID, fmt.Sprintf("ancestor %s is over a size or shape cap", parentID), err)
 		default:
 			return nil, fmt.Errorf("materialize: fetch ancestor %s of %s: %w", parentID, note.ID, err)
 		}

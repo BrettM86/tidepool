@@ -954,6 +954,7 @@ func markUnfollowOwed(ctx context.Context, communities store.Communities, did st
 // and addresses everything it sends with the lowercase public_url()
 // (models.py:822-824). The lowercase id is adopted only when it serves an actor
 // with that exact id and the same public key. The IRI is kept as given when
+// the given actor's key is missing or empty (ap clears a PEM over its cap), when
 // either spelling is definitively absent (not found, gone, not an actor) or the
 // lowercase IRI serves a different actor; every such fall-back is logged. Any
 // other fetch failure (timeout, 5xx, 429) is returned, so the subscribe fails
@@ -980,8 +981,8 @@ func (a *Admin) canonicalGroupIRI(ctx context.Context, groupIRI string) (string,
 			"community", groupIRI, "error", err)
 		return groupIRI, nil
 	}
-	if given.PublicKey == nil {
-		a.logger.Warn("canonical group IRI: given actor has no public key; keeping as given", "community", groupIRI)
+	if given.PublicKey == nil || strings.TrimSpace(given.PublicKey.PublicKeyPem) == "" {
+		a.logger.Warn("canonical group IRI: given actor has no usable public key; keeping as given", "community", groupIRI)
 		return groupIRI, nil
 	}
 	canonical, err := a.client.FetchActor(ctx, lowered)

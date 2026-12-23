@@ -568,10 +568,20 @@ var usernameIDNAProfile = idna.New(
 	idna.StrictDomainName(true), idna.ValidateLabels(true), idna.CheckJoiners(true),
 )
 
+// maxIDNAUsernameBytes bounds the usernames idnaLabel converts: normalizing,
+// mapping and encoding a long name costs more than linear time. The longest
+// spelling of a 63-byte label, 56 Hangul syllables decomposed, is 504 bytes.
+// A longer name padded with characters the mapping deletes loses its label.
+const maxIDNAUsernameBytes = 1024
+
 // idnaLabel accepts only a single punycode label whose mapped code points
 // are PVALID under RFC 5892. The lookup profile alone also accepts symbols
-// that IDNA2008 disallows, so its mapping must be checked separately.
+// that IDNA2008 disallows, so its mapping must be checked separately. A
+// username over maxIDNAUsernameBytes has no label.
 func idnaLabel(username string) string {
+	if len(username) > maxIDNAUsernameBytes {
+		return ""
+	}
 	mapped, err := usernameIDNAProfile.ToUnicode(norm.NFC.String(username))
 	if err != nil || strings.Contains(mapped, ".") {
 		return ""

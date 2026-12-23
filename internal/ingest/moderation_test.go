@@ -135,14 +135,15 @@ func (h *harness) announceDeleteBy(group *remoteActor, activityID, targetID, act
 
 // announceDeleteAs is announceDeleteBy with the inner Delete's id given
 // explicitly, so one inner Delete can be redelivered under a fresh Announce id
-// (inbox dedup drops a reused Announce id before the handler sees it).
-func (h *harness) announceDeleteAs(group *remoteActor, activityID, deleteID, targetID, actor string, summary *string) {
+// (inbox dedup drops a reused Announce id before the handler sees it). target
+// is the deleted object's id, or the object itself embedded.
+func (h *harness) announceDeleteAs(group *remoteActor, activityID, deleteID string, target any, actor string, summary *string) {
 	h.t.Helper()
 	inner := map[string]any{
 		"id":       deleteID,
 		"type":     "Delete",
 		"actor":    actor,
-		"object":   targetID,
+		"object":   target,
 		"audience": group.id,
 		"cc":       []any{group.id},
 	}

@@ -138,6 +138,13 @@ func skipMarkdownLimit(apID string) error {
 	return &SkipError{APID: apID, Reason: "markdown exceeds the block parser limits", Cause: ErrMarkdownLimit}
 }
 
+// skipRefusedDocument is a skip of apID because of a document over a size or
+// shape cap; cause is the ap refusal (an ap.ErrPayloadShape), which names the
+// field or response and its size.
+func skipRefusedDocument(apID, reason string, cause error) error {
+	return &SkipError{APID: apID, Reason: reason + ": " + cause.Error(), Cause: cause}
+}
+
 // ErrActorOptedOut is the Cause of a skip because the actor withholds
 // bridging consent (#nobridge/#nobot), so a caller can tell an opt-out from
 // the other skips.

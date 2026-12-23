@@ -74,7 +74,7 @@ func (c *Client) ResolveHandle(ctx context.Context, handle string) (actorURL str
 	query.Set("resource", acct)
 	webfingerURL := fmt.Sprintf("https://%s/.well-known/webfinger?%s", host, query.Encode())
 
-	body, err := c.getDedupedMode(ctx, webfingerURL, fetchModeWebFinger)
+	body, err := c.getDedupedMode(ctx, webfingerURL, fetchModeWebFinger, MaxDiscoveryResponseBytes)
 	if err != nil && c.guard.allowPrivate && isTransportFailure(err) {
 		// Local-federation fallback: when the SSRF guard is relaxed
 		// (ALLOW_PRIVATE_FETCH, dev/e2e only) the peer may be a plain-HTTP
@@ -87,7 +87,7 @@ func (c *Client) ResolveHandle(ctx context.Context, handle string) (actorURL str
 		// production: the guard is forced on there, so allowPrivate is
 		// always false.
 		httpURL := fmt.Sprintf("http://%s/.well-known/webfinger?%s", host, query.Encode())
-		httpBody, httpErr := c.getDedupedMode(ctx, httpURL, fetchModeWebFinger)
+		httpBody, httpErr := c.getDedupedMode(ctx, httpURL, fetchModeWebFinger, MaxDiscoveryResponseBytes)
 		switch {
 		case httpErr == nil:
 			body, err = httpBody, nil
@@ -126,7 +126,7 @@ func (c *Client) ResolveHandle(ctx context.Context, handle string) (actorURL str
 	var fallback string
 	var activityLinks []string
 	for _, link := range jrd.Links {
-		if link.Rel != "self" || link.Href == "" {
+		if link.Rel != "self" || link.Href == "" || len(link.Href) > MaxIRIBytes {
 			continue
 		}
 		if !hrefAuthorityMatches(link.Href, host) && !subjectMatches {
@@ -170,13 +170,15 @@ func (c *Client) ResolveHandle(ctx context.Context, handle string) (actorURL str
 // isTransportFailure reports whether a fetch error means the server never
 // gave a semantic HTTP answer (dial/TLS/read failure) — as opposed to a
 // mapped status (404 → NotFound, 410 → Tombstoned) or a preserved HTTPError
-// (401/403 in webfinger mode, 5xx, ...). Only transport failures may trigger
+// (401/403 in webfinger mode, 5xx, ...) or an answer over the response cap
+// (ErrPayloadShape). Only transport failures may trigger
 // the dev-only https→http webfinger fallback.
 func isTransportFailure(err error) bool {
 	var httpErr HTTPError
 	return !stderrors.As(err, &httpErr) &&
 		!errors.IsNotFound(err) &&
-		!errors.IsTombstoned(err)
+		!errors.IsTombstoned(err) &&
+		!stderrors.Is(err, ErrPayloadShape)
 }
 
 // hrefAuthorityMatches reports whether an href's authority (host:port) equals

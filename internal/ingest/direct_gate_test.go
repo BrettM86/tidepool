@@ -220,7 +220,7 @@ func TestGateDirectRouting(t *testing.T) {
 }
 
 // B2: the votes Lemmy 1.0 and Mbin send, addressed to a hosted Group the way
-// each addresses its community, pass the gate.
+// each addresses its community, pass the gate and directBodyRefusal.
 func TestGateDirectPeerFixtures(t *testing.T) {
 	lemmy10Like := func(t *testing.T) map[string]any {
 		announce := loadFixture(t, "lemmy-1.0.0-beta.3/in_announce_like_note.json")
@@ -277,8 +277,12 @@ func TestGateDirectPeerFixtures(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := gateDirect(gateParse(t, tc.activity(t)), tc.signer, gateHostedGroups)
+			activity := tc.activity(t)
+			got := gateDirect(gateParse(t, activity), tc.signer, gateHostedGroups)
 			assert.Equal(t, tc.want, got)
+			body, err := json.Marshal(activity)
+			require.NoError(t, err)
+			assert.Equal(t, directRefusal(""), directBodyRefusal(body, tc.want.Kind), "the readdressed body passes")
 		})
 	}
 }
@@ -673,6 +677,82 @@ func TestGateDirectPageRules(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, gateDirect(gateParse(t, tc.activity), gateBobID, gateHostedGroups))
+		})
+	}
+}
+
+// gateAndBodyRefusal runs activity through the gate and, as the gate must
+// admit it, through the body check on the same bytes.
+func gateAndBodyRefusal(t *testing.T, activity map[string]any) directRefusal {
+	t.Helper()
+	body, err := json.Marshal(activity)
+	require.NoError(t, err)
+	parsed, err := ap.ParseObject(body)
+	require.NoError(t, err)
+	verdict := gateDirect(parsed, gateBobID, gateHostedGroups)
+	require.True(t, verdict.admitted(), "the gate alone admits it: %+v", verdict)
+	return directBodyRefusal(body, verdict.Kind)
+}
+
+// The parser clears an IRI over ap.MaxIRIBytes, so the gate cannot see it;
+// the body check refuses the bytes the Group would re-announce.
+func TestDirectBodyRefusesIRIsTheParserClears(t *testing.T) {
+	long := gateIRIOfLength("https://elsewhere.test/", ap.MaxIRIBytes+1)
+	cases := []struct {
+		name     string
+		activity map[string]any
+	}{
+		{"Like cc", gateVote("Like", gateBobID, map[string]any{"audience": gateGroupID, "cc": []any{long}})},
+		{"Note tag href", gatePublicNote("Create", func(_, n map[string]any) {
+			n["tag"] = []any{map[string]any{"type": "Mention", "href": long, "name": "@x"}}
+		})},
+		{"Page url", gatePublicPage("Create", func(_, p map[string]any) { p["url"] = long })},
+		{"Page image url", gatePublicPage("Create", func(_, p map[string]any) {
+			p["image"] = map[string]any{"type": "Image", "url": long}
+		})},
+		{"Page attachment href", gatePublicPage("Create", func(_, p map[string]any) {
+			p["attachment"] = []any{map[string]any{"type": "Link", "href": long}}
+		})},
+		{"Page to", gatePublicPage("Create", func(_, p map[string]any) {
+			p["to"] = []any{gateGroupID, ap.PublicAudience, long}
+		})},
+		{"Page audience naming another community", gatePublicPage("Create", func(_, p map[string]any) {
+			p["audience"] = []any{gateGroupID, long}
+		})},
+		{"Undo of a Like by another actor", map[string]any{
+			"id": "https://lemmy.test/activities/undo/1", "type": "Undo", "actor": gateBobID, "audience": gateGroupID,
+			"object": gateVote("Like", long, nil),
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, refusalMalformedBody, gateAndBodyRefusal(t, tc.activity))
+		})
+	}
+}
+
+// Text longer than any IRI cap still passes the gate and the body check.
+func TestDirectLongTextIsAdmitted(t *testing.T) {
+	long := strings.Repeat("a", ap.MaxIRIBytes+1)
+	cases := []struct {
+		name string
+		edit func(page map[string]any)
+	}{
+		{"content", func(p map[string]any) { p["content"] = long }},
+		{"contentMap", func(p map[string]any) { p["contentMap"] = map[string]any{"en": long} }},
+		{"source content", func(p map[string]any) {
+			p["source"] = map[string]any{"content": long, "mediaType": "text/markdown"}
+		}},
+		{"summary", func(p map[string]any) { p["summary"] = long }},
+		{"name", func(p map[string]any) { p["name"] = long }},
+		{"attachment name", func(p map[string]any) {
+			p["attachment"] = []any{map[string]any{"type": "Image", "url": "https://lemmy.test/i.png", "name": long}}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			activity := gatePublicPage("Create", func(_, p map[string]any) { tc.edit(p) })
+			assert.Equal(t, directRefusal(""), gateAndBodyRefusal(t, activity))
 		})
 	}
 }

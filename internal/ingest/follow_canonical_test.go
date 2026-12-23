@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -112,6 +113,37 @@ func TestCanonicalGroupIRIKeepsGivenIRI(t *testing.T) {
 			map[string]string{"community": piefedMixedCaseGroupID}),
 			"the failure is logged; logs:\n%s", h.logs.String())
 	})
+}
+
+// TestCanonicalGroupIRINeedsAPublicKey: a given Group whose PEM is empty, or
+// was cleared for being over the 8192-byte cap, matches no lowercase Group.
+func TestCanonicalGroupIRINeedsAPublicKey(t *testing.T) {
+	for _, tc := range []struct {
+		name, givenPEM, loweredPEM string
+	}{
+		{name: "different keys, both over the cap", givenPEM: strings.Repeat("a", 8193), loweredPEM: strings.Repeat("b", 8193)},
+		{name: "given over the cap, lowercase empty", givenPEM: strings.Repeat("a", 8193)},
+		{name: "both empty"},
+		{name: "given only whitespace, lowercase empty", givenPEM: " \n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			for iri, pem := range map[string]string{piefedMixedCaseGroupID: tc.givenPEM, piefedGroupID: tc.loweredPEM} {
+				doc := piefedMixedCaseGroup(t)
+				doc["id"] = iri
+				doc["publicKey"] = map[string]any{"id": iri + "#main-key", "owner": iri, "publicKeyPem": pem}
+				h.serveObjectIRI(iri, doc)
+			}
+
+			got, err := h.admin.canonicalGroupIRI(context.Background(), piefedMixedCaseGroupID)
+
+			require.NoError(t, err)
+			assert.Equal(t, piefedMixedCaseGroupID, got, "the IRI is kept as given")
+			assert.True(t, hasLogRecord(h.logs.String(), "WARN",
+				"canonical group IRI: given actor has no usable public key; keeping as given",
+				map[string]string{"community": piefedMixedCaseGroupID}), "logs:\n%s", h.logs.String())
+		})
+	}
 }
 
 // subscribeMixedCaseAccepted subscribes with /c/TideTest to a PieFed fake

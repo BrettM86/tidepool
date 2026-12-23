@@ -228,6 +228,13 @@ type Object struct {
 	PartOf       string  `json:"partOf,omitempty"`
 	Items        Refs    `json:"items,omitempty"`
 	OrderedItems Refs    `json:"orderedItems,omitempty"`
+
+	// admissionErr, preferredUsernameRefused and optOutText are what the field
+	// caps recorded (see AdmissionError, PreferredUsernameRefused and
+	// OptOutText).
+	admissionErr             error
+	preferredUsernameRefused bool
+	optOutText               string
 }
 
 // objectAlias strips Object's methods so (un)marshalling the plain struct
@@ -237,7 +244,7 @@ type objectAlias Object
 // UnmarshalJSON accepts either a bare IRI string (decoding to an Object with
 // only ID set — how references appear on the wire) or a JSON object. This is
 // the core of tolerant string-or-object parsing: every *Object field gets it
-// for free.
+// for free, and so are the field caps (applyFieldCaps).
 func (o *Object) UnmarshalJSON(data []byte) error {
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 || string(data) == "null" {
@@ -249,6 +256,7 @@ func (o *Object) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		*o = Object{ID: iri}
+		o.applyFieldCaps()
 		return nil
 	}
 	if data[0] == '[' {
@@ -315,6 +323,7 @@ func (o *Object) UnmarshalJSON(data []byte) error {
 			o.Summary = text
 		}
 	}
+	o.applyFieldCaps()
 	return nil
 }
 
@@ -581,6 +590,7 @@ func (l *Link) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		*l = Link{Href: href}
+		l.applyFieldCaps()
 		return nil
 	}
 	type plain Link
@@ -589,6 +599,7 @@ func (l *Link) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*l = Link(p)
+	l.applyFieldCaps()
 	return nil
 }
 
@@ -748,15 +759,17 @@ const MaxObjectNestingDepth = 32
 // overall ceiling: total allocation also scales with body bytes (large
 // strings, invalid UTF-8, RawMessage re-copies) and nesting depth, which only
 // the caller's body limit bounds (maxInboxBodyBytes, 1 MiB, for the inbox;
-// DefaultMaxResponseBytes, 5 MiB, for fetches). The largest repo fixture
-// (outbox_lemmy_world.json) has 101 elements and a 50-item Lemmy outbox page
-// about 2,500, so 30000 leaves more than 10x headroom.
+// the per-kind response caps, at most 5 MiB, for fetches). The largest repo
+// fixture (outbox_lemmy_world.json) has 101 elements and a 50-item Lemmy
+// outbox page about 2,500, so 30000 leaves more than 10x headroom.
 const MaxObjectElements = 30000
 
-// ErrPayloadShape marks a payload ParseObject rejects for its shape (nesting
-// depth or element count over the caps). Shape rejections are deterministic,
-// so it wraps errors.ErrInvalidInput: fetch consumers classify them as
-// validation (terminal, never retried).
+// ErrPayloadShape marks a document refused for its shape or size: nesting
+// depth or element count over ParseObject's caps, a response body over its
+// cap (ErrResponseTooLarge) or a needed field over its cap
+// (ErrFieldTooLarge). These refusals are deterministic, so it wraps
+// errors.ErrInvalidInput: fetch consumers classify them as validation
+// (terminal, never retried).
 var ErrPayloadShape = fmt.Errorf("ap: payload shape rejected: %w", errors.ErrInvalidInput)
 
 // ErrPayloadTooDeep and ErrPayloadTooManyElements name which shape cap a
@@ -768,7 +781,9 @@ var (
 
 // ParseObject decodes an AP object from JSON, requiring that the payload is
 // a JSON object (not a bare string/array) nested no deeper than
-// MaxObjectNestingDepth and containing at most MaxObjectElements elements.
+// MaxObjectNestingDepth and containing at most MaxObjectElements elements. A
+// field over its size cap does not fail the parse: it is cut or cleared, and
+// AdmissionError reports the ones the object cannot be used without.
 func ParseObject(data []byte) (*Object, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || trimmed[0] != '{' {

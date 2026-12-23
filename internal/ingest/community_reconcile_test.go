@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,6 +67,16 @@ func TestClassifyOrigin_MapsTheOriginsAnswer(t *testing.T) {
 	answerJSON("/post/person-missing", http.StatusBadRequest, `{"error":"couldnt_find_person"}`)
 	answerJSON("/post/comment-missing", http.StatusBadRequest, `{"error":"couldnt_find_comment"}`)
 	answerJSON("/comment/post-missing", http.StatusBadRequest, `{"error":"couldnt_find_post"}`)
+	// Over the caps as literals: object response 3145728 bytes, content 524288.
+	overCapPadding := strings.Repeat("p", 3145728)
+	answerJSON("/post/large-body", http.StatusOK, `{"type":"Page","id":"`+origin.URL+`/post/large-body",`+
+		`"attributedTo":"`+origin.URL+`/u/author","name":"a post","padding":"`+overCapPadding+`"}`)
+	answerJSON("/comment/large-content", http.StatusOK, `{"type":"Note","id":"`+origin.URL+`/comment/large-content",`+
+		`"attributedTo":"`+origin.URL+`/u/author","content":"`+strings.Repeat("c", 524289)+`"}`)
+	answerJSON("/post/deep", http.StatusOK, `{"type":"Page","id":"`+origin.URL+`/post/deep","object":`+
+		strings.Repeat("[", 1000)+strings.Repeat("]", 1000)+`}`)
+	answerJSON("/post/large-404", http.StatusNotFound, `{"error":"`+overCapPadding+`"}`)
+	answerJSON("/post/large-410", http.StatusGone, `{"error":"`+overCapPadding+`"}`)
 	answer("/post/html-400", http.StatusBadRequest, "text/html", `<html><body>Bad Request</body></html>`)
 
 	closed := httptest.NewServer(http.NotFoundHandler())
@@ -109,6 +120,11 @@ func TestClassifyOrigin_MapsTheOriginsAnswer(t *testing.T) {
 		{name: "400 couldnt_find_comment for a post", collection: post, iri: origin.URL + "/post/comment-missing", want: OriginRetry},
 		{name: "400 couldnt_find_post for a comment", collection: comment, iri: origin.URL + "/comment/post-missing", want: OriginRetry},
 		{name: "400 HTML body", collection: post, iri: origin.URL + "/post/html-400", want: OriginRetry},
+		{name: "200 Page over the response cap", collection: post, iri: origin.URL + "/post/large-body", want: OriginRefused},
+		{name: "200 Note over the content cap", collection: comment, iri: origin.URL + "/comment/large-content", want: OriginRefused},
+		{name: "200 Page nested too deep", collection: post, iri: origin.URL + "/post/deep", want: OriginRefused},
+		{name: "404 with a body over the response cap", collection: post, iri: origin.URL + "/post/large-404", want: OriginGone404},
+		{name: "410 with a body over the response cap", collection: post, iri: origin.URL + "/post/large-410", want: OriginGone410},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obj, err := client.FetchObjectSameAuthority(context.Background(), tc.iri)
@@ -501,4 +517,57 @@ func TestCommunityReconcile_AnotherObjectsBodyIsLoggedAsNoAnswer(t *testing.T) {
 	assertLive(t, h, keptID, "a body that is not the post changes nothing")
 	assert.Contains(t, logs.String(), `"served_id":"`+servedID+`"`)
 	assert.Contains(t, logs.String(), `"served_type":"Page"`)
+}
+
+// TestCommunityReconcile_AnOverCapOriginCopyIsFinal: a kept post under a
+// standing removal record whose origin copy is over the response cap, and a
+// kept comment without one whose origin copy is over the content cap, stay as
+// they are. The pass clears the reconcile, so the next one fetches nothing.
+func TestCommunityReconcile_AnOverCapOriginCopyIsFinal(t *testing.T) {
+	world := newReconcileWorld(t)
+	h := world.h
+	ctx := context.Background()
+
+	// The post is on C's own instance, so a live answer would restore it.
+	postID := world.postBy(rcWorldUserID, world.communityC, "rc-cap-post", ubBeforeBan, false)
+	commentID := world.commentBy(ubUserID, world.communityC, "rc-cap-comment", postID, ubBeforeBan2)
+	world.removeFromC("rc-cap-post", postID)
+	postCID, commentCID := currentRecordCID(t, h, postID), currentRecordCID(t, h, commentID)
+	postPath, commentPath := "/post/rc-cap-post", "/comment/rc-cap-comment"
+	h.serveObject(postPath, map[string]any{
+		"type": "Page", "id": postID, "attributedTo": rcWorldUserID, "name": "a post",
+		"padding": strings.Repeat("p", 3145728),
+	})
+	h.serveObject(commentPath, map[string]any{
+		"type": "Note", "id": commentID, "attributedTo": ubUserID,
+		"content": strings.Repeat("c", 524289),
+	})
+	world.restoreAndReady()
+	countersBefore := reconcileCounters(t)
+	hitsBefore := h.hitCounts(postPath, commentPath)
+	reconciler, logs := world.newReconciler(time.Hour)
+
+	require.NoError(t, reconciler.Sweep(ctx))
+
+	assert.Equal(t, materialize.RemovalCodeModeratorDiscretion, removalCode(t, h, world.communityDID, postID),
+		"a refused copy does not restore the post")
+	assert.Empty(t, removalCode(t, h, world.communityDID, commentID), "a refused copy does not remove the comment")
+	assertLive(t, h, postID, "a refused copy does not delete the post")
+	assertLive(t, h, commentID, "a refused copy does not delete the comment")
+	assert.Equal(t, postCID, currentRecordCID(t, h, postID), "the post's record is unchanged")
+	assert.Equal(t, commentCID, currentRecordCID(t, h, commentID), "the comment's record is unchanged")
+	pendingAt, _ := world.reconcileMarkers()
+	assert.False(t, pendingAt.Valid, "one pass clears the pending reconcile")
+	assert.Equal(t, map[string]int64{
+		"live": 0, "restored": 0, "deleted": 0, "removed": 0, "retry": 0, "unreachable": 0, "passes_completed": 1,
+	}, reconcileCounterDeltas(t, countersBefore))
+	for _, apID := range []string{postID, commentID} {
+		assert.Contains(t, logs.String(), `"level":"WARN","msg":"community reconcile: the origin's copy is over a size or shape cap; `+
+			`nothing changed for it","community":"`+world.communityDID+`","ap_id":"`+apID+`"`)
+	}
+
+	require.NoError(t, reconciler.Sweep(ctx))
+
+	assert.Equal(t, map[string]int{postPath: hitsBefore[postPath] + 1, commentPath: hitsBefore[commentPath] + 1},
+		h.hitCounts(postPath, commentPath), "each object is fetched by the first pass only")
 }

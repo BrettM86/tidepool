@@ -292,6 +292,13 @@ func (m *Materializer) bridgeNewActor(ctx context.Context, actorRef *ap.Object, 
 			"ap_actor_id", doc.ID, "actor_type", string(actorType))
 		return nil, nil, skipOptedOut(doc.ID)
 	}
+	if err := doc.AdmissionError(); err != nil {
+		return nil, nil, skipRefusedDocument(doc.ID, "actor document is over a size cap", err)
+	}
+	if len(doc.PreferredUsername) > ap.MaxPreferredUsernameBytes {
+		// Only a document built in memory: a parsed one has it cleared.
+		return nil, nil, skipRefusedDocument(doc.ID, "actor preferredUsername is over its size cap", ap.ErrFieldTooLarge)
+	}
 	if doc.PreferredUsername == "" {
 		return nil, nil, skip(doc.ID, "actor has no preferredUsername (cannot derive a handle)")
 	}
@@ -600,13 +607,19 @@ func (m *Materializer) syncCommunitySensitive(ctx context.Context, apGroupID str
 
 // storablePreferredUsername is the name MarkProfileSynced records: the
 // document's value exactly as received, or "" (keep the stored value) when it
-// contains a NUL byte, which Postgres TEXT cannot hold. The sync is still
-// stamped so the actor is not refetched on every touch.
+// contains a NUL byte, which Postgres TEXT cannot hold, or is over its size
+// cap. The sync is still stamped so the actor is not refetched on every touch.
 func storablePreferredUsername(doc *ap.Object) string {
-	if strings.ContainsRune(doc.PreferredUsername, 0) {
+	if strings.ContainsRune(doc.PreferredUsername, 0) || len(doc.PreferredUsername) > ap.MaxPreferredUsernameBytes {
 		return ""
 	}
 	return doc.PreferredUsername
+}
+
+// usernameRefused reports whether doc's preferredUsername is over its size
+// cap: cleared by the parse, or still there in an object built in memory.
+func usernameRefused(doc *ap.Object) bool {
+	return doc.PreferredUsernameRefused() || len(doc.PreferredUsername) > ap.MaxPreferredUsernameBytes
 }
 
 // actorRowRemovalTimeout bounds the detached delete of a bridged_actors row
@@ -808,10 +821,10 @@ func (m *Materializer) ensureCommunity(ctx context.Context, groupRef *ap.Object,
 	}
 
 	preferredUsername := preferredUsernameFor(groupRef, actor)
-	if strings.ContainsRune(groupRef.PreferredUsername, 0) {
-		// Postgres text cannot hold NUL, so the document's name is unusable.
-		// A known community keeps its stored name rather than taking the
-		// handle-derived fallback.
+	if strings.ContainsRune(groupRef.PreferredUsername, 0) || usernameRefused(groupRef) {
+		// Postgres text cannot hold NUL and an oversized name was refused, so
+		// the document's name is unusable. A known community keeps its stored
+		// name rather than taking the handle-derived fallback.
 		stored, err := m.communities.GetByAPGroupID(ctx, apID)
 		switch {
 		case err == nil:
@@ -1008,11 +1021,11 @@ func (m *Materializer) fetchModerators(ctx context.Context, group *ap.Object) ([
 
 // preferredUsernameFor picks the community's preferredUsername from the
 // freshest source available: the AP document when it carries a usable one,
-// else the local part of the stored bridged handle. A name containing NUL is
-// treated as absent: Postgres text cannot store it.
+// else the local part of the stored bridged handle. A name containing NUL
+// (Postgres text cannot store it) or over its size cap is treated as absent.
 func preferredUsernameFor(groupRef *ap.Object, actor *store.BridgedActor) string {
-	if groupRef.PreferredUsername != "" && !strings.ContainsRune(groupRef.PreferredUsername, 0) {
-		return groupRef.PreferredUsername
+	if name := storablePreferredUsername(groupRef); name != "" {
+		return name
 	}
 	if idx := strings.IndexByte(actor.Handle, '.'); idx > 0 {
 		return actor.Handle[:idx]
@@ -1029,8 +1042,12 @@ func preferredUsernameFor(groupRef *ap.Object, actor *store.BridgedActor) string
 // that id. Bare/untrusted refs are always fetched fresh by IRI with
 // FetchActorSameAuthorityReportingHostGone, which refuses redirects off the
 // IRI's authority; the returned id is then bound to the fetch authority.
+//
+// A trusted embedded actor whose username was refused for its size is used
+// too, so its #nobridge text is read. The returned document may carry an
+// AdmissionError. A fetched document over a size or shape cap is a skip.
 func (m *Materializer) actorDoc(ctx context.Context, actorRef *ap.Object, allowEmbedded bool) (*ap.Object, error) {
-	if allowEmbedded && actorRef.IsActor() && actorRef.PreferredUsername != "" {
+	if allowEmbedded && actorRef.IsActor() && (actorRef.PreferredUsername != "" || usernameRefused(actorRef)) {
 		return actorRef, nil
 	}
 	doc, err := m.fetcher.FetchActorSameAuthorityReportingHostGone(ctx, actorRef.ID)
@@ -1040,6 +1057,9 @@ func (m *Materializer) actorDoc(ctx context.Context, actorRef *ap.Object, allowE
 		}
 		if errors.IsNotFound(err) {
 			return nil, skip(actorRef.ID, "actor document is unavailable upstream")
+		}
+		if stderrors.Is(err, ap.ErrPayloadShape) {
+			return nil, skipRefusedDocument(actorRef.ID, "actor document is over a size or shape cap", err)
 		}
 		// A redirect off the actor's authority (a parked domain, or an open
 		// redirect) is refused by the fetch and is permanent: skip the actor
@@ -1066,15 +1086,27 @@ func (m *Materializer) actorDoc(ctx context.Context, actorRef *ap.Object, allowE
 // document must still name stored's id. One naming another id (another bridged
 // actor's, or a post's) is refused before anything is written, or its profile
 // commit would repoint that id's mapping at stored's repo. Its only caller,
-// ensureKnownActor, has already healed a row stranded on a content id.
+// ensureKnownActor, has already healed a row stranded on a content id. A
+// document whose username was refused for its size gets stored's username. A
+// refresh refused for a size or shape cap is logged at WARN: a new #nobridge in
+// that document goes unread.
 func (m *Materializer) knownActorDoc(ctx context.Context, stored *store.BridgedActor, actorRef *ap.Object, allowEmbedded bool) (*ap.Object, error) {
 	doc, err := m.actorDoc(ctx, actorRef, allowEmbedded)
 	if err != nil {
+		if stderrors.Is(err, ap.ErrPayloadShape) {
+			m.logger.Warn("refresh of a bridged actor refused; its consent and profile stay as stored",
+				"ap_actor_id", stored.APActorID, "error", err)
+		}
 		return nil, err
 	}
 	if doc.ID != stored.APActorID {
 		return nil, skip(stored.APActorID,
 			fmt.Sprintf("refreshed document names a different actor %s", doc.ID))
+	}
+	if usernameRefused(doc) {
+		named := *doc
+		named.PreferredUsername = stored.PreferredUsername
+		doc = &named
 	}
 	return doc, nil
 }
@@ -1093,12 +1125,15 @@ func HasNobridgeMarker(doc *ap.Object) bool {
 }
 
 // hasNobridgeMarker reports whether the actor opted out of bridging via
-// #nobridge/#nobot in its summary (Lemmy bios are HTML; match the raw text)
-// or its hashtag tags.
+// #nobridge/#nobot in its summary (Lemmy bios are HTML; match the raw text),
+// text dropped for its size included, or its hashtag tags.
 func hasNobridgeMarker(doc *ap.Object) bool {
 	summary := strings.ToLower(doc.Summary)
 	if doc.Source != nil {
 		summary += " " + strings.ToLower(doc.Source.Content)
+	}
+	if dropped := doc.OptOutText(); dropped != "" {
+		summary += " " + strings.ToLower(dropped)
 	}
 	for _, marker := range nobridgeMarkers {
 		if containsHashtag(summary, marker) {

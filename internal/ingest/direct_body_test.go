@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"tidepool/internal/ap"
 )
 
 // directBodyRefusal passes the vote shapes peers send and escapes jsonb can
@@ -119,6 +121,61 @@ func TestDirectBodyRefusalPostKinds(t *testing.T) {
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			assert.Equal(t, row.want, directBodyRefusal([]byte(row.body), row.kind))
+		})
+	}
+}
+
+// Every string of a direct body is held to maxDirectIRIBytes, whatever its
+// key, unless the key holds text. The decoded length counts.
+func TestDirectBodyRefusalStringLengths(t *testing.T) {
+	atCap := strings.Repeat("a", maxDirectIRIBytes)
+	over := atCap + "a"
+	longText := strings.Repeat("a", ap.MaxIRIBytes+1)
+	quoted := func(text string) string { return `"` + text + `"` }
+	rows := []struct {
+		name   string
+		member string
+		want   directRefusal
+	}{
+		{"href at the cap", `"tag":[{"href":` + quoted(atCap) + `}]`, ""},
+		{"href over the cap", `"tag":[{"href":` + quoted(over) + `}]`, refusalMalformedBody},
+		{"bare image IRI over the cap", `"image":` + quoted(over), refusalMalformedBody},
+		{"bare attachment IRI over the cap", `"attachment":[` + quoted(over) + `]`, refusalMalformedBody},
+		{"unknown key at the cap", `"extension":` + quoted(atCap), ""},
+		{"unknown key over the cap", `"extension":` + quoted(over), refusalMalformedBody},
+		{"array item at the cap", `"cc":["x",` + quoted(atCap) + `]`, ""},
+		{"array item over the cap", `"cc":["x",` + quoted(over) + `]`, refusalMalformedBody},
+		{"nested array item over the cap", `"extension":[[` + quoted(over) + `]]`, refusalMalformedBody},
+		{"escaped string at the cap once decoded", `"url":` + quoted(strings.Repeat(`\u00e9`, maxDirectIRIBytes/2)), ""},
+		{"escaped string over the cap once decoded", `"url":` + quoted(strings.Repeat(`\u00e9`, maxDirectIRIBytes/2)+"a"), refusalMalformedBody},
+
+		{"content", `"content":` + quoted(longText), ""},
+		{"summary", `"summary":` + quoted(longText), ""},
+		{"name", `"name":` + quoted(longText), ""},
+		{"description", `"description":` + quoted(longText), ""},
+		{"publicKeyPem", `"publicKey":{"publicKeyPem":` + quoted(longText) + `}`, ""},
+		{"source content", `"source":{"content":` + quoted(longText) + `,"mediaType":"text/markdown"}`, ""},
+		{"contentMap value", `"contentMap":{"en":` + quoted(longText) + `}`, ""},
+		{"summaryMap value", `"summaryMap":{"en":` + quoted(longText) + `}`, ""},
+		{"nameMap value", `"nameMap":{"en":` + quoted(longText) + `}`, ""},
+		{"_misskey_content", `"_misskey_content":` + quoted(longText), ""},
+		{"_misskey_summary", `"_misskey_summary":` + quoted(longText), ""},
+		{"attachment name", `"attachment":[{"name":` + quoted(longText) + `}]`, ""},
+		{"array under a text key", `"summary":[` + quoted(longText) + `]`, ""},
+
+		{"string source, a link post's URL", `"source":` + quoted(over), refusalMalformedBody},
+		{"source mediaType", `"source":{"content":"x","mediaType":` + quoted(over) + `}`, refusalMalformedBody},
+		{"object under a text key", `"content":{"href":` + quoted(over) + `}`, refusalMalformedBody},
+		{"object in an array under a text key", `"name":[{"href":` + quoted(over) + `}]`, refusalMalformedBody},
+		{"object under a language", `"contentMap":{"en":{"href":` + quoted(over) + `}}`, refusalMalformedBody},
+		{"contentMap that is a string", `"contentMap":` + quoted(over), refusalMalformedBody},
+		{"key after a text key", `"name":"x","url":` + quoted(over), refusalMalformedBody},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			body := `{"id":"https://l.test/a/1","type":"Like","actor":"https://l.test/u/b",` +
+				`"object":"https://c.test/ap/object/p",` + row.member + `}`
+			assert.Equal(t, row.want, directBodyRefusal([]byte(body), directKindVote))
 		})
 	}
 }

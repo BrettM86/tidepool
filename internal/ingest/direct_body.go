@@ -68,6 +68,10 @@ var objectFieldNames = func() map[string]string {
 //     maxNumberExponent, or numbers that print in jsonb to more than
 //     maxDirectBodyNumberText characters in all: a vote carries none of these,
 //     and jsonb or the Announce's encoder can refuse them;
+//   - it has a string over maxDirectIRIBytes, decoded, that is not text
+//     (textKeys, languageMapKeys): ap.Object clears an IRI over
+//     ap.MaxIRIBytes, so the gate cannot see it, but the Group would announce
+//     it;
 //   - its id, type or actor is not a JSON string (ap.Object takes the first
 //     element of an array);
 //   - a vote's object is not a JSON string (an IRI); an Undo's object is not
@@ -88,7 +92,7 @@ func directBodyRefusal(body []byte, kind directKind) directRefusal {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var numberText int
-	if err := checkUnambiguousKeys(dec, 0, &numberText); err != nil {
+	if err := checkBodyValue(dec, 0, "", false, &numberText); err != nil {
 		return refusalMalformedBody
 	}
 	var top map[string]json.RawMessage
@@ -175,15 +179,38 @@ func isOneStringArray(value []byte) bool {
 		len(items) == 1 && isJSONString(bytes.TrimSpace(items[0]))
 }
 
-// checkUnambiguousKeys walks one JSON value from dec (UseNumber set), nested
+// textKeys are the keys whose string, or array of strings, is text and not
+// held to maxDirectIRIBytes. source is absent: source.content is text by its
+// own key, and a string source is a URL (Mbin's link posts).
+var textKeys = map[string]bool{
+	"content":          true,
+	"summary":          true,
+	"name":             true,
+	"description":      true,
+	"publicKeyPem":     true,
+	"_misskey_content": true,
+	"_misskey_summary": true,
+}
+
+// languageMapKeys are the keys whose object maps language tags to text.
+var languageMapKeys = map[string]bool{
+	"contentMap": true,
+	"summaryMap": true,
+	"nameMap":    true,
+}
+
+// checkBodyValue walks one JSON value from dec (UseNumber set), nested
 // in depth enclosing objects and arrays, and fails on an object with two keys
 // equal under case folding, on a key that folds to an ap.Object field it does
 // not spell exactly, on an object or array deeper than
 // ap.MaxObjectNestingDepth, or on a number longer than
 // maxDirectBodyNumberLength or whose exponent is beyond float64's range;
 // numberText accumulates the length the numbers print to in jsonb, and the
-// walk fails once it passes maxDirectBodyNumberText.
-func checkUnambiguousKeys(dec *json.Decoder, depth int, numberText *int) error {
+// walk fails once it passes maxDirectBodyNumberText. It also fails on a string
+// over maxDirectIRIBytes unless text is set. key is the object key the value
+// is directly under ("" in an array); text says whether a string here, or in
+// an array here, is text.
+func checkBodyValue(dec *json.Decoder, depth int, key string, text bool, numberText *int) error {
 	token, err := dec.Token()
 	if err != nil {
 		return err
@@ -201,6 +228,9 @@ func checkUnambiguousKeys(dec *json.Decoder, depth int, numberText *int) error {
 		}
 		return nil
 	}
+	if value, ok := token.(string); ok && !text && len(value) > maxDirectIRIBytes {
+		return fmt.Errorf("string of %d bytes is longer than %d", len(value), maxDirectIRIBytes)
+	}
 	delim, ok := token.(json.Delim)
 	if !ok {
 		return nil
@@ -211,7 +241,7 @@ func checkUnambiguousKeys(dec *json.Decoder, depth int, numberText *int) error {
 	switch delim {
 	case '[':
 		for dec.More() {
-			if err := checkUnambiguousKeys(dec, depth, numberText); err != nil {
+			if err := checkBodyValue(dec, depth, "", text, numberText); err != nil {
 				return err
 			}
 		}
@@ -222,16 +252,16 @@ func checkUnambiguousKeys(dec *json.Decoder, depth int, numberText *int) error {
 			if err != nil {
 				return err
 			}
-			key, _ := keyToken.(string)
-			folded := foldKey(key)
+			member, _ := keyToken.(string)
+			folded := foldKey(member)
 			if seen[folded] {
-				return fmt.Errorf("key %q appears twice under case folding", key)
+				return fmt.Errorf("key %q appears twice under case folding", member)
 			}
 			seen[folded] = true
-			if field, ok := objectFieldNames[folded]; ok && field != key {
-				return fmt.Errorf("key %q is a case variant of %q", key, field)
+			if field, ok := objectFieldNames[folded]; ok && field != member {
+				return fmt.Errorf("key %q is a case variant of %q", member, field)
 			}
-			if err := checkUnambiguousKeys(dec, depth, numberText); err != nil {
+			if err := checkBodyValue(dec, depth, member, textKeys[member] || languageMapKeys[key], numberText); err != nil {
 				return err
 			}
 		}
@@ -367,7 +397,8 @@ func hex4(body []byte, at int) rune {
 
 // maxDirectIRIBytes caps every IRI the direct-delivery gate reads (the actor
 // and signer, the activity id, the object, an Undo's inner id, actor and
-// object, an embedded Note's attributedTo and inReplyTo, each address). Peers' IRIs are under 200 bytes; a few-KB one
-// cannot be a key of the btree indexes on vote_events (voter_ap_id,
-// subject_ap_id) and similar columns.
+// object, an embedded Note's attributedTo and inReplyTo, each address) and
+// every string of a direct body that is not text (directBodyRefusal). Peers'
+// IRIs are under 200 bytes; a few-KB one cannot be a key of the btree indexes
+// on vote_events (voter_ap_id, subject_ap_id) and similar columns.
 const maxDirectIRIBytes = 2048

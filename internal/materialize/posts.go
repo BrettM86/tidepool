@@ -48,6 +48,9 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 		return nil, errors.NewValidationError("page",
 			"object "+page.ID+" has type "+page.Type+", want Page or Article")
 	}
+	if err := page.AdmissionError(); err != nil {
+		return nil, skipRefusedDocument(page.ID, "post is over a size cap", err)
+	}
 	rkey, err := recordRKey(page)
 	if err != nil {
 		return nil, err

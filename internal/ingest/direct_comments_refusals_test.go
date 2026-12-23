@@ -257,6 +257,13 @@ func TestDirectCommentRefusals(t *testing.T) {
 					reply(817, groupFollowBobID, "https://lemmy.test/comment/9817", directPostObjectID, content)
 			},
 			wantKey: "content_too_long"},
+		{name: "record over 1 MiB",
+			arrange: func(t *testing.T, w *groupFollowWorld) (*remoteActor, string, map[string]any) {
+				content := oversizedRecordPage("a")["source"].(map[string]any)["content"].(string)
+				return lemmyTestUser(w.h, groupFollowBobID, "bob"), groupFollowBobID,
+					reply(899, groupFollowBobID, "https://lemmy.test/comment/9899", directPostObjectID, content)
+			},
+			wantKey: "content_too_long"},
 		{name: "Update moving the comment to another post",
 			arrange: func(t *testing.T, w *groupFollowWorld) (*remoteActor, string, map[string]any) {
 				w.seedAnnouncedPost(t, groupFollowDID, directSecondPostATURI, directSecondPostRKey, directPostCID)

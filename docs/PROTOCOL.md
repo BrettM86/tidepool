@@ -1781,8 +1781,8 @@ The worker then applies the activity, refusing under these reasons:
   from `store.BanInForceTx`). Checked for a `Create` and an `Update`, not for
   a `Delete`.
 - `content_too_long`: the Note's whole content, converted to the comment's
-  text, is over 10,000 graphemes or 100,000 bytes, or its Markdown is over
-  504,096 bytes.
+  text, is over 10,000 graphemes or 100,000 bytes, its Markdown is over
+  504,096 bytes, or its record would be over 1 MiB.
   A Page, Note or Article whose decoded `content` or `source` is over 512 KiB
   (524,288 bytes, the admission cap) is refused before any conversion: a
   mirrored one is skipped, and a direct write refuses it with this reason. A
@@ -1817,7 +1817,7 @@ The worker then applies the activity, refusing under these reasons:
   `<details>` that deep refuses the body. Of `svg` and `math` only the text is
   kept; one that is never closed, or whose markup leaves unclear what is text
   and what is script or style source, refuses the body. A body containing `:::`
-  or `||`, which can delimit a spoiler, is refused when it has `svg` or
+  (or `||` from PyLova), which can delimit a spoiler, is refused when it has `svg` or
   `math`, elements nested too deep, or so much formatting that the tags are not
   all parsed as formatting: a delimiter could then pair with the wrong one. An
   actor's bio or a community's description that is refused is omitted and the
@@ -1924,7 +1924,7 @@ The worker then applies the activity, refusing under these reasons:
 - `content_too_long`: the title is over 300 graphemes or 3,000 bytes, or
   the whole content, converted, over 50,000 graphemes or 500,000 bytes, or
   its Markdown over 504,096 bytes, or its `content` or `source` over the
-  512 KiB admission cap described for comments;
+  512 KiB admission cap described for comments, or its record over 1 MiB;
   `too_many_spoilers`: more spoiler ranges than a record holds facets. The
   text is never cut, so the record holds what the Group re-announces.
 - `malformed_body` also covers a Page with no usable `published` time,

@@ -942,10 +942,13 @@ func (h *Handler) handleUndoDelete(ctx context.Context, undo, del *ap.Object, si
 	}
 	h.logger.Info("object restored upstream; re-materializing", "ap_id", targetID)
 	if _, err = h.mat.HandleUpdate(ctx, restored, boundCommunityIRI); err != nil {
-		// Live comments keep their records. A Markdown refusal also leaves
-		// a live post untouched, with its moderator removal still standing.
-		// Rolling either back to deleted would strand the author's record.
-		if !wasDeleted && (mapping.Collection == materialize.CollectionComment || stderrors.Is(err, materialize.ErrMarkdownLimit)) {
+		// Live comments keep their records. A body over the parser limits, a
+		// record over the size limit or an author document over the admission
+		// caps also leaves a live post untouched, with its moderator removal
+		// still standing. Rolling either back to deleted would strand the
+		// author's record.
+		if !wasDeleted && (mapping.Collection == materialize.CollectionComment ||
+			stderrors.Is(err, materialize.ErrMarkdownLimit) || errors.IsTooLarge(err) || stderrors.Is(err, ap.ErrPayloadShape)) {
 			return err
 		}
 		// Compensation, for EVERY error class. The mapping's soft delete is

@@ -618,7 +618,7 @@ func (w *directCommentWrite) outcome(err error) error {
 		return w.h.refuseDirect(w.activity, w.signer, refused.reason)
 	case stderrors.Is(err, errDirectCommentStored):
 		return skip(w.activity.ID, errDirectCommentStored.Error())
-	case stderrors.Is(err, materialize.ErrContentTooLong):
+	case stderrors.Is(err, materialize.ErrContentTooLong), errors.IsTooLarge(err):
 		return w.h.refuseDirect(w.activity, w.signer, refusalContentTooLong)
 	case stderrors.Is(err, materialize.ErrTooManySpoilers):
 		return w.h.refuseDirect(w.activity, w.signer, refusalTooManySpoilers)

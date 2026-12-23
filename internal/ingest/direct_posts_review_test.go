@@ -334,6 +334,7 @@ func TestDirectPostTextBoundsAreRefusalsNotCuts(t *testing.T) {
 		{name: "301-grapheme title", title: strings.Repeat("t", 301), markdown: "hi", wantKey: "content_too_long"},
 		{name: "title over 3000 bytes", title: strings.Repeat(familyEmoji, 121), markdown: "hi", wantKey: "content_too_long"},
 		{name: "content over the post bound", title: "t", markdown: strings.Repeat("a", 50001), wantKey: "content_too_long"},
+		{name: "record over 1 MiB", title: "t", markdown: oversizedRecordPage("a")["source"].(map[string]any)["content"].(string), wantKey: "content_too_long"},
 		{name: "more spoilers than the facet cap", title: "t", markdown: spoilers(201), wantKey: "too_many_spoilers"},
 		{name: "excessive list nesting", title: "t", markdown: strings.Repeat("- ", 33) + "item", wantKey: "malformed_body"},
 		{name: "no published time", title: "t", markdown: "hi",

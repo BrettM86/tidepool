@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"tidepool/internal/ap"
 	"tidepool/internal/errors"
 	"tidepool/internal/materialize"
 	"tidepool/internal/repo"
@@ -392,35 +393,59 @@ func TestRestoreDeletesRemovalAndReacceptsAtomically(t *testing.T) {
 	assert.False(t, mapping.IsDeleted(), "a restored post's mapping is live")
 }
 
-// TestRestoreOverMarkdownLimitPreservesRemoval distinguishes a moderation
+// TestPermanentlyRefusedRestorePreservesRemoval distinguishes a moderation
 // removal (live author record) from an author deletion (no record to keep).
-func TestRestoreOverMarkdownLimitPreservesRemoval(t *testing.T) {
-	h := newHarness(t)
-	post := setupModeratedPost(t, h)
-	ctx := context.Background()
-	const deleteID = "https://lemmy.world/activities/announce/delete/deep"
-	const undoID = "https://lemmy.world/activities/announce/undo/deep"
-	reason := "removed pending edit"
-	h.announceDeleteWithSummary(post.group, deleteID, pageID, &reason)
-	_, removalCID, err := h.manager.GetRecord(ctx, post.communityDID, materialize.CollectionRemoval, post.digestRKey)
-	require.NoError(t, err)
+func TestPermanentlyRefusedRestorePreservesRemoval(t *testing.T) {
+	withSource := func(content string) func(*testing.T, *harness) {
+		return func(t *testing.T, h *harness) {
+			page := loadFixture(t, "page_lemmy_world.json")
+			page["source"] = map[string]any{"mediaType": "text/markdown", "content": content}
+			h.serveObjectIRI(pageID, page)
+		}
+	}
+	oversized := oversizedRecordPage("a")["source"].(map[string]any)["content"].(string)
+	for name, tc := range map[string]struct {
+		serve    func(*testing.T, *harness)
+		poisoned bool
+	}{
+		"over the Markdown limit": {serve: withSource(strings.Repeat(">", 65) + "deep")},
+		"record over 1 MiB":       {serve: withSource(oversized), poisoned: true},
+		"author document over the response cap": {serve: func(t *testing.T, h *harness) {
+			h.serveObjectIRI(pageID, loadFixture(t, "page_lemmy_world.json"))
+			author := person(personID, "over_cap", nil)
+			author["padding"] = strings.Repeat("a", ap.MaxActorResponseBytes)
+			h.serveObjectIRI(personID, author)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			post := setupModeratedPost(t, h)
+			ctx := context.Background()
+			const deleteID = "https://lemmy.world/activities/announce/delete/refused"
+			const undoID = "https://lemmy.world/activities/announce/undo/refused"
+			reason := "removed pending edit"
+			h.announceDeleteWithSummary(post.group, deleteID, pageID, &reason)
+			_, removalCID, err := h.manager.GetRecord(ctx, post.communityDID, materialize.CollectionRemoval, post.digestRKey)
+			require.NoError(t, err)
 
-	page := loadFixture(t, "page_lemmy_world.json")
-	page["source"] = map[string]any{"mediaType": "text/markdown", "content": strings.Repeat(">", 65) + "deep"}
-	h.serveObjectIRI(pageID, page)
-	h.announceUndoDelete(post.group, undoID, deleteID+"/delete", pageID, &reason)
+			tc.serve(t, h)
+			h.announceUndoDelete(post.group, undoID, deleteID+"/delete", pageID, &reason)
 
-	require.NotNil(t, queuedEventOf(t, h, undoID).ProcessedAt)
-	mapping, err := h.objects.GetByAPID(ctx, pageID)
-	require.NoError(t, err)
-	assert.False(t, mapping.IsDeleted())
-	assert.Empty(t, h.tombstoneAnnouncers(pageID))
-	_, cid, err := h.manager.GetRecord(ctx, post.authorDID, materialize.CollectionPostV2, post.rkey)
-	require.NoError(t, err)
-	assert.Equal(t, post.postCID, cid)
-	_, cid, err = h.manager.GetRecord(ctx, post.communityDID, materialize.CollectionRemoval, post.digestRKey)
-	require.NoError(t, err)
-	assert.Equal(t, removalCID, cid)
+			event := queuedEventOf(t, h, undoID)
+			assert.Equal(t, tc.poisoned, event.FailedAt != nil)
+			assert.Equal(t, !tc.poisoned, event.ProcessedAt != nil)
+			mapping, err := h.objects.GetByAPID(ctx, pageID)
+			require.NoError(t, err)
+			assert.False(t, mapping.IsDeleted())
+			assert.Empty(t, h.tombstoneAnnouncers(pageID))
+			_, cid, err := h.manager.GetRecord(ctx, post.authorDID, materialize.CollectionPostV2, post.rkey)
+			require.NoError(t, err)
+			assert.Equal(t, post.postCID, cid)
+			_, cid, err = h.manager.GetRecord(ctx, post.communityDID, materialize.CollectionRemoval, post.digestRKey)
+			require.NoError(t, err)
+			assert.Equal(t, removalCID, cid)
+		})
+	}
 }
 
 func TestRestoreOverMarkdownLimitPreservesAuthorDeletion(t *testing.T) {

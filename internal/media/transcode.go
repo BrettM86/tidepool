@@ -5,14 +5,15 @@
 // JPEG, PNG, GIF or WebP that is over its blob slot's byte cap until it
 // fits, so a large picture is stored smaller rather than dropped.
 //
-// AVIF is decoded by gen2brain/avif, which runs libavif compiled to WASM, so
-// a bug in the decoder stays inside the WASM sandbox instead of the process.
-// The binary must be built with -tags nodynamic: without it the package
-// quietly prefers a system libavif loaded through purego, which runs native
-// code on untrusted bytes. The other formats use the standard library's
-// decoders and golang.org/x/image/webp. Only one decode runs at a time, AVIF
-// or FitStill, because a decode cannot be cancelled once started and can
-// briefly use gigabytes of memory.
+// AVIF is decoded by libavif compiled to WASM (see libavif/README.md), so a
+// bug in the decoder stays inside the WASM sandbox instead of the process.
+// Each decode runs in a fresh instance whose memory has a fixed budget: 64
+// MiB, plus twice the file size, plus 40 bytes per declared pixel, and never
+// more than 1 GiB. A file that needs more is refused with ErrUndecodable. The
+// other formats use the standard library's decoders and
+// golang.org/x/image/webp. Only one decode runs at a time, AVIF or FitStill,
+// because a decode cannot be cancelled once started and can briefly use more
+// than a gigabyte of memory.
 //
 // A transcode or fit waits at most decodeSlotWait for that slot and then gives up
 // with ErrDecoderBusy. Transcodes run inside the ingest workers (four, each
@@ -21,13 +22,10 @@
 // which would retry and eventually poison unrelated events.
 //
 // Known limits:
-//   - The dimension caps check the primary item's declared size (ispe) as
-//     gen2brain/avif's Go ISOBMFF parser reports it; an image sequence's
-//     track dimensions are not checked. A file that declares a small size
-//     but carries a larger frame still decodes at full size; bounding that
-//     needs the AV1 sequence header parsed.
-//   - gen2brain/avif v0.6.0 ignores a failed frame decode, so a corrupt AV1
-//     payload behind valid headers yields uninitialised output with no error.
+//   - A file whose frame is much larger than its declared size is refused:
+//     the frame does not fit the budget for that size. So is an image that
+//     needs over 1 GiB, such as a 10-bit 4:4:4 one with film grain close to
+//     the 40-million-pixel cap.
 //   - No colour management: ICC profiles and wide-gamut primaries are not
 //     converted to sRGB. This applies to FitStill output too, so a fitted
 //     Display P3 photo loses its profile and shows slightly desaturated.
@@ -44,38 +42,30 @@ package media
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
-	"image/color"
 	"image/jpeg"
 	"image/png"
 	"runtime/debug"
 	"time"
 
-	"github.com/gen2brain/avif"
 	"golang.org/x/image/draw"
 )
 
 const (
-	// maxDeclaredSide and maxDeclaredPixels bound the size a file declares,
-	// not what its decode allocates (see Known limits). At 40 million pixels
-	// one RGBA frame is 160 MB at 8 bits, or 320 MB at high bit depth.
-	// libavif holds it twice in WASM linear memory (its RGB scratch and the
-	// output buffer), and linear memory never shrinks and grows by copying.
-	// High-depth output is copied once more onto the Go heap and again for
-	// the 8-bit conversion, AutoRotate adds a full copy, and CatmullRom
-	// scaling adds a float64 temporary buffer. A 40-megapixel decode was
-	// measured allocating about 1.9 GB.
+	// maxDeclaredSide and maxDeclaredPixels bound the size a file declares.
+	// At 40 million pixels one 8-bit RGBA image is 160 MB. An AVIF decode
+	// holds one beside the decoder's memory (at most decoderMemoryLimit),
+	// and scaling then adds a float64 temporary buffer.
 	maxDeclaredSide   = 8192
 	maxDeclaredPixels = 40_000_000
-	// releaseMemoryAbovePixels: after a transcode whose declared size exceeds
-	// this many pixels, the dead decode buffers are returned to the OS before
-	// the slot is released. wazero grows linear memory by copying, so old and
-	// new buffers briefly coexist, and Go's GC pacing would otherwise let a
-	// second large decode stack on the first's garbage: two 40-megapixel
-	// decodes back to back reached 6.8 GB of heap in an 8 GiB container.
+	// releaseMemoryAbovePixels: after a transcode or fit whose declared size
+	// exceeds this many pixels, the dead decode buffers are returned to the
+	// OS before the slot is released. Go's GC pacing would otherwise let a
+	// second large decode stack on the first's garbage.
 	releaseMemoryAbovePixels = 4_000_000
 	// maxOutputLongEdge caps the stored image's long edge.
 	maxOutputLongEdge = 4096
@@ -103,29 +93,17 @@ var (
 	decodeSlotWait = 5 * time.Second
 )
 
-// CheckDecoder transcodes a tiny generated AVIF and returns an error if that
-// fails. Run it at startup: gen2brain/avif compiles its WASM module lazily
-// on first use, inside a sync.OnceFunc that re-panics on every later call if
-// compilation failed, which would make every AVIF silently undecodable. The
-// check also moves the roughly half-second compile out of the first ingest.
-func CheckDecoder(ctx context.Context) (err error) {
-	// Encoding runs the same lazy compile, which panics when it fails.
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("media: decoder check: encoder panic: %v", recovered)
-		}
-	}()
-	sample := image.NewNRGBA(image.Rect(0, 0, 8, 8))
-	for index := range sample.Pix {
-		sample.Pix[index] = 0xff
-	}
-	sample.Set(0, 0, color.NRGBA{R: 200, G: 100, B: 50, A: 255})
-	var encoded bytes.Buffer
-	options := avif.Options{Quality: 60, QualityAlpha: 60, Speed: 10, ChromaSubsampling: image.YCbCrSubsampleRatio420}
-	if err = avif.Encode(&encoded, sample, options); err != nil {
-		return fmt.Errorf("media: decoder check: encoding sample AVIF: %w", err)
-	}
-	if _, _, err = TranscodeAVIF(ctx, encoded.Bytes(), 1_000_000); err != nil {
+// sampleAVIF is an opaque 8x8 image.
+//
+//go:embed libavif/sample.avif
+var sampleAVIF []byte
+
+// CheckDecoder transcodes a tiny embedded AVIF and returns an error if that
+// fails. Run it at startup: the WASM module is compiled on first use, and if
+// that fails every AVIF is undecodable. The check also moves the roughly
+// half-second compile out of the first ingest.
+func CheckDecoder(ctx context.Context) error {
+	if _, _, err := TranscodeAVIF(ctx, sampleAVIF, 1_000_000); err != nil {
 		return fmt.Errorf("media: decoder check: %w", err)
 	}
 	return nil
@@ -150,20 +128,19 @@ func TranscodeAVIF(ctx context.Context, data []byte, maxBytes int64) ([]byte, st
 		return nil, "", fmt.Errorf("media: cancelled before decoding: %w", err)
 	}
 
-	config, err := decodeConfig(data)
+	header, err := readAVIFHeader(data)
 	if err != nil {
 		return nil, "", err
 	}
-	if config.Width <= 0 || config.Height <= 0 {
-		return nil, "", fmt.Errorf("%w: declared dimensions %dx%d", ErrUndecodable, config.Width, config.Height)
+	if header.width == 0 || header.height == 0 {
+		return nil, "", fmt.Errorf("%w: declared dimensions %dx%d", ErrUndecodable, header.width, header.height)
 	}
-	declaredPixels := int64(config.Width) * int64(config.Height)
-	if config.Width > maxDeclaredSide || config.Height > maxDeclaredSide || declaredPixels > maxDeclaredPixels {
-		return nil, "", fmt.Errorf("%w: declared dimensions %dx%d", ErrImageTooLarge, config.Width, config.Height)
+	if header.width > maxDeclaredSide || header.height > maxDeclaredSide || header.pixels() > maxDeclaredPixels {
+		return nil, "", fmt.Errorf("%w: declared dimensions %dx%d", ErrImageTooLarge, header.width, header.height)
 	}
 
-	out, mimeType, err := decodeAndEncode(data)
-	if declaredPixels > releaseMemoryAbovePixels {
+	out, mimeType, err := decodeAndEncode(data, header)
+	if header.pixels() > releaseMemoryAbovePixels {
 		debug.FreeOSMemory()
 	}
 	if err != nil {
@@ -193,66 +170,21 @@ func acquireDecodeSlot(ctx context.Context) error {
 // decodeAndEncode decodes the first frame and encodes it for storage. The
 // decoded image lives only inside this call, so once it returns the decode
 // buffers are garbage the caller can hand back to the OS.
-func decodeAndEncode(data []byte) ([]byte, string, error) {
-	decoded, err := decodeFirstFrame(data)
+func decodeAndEncode(data []byte, header avifHeader) ([]byte, string, error) {
+	decoded, opaque, err := decodeAVIF(data, header)
 	if err != nil {
 		return nil, "", err
 	}
-	// For 8-bit output with no orientation change the decoded pixels alias
-	// the decoder's WASM linear memory, so holding them keeps all of it
-	// alive; here they are scaled, encoded and dropped. Opacity is read
-	// before scaling and 8-bit conversion so filter rounding cannot change
-	// the output format.
-	return encode(toEightBit(decoded), isOpaque(decoded))
-}
-
-// decodeConfig reads the declared dimensions, turning a panic in
-// gen2brain/avif v0.6.0's Go ISOBMFF pre-parser (parseAVIFProps in
-// isobmff.go, which panics on some crafted box layouts) into ErrUndecodable.
-func decodeConfig(data []byte) (config image.Config, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%w: decoder panic reading dimensions: %v", ErrUndecodable, recovered)
-		}
-	}()
-	config, err = avif.DecodeConfig(bytes.NewReader(data))
-	if err != nil {
-		return image.Config{}, fmt.Errorf("%w: reading dimensions: %w", ErrUndecodable, err)
-	}
-	return config, nil
-}
-
-// decodeFirstFrame decodes only the first frame of a still or animated AVIF.
-// The generic image.Decode is never used: avif registers itself with the
-// image package, and untrusted bytes must not pick their own decoder. A
-// panic, from gen2brain/avif's Go ISOBMFF pre-parser (parseAVIFProps in
-// isobmff.go, run for AutoRotate) or from a failed lazy WASM compile, becomes
-// ErrUndecodable.
-func decodeFirstFrame(data []byte) (img image.Image, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%w: decoder panic: %v", ErrUndecodable, recovered)
-		}
-	}()
-	img, err = avif.Decode(bytes.NewReader(data), avif.Options{AutoRotate: true})
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUndecodable, err)
-	}
-	return img, nil
-}
-
-// toEightBit returns img as 8-bit RGBA with its long edge capped at
-// maxOutputLongEdge (see scaleToLongEdge).
-func toEightBit(img image.Image) *image.RGBA {
-	return scaleToLongEdge(img, maxOutputLongEdge)
+	// Turned after scaling, so the turned copy is of the smaller image.
+	scaled := scaleToLongEdge(decoded, maxOutputLongEdge)
+	return encode(applyOrientation(scaled, avifOrientation(data)), opaque)
 }
 
 // scaleToLongEdge returns img as 8-bit RGBA with its long edge capped at
 // longEdge; the short side is rounded half up and never below 1. Smaller
 // images are never upscaled, and an *image.RGBA that needs no scaling is
-// returned unchanged. Anything else (the decoder's *image.RGBA64 for high
-// bit depth) is converted, so the PNG encoder never writes 16 bits per
-// channel.
+// returned unchanged. Anything else (a 16-bit PNG's *image.RGBA64, say) is
+// converted, so the PNG encoder never writes 16 bits per channel.
 func scaleToLongEdge(img image.Image, longEdge int) *image.RGBA {
 	bounds := img.Bounds()
 	width, height := bounds.Dx(), bounds.Dy()
@@ -279,9 +211,9 @@ func scaleToLongEdge(img image.Image, longEdge int) *image.RGBA {
 	return scaled
 }
 
-// isOpaque reports whether every pixel is fully opaque. The decoder returns
-// *image.RGBA or *image.RGBA64, both of which answer this directly; any other
-// type counts as translucent so its alpha is kept.
+// isOpaque reports whether every pixel is fully opaque. The standard image
+// types answer this directly; any other type counts as translucent so its
+// alpha is kept.
 func isOpaque(img image.Image) bool {
 	opaque, ok := img.(interface{ Opaque() bool })
 	return ok && opaque.Opaque()

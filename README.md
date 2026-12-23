@@ -169,9 +169,10 @@ DNS_LISTEN=127.0.0.1:5300 DNS_PUBLIC_IPV4=127.0.0.1 make run
 dig @127.0.0.1 -p 5300 TXT _atproto.<name>.<instance>.ap.localhost
 ```
 
-Builds and tests require `-tags nodynamic` (passed automatically by the
-[Makefile](Makefile)) to keep AVIF decoding inside the WASM sandbox; the server
-refuses to start if a system `libavif` is loaded.
+Tests require `-tags nodynamic` (passed automatically by the
+[Makefile](Makefile)): they encode AVIF fixtures with `gen2brain/avif`, which
+would otherwise load a system `libavif`, and they refuse to run if it does. The
+server decodes AVIF with its own embedded WASM build and does not need the tag.
 
 ### Common commands
 

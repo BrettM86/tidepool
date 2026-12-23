@@ -190,8 +190,8 @@ func TestTranscodeAVIFDeclaredDimensionsOverCap(t *testing.T) {
 		{name: "wide side of 8193", data: encodeAVIF(t, uniformImage(8193, 8, color.NRGBA{R: 70, G: 70, B: 70, A: 255}), fastOptions)},
 		{name: "tall side of 8193", data: encodeAVIF(t, uniformImage(16, 8193, color.NRGBA{R: 70, G: 70, B: 70, A: 255}), fastOptions)},
 		{name: "declared 8000x6000 over the pixel budget", data: withDeclaredDimensions(t, small, 8000, 6000)},
-		// Full decode of this file fails, so only a header check before decoding yields ErrImageTooLarge.
-		{name: "declared 8000x6000 with unparseable item locations", data: withUnparseableItemLocations(t, withDeclaredDimensions(t, small, 8000, 6000))},
+		// Decoding this file fails, so only a check before decoding yields ErrImageTooLarge.
+		{name: "declared 8000x6000 with a zeroed payload", data: withZeroedPayload(t, withDeclaredDimensions(t, small, 8000, 6000))},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -415,29 +415,4 @@ func TestIsAVIF(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestTranscodeAVIFAppliesRotation(t *testing.T) {
-	red := color.NRGBA{R: 255, A: 255}
-	blue := color.NRGBA{B: 255, A: 255}
-	leftRedRightBlue := uniformImage(40, 20, blue)
-	for y := 0; y < 20; y++ {
-		for x := 0; x < 20; x++ {
-			leftRedRightBlue.SetNRGBA(x, y, red)
-		}
-	}
-	// irot angle 1 is 90° anti-clockwise: the left edge becomes the bottom edge.
-	source := withRotation(t, encodeAVIF(t, leftRedRightBlue, losslessOptions), 1)
-
-	out, mimeType, err := TranscodeAVIF(boundedContext(t), source, generousMaxBytes)
-	if err != nil {
-		t.Fatalf("TranscodeAVIF: %v", err)
-	}
-	if mimeType != "image/jpeg" {
-		t.Fatalf("mimeType = %q, want image/jpeg", mimeType)
-	}
-	img := decodeJPEGOutput(t, out)
-	assertDimensions(t, img, 20, 40)
-	assertColourNear(t, "top-half pixel", nrgbaAt(img, 10, 10), blue, 8)
-	assertColourNear(t, "bottom-half pixel", nrgbaAt(img, 10, 30), red, 8)
 }

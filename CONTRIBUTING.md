@@ -28,8 +28,8 @@ make run
 ```
 
 Builds and tests pass `-tags nodynamic` (handled by the [Makefile](Makefile)).
-The tag keeps AVIF decoding inside the WASM sandbox; the server refuses to start
-if a system `libavif` is loaded.
+Only the tests need the tag: they encode AVIF fixtures with `gen2brain/avif`,
+which would otherwise load a system `libavif`, and they refuse to run if it does.
 
 ## Tests
 

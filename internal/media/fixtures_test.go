@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/gen2brain/avif"
@@ -55,7 +56,7 @@ func noiseImage(width, height int, seed uint64) *image.NRGBA {
 	return img
 }
 
-func encodeAVIF(t *testing.T, img image.Image, options avif.Options) []byte {
+func encodeAVIF(t testing.TB, img image.Image, options avif.Options) []byte {
 	t.Helper()
 	var buffer bytes.Buffer
 	if err := avif.Encode(&buffer, img, options); err != nil {
@@ -96,7 +97,7 @@ type isobmffBox struct {
 }
 
 // childBoxes walks the boxes laid end to end in data[start:end].
-func childBoxes(t *testing.T, data []byte, start, end int) []isobmffBox {
+func childBoxes(t testing.TB, data []byte, start, end int) []isobmffBox {
 	t.Helper()
 	var boxes []isobmffBox
 	offset := start
@@ -126,7 +127,7 @@ func childBoxes(t *testing.T, data []byte, start, end int) []isobmffBox {
 
 // findBoxes returns every box reached by following path from the top level,
 // e.g. findBoxes(t, data, "meta", "iprp", "ipco", "ispe").
-func findBoxes(t *testing.T, data []byte, path ...string) []isobmffBox {
+func findBoxes(t testing.TB, data []byte, path ...string) []isobmffBox {
 	t.Helper()
 	current := []isobmffBox{{boxType: "", start: 0, headerLength: 0, end: len(data)}}
 	for _, boxType := range path {
@@ -152,7 +153,7 @@ func findBoxes(t *testing.T, data []byte, path ...string) []isobmffBox {
 
 // withEmptyPitm replaces the primary-item box with one that has no payload and
 // shrinks meta to match.
-func withEmptyPitm(t *testing.T, data []byte) []byte {
+func withEmptyPitm(t testing.TB, data []byte) []byte {
 	t.Helper()
 	meta := findBoxes(t, data, "meta")[0]
 	pitm := findBoxes(t, data, "meta", "pitm")[0]
@@ -172,7 +173,7 @@ func withEmptyPitm(t *testing.T, data []byte) []byte {
 
 // withOverflowingLargeSize inserts, right after ftyp, a box whose 64-bit size is
 // 0x7ffffffffffffff0.
-func withOverflowingLargeSize(t *testing.T, data []byte) []byte {
+func withOverflowingLargeSize(t testing.TB, data []byte) []byte {
 	t.Helper()
 	ftyp := findBoxes(t, data, "ftyp")[0]
 	badBox := []byte{0, 0, 0, 1, 'f', 'r', 'e', 'e', 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf0}
@@ -201,14 +202,22 @@ func withDeclaredDimensions(t *testing.T, data []byte, width, height uint32) []b
 }
 
 // withUnparseableItemLocations sets the iloc box to version 3, which the full
-// decoder rejects while the header still declares the image dimensions. (Overwriting
-// or truncating the mdat payload does not work: gen2brain/avif v0.6.0 swallows the
-// frame-decode error and returns uninitialised output with a nil error.)
+// decoder rejects while the header still declares the image dimensions.
 func withUnparseableItemLocations(t *testing.T, data []byte) []byte {
 	t.Helper()
 	patched := bytes.Clone(data)
 	iloc := findBoxes(t, patched, "meta", "iloc")[0]
 	patched[iloc.start+iloc.headerLength] = 3
+	return patched
+}
+
+// withZeroedPayload overwrites the contents of every mdat box with zeros.
+func withZeroedPayload(t *testing.T, data []byte) []byte {
+	t.Helper()
+	patched := bytes.Clone(data)
+	for _, mdat := range findBoxes(t, patched, "mdat") {
+		clear(patched[mdat.start+mdat.headerLength : mdat.end])
+	}
 	return patched
 }
 
@@ -265,10 +274,23 @@ func encodeJPEGFixture(t *testing.T, img image.Image) []byte {
 	return buffer.Bytes()
 }
 
-// withRotation appends an irot property (angle × 90° anti-clockwise) to ipco,
-// associates it with the primary item in ipma, and fixes the enclosing box sizes
-// and the iloc extent offsets that point past the insertion.
-func withRotation(t *testing.T, data []byte, angle byte) []byte {
+// withRotation gives the primary item an irot property (angle × 90° anti-clockwise).
+func withRotation(t testing.TB, data []byte, angle byte) []byte {
+	t.Helper()
+	return withPrimaryItemProperty(t, data, isoBox("irot", []byte{angle & 0x3}))
+}
+
+// withMirroring gives the primary item an imir property: axis 0 exchanges top
+// and bottom, axis 1 exchanges left and right.
+func withMirroring(t testing.TB, data []byte, axis byte) []byte {
+	t.Helper()
+	return withPrimaryItemProperty(t, data, isoBox("imir", []byte{axis & 0x1}))
+}
+
+// withPrimaryItemProperty appends property, a whole box, to ipco, associates it
+// with the primary item in ipma after its other properties, and fixes the
+// enclosing box sizes and the iloc extent offsets that point past the insertion.
+func withPrimaryItemProperty(t testing.TB, data, property []byte) []byte {
 	t.Helper()
 	meta := findBoxes(t, data, "meta")[0]
 	iprp := findBoxes(t, data, "meta", "iprp")[0]
@@ -312,30 +334,29 @@ func withRotation(t *testing.T, data []byte, angle byte) []byte {
 	}
 
 	propertyCount := len(childBoxes(t, data, ipco.start+ipco.headerLength, ipco.end))
-	rotationIndex := byte(propertyCount + 1)
-	if rotationIndex > 0x7f {
+	propertyIndex := byte(propertyCount + 1)
+	if propertyIndex > 0x7f {
 		t.Fatalf("fixture: too many properties for a 1-byte index")
 	}
-	irot := []byte{0, 0, 0, 9, 'i', 'r', 'o', 't', angle & 0x3}
 	const essential = 0x80
-	inserted := len(irot) + 1
+	inserted := len(property) + 1
 
 	patched := make([]byte, 0, len(data)+inserted)
 	patched = append(patched, data[:ipco.end]...)
-	patched = append(patched, irot...)
+	patched = append(patched, property...)
 	patched = append(patched, data[ipco.end:indexInsertAt]...)
-	patched = append(patched, essential|rotationIndex)
+	patched = append(patched, essential|propertyIndex)
 	patched = append(patched, data[indexInsertAt:]...)
 
-	// ipma lies after ipco, so its bytes moved by len(irot).
-	patched[associationCountAt+len(irot)]++
-	binary.BigEndian.PutUint32(patched[ipma.start+len(irot):], uint32(ipma.end-ipma.start+1))
+	// ipma lies after ipco, so its bytes moved by len(property).
+	patched[associationCountAt+len(property)]++
+	binary.BigEndian.PutUint32(patched[ipma.start+len(property):], uint32(ipma.end-ipma.start+1))
 	growBox := func(box isobmffBox, by int) {
 		binary.BigEndian.PutUint32(patched[box.start:], uint32(box.end-box.start+by))
 	}
 	growBox(meta, inserted)
 	growBox(iprp, inserted)
-	growBox(ipco, len(irot))
+	growBox(ipco, len(property))
 
 	shiftItemLocations(t, patched, ipco.end, inserted)
 	return patched
@@ -343,7 +364,7 @@ func withRotation(t *testing.T, data []byte, angle byte) []byte {
 
 // shiftItemLocations adds by to every file-offset extent in iloc that points at or
 // past insertedAt. iloc must precede the insertion point and carry no base offsets.
-func shiftItemLocations(t *testing.T, data []byte, insertedAt, by int) {
+func shiftItemLocations(t testing.TB, data []byte, insertedAt, by int) {
 	t.Helper()
 	iloc := findBoxes(t, data, "meta", "iloc")[0]
 	if iloc.end > insertedAt {
@@ -446,7 +467,7 @@ func withTenBitCodecConfig(t *testing.T, data []byte) []byte {
 }
 
 // readTestdata returns a committed fixture from testdata/.
-func readTestdata(t *testing.T, name string) []byte {
+func readTestdata(t testing.TB, name string) []byte {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("testdata", name))
 	if err != nil {
@@ -632,4 +653,113 @@ func withJPEGCommentPadding(t *testing.T, data []byte, padding int) []byte {
 		written += size
 	}
 	return append(out, data[2:]...)
+}
+
+// stillItemData returns a single-item still's coded AV1 data (its only iloc
+// extent) and its av1C payload.
+func stillItemData(t *testing.T, data []byte) (obus, codecConfig []byte) {
+	t.Helper()
+	iloc := findBoxes(t, data, "meta", "iloc")[0]
+	payload := data[iloc.start+iloc.headerLength : iloc.end]
+	// Version 0, 4-byte offsets and lengths, no base offset, one item, one extent.
+	if len(payload) != 22 || payload[0] != 0 || payload[4] != 0x44 || payload[5] != 0 ||
+		binary.BigEndian.Uint16(payload[6:]) != 1 || binary.BigEndian.Uint16(payload[12:]) != 1 {
+		t.Fatalf("fixture: unexpected iloc layout %x", payload)
+	}
+	offset := int(binary.BigEndian.Uint32(payload[14:]))
+	length := int(binary.BigEndian.Uint32(payload[18:]))
+	codecConfigBox := findBoxes(t, data, "meta", "iprp", "ipco", "av1C")[0]
+	return bytes.Clone(data[offset : offset+length]), bytes.Clone(data[codecConfigBox.start+codecConfigBox.headerLength : codecConfigBox.end])
+}
+
+// avifSequence describes an 'avis' file: one av01 primary item, and one av01
+// track with a single sample.
+type avifSequence struct {
+	itemOBUs                []byte
+	itemCodecConfig         []byte // av1C payload
+	itemWidth, itemHeight   uint32 // ispe
+	trackOBUs               []byte
+	trackCodecConfig        []byte // av1C payload
+	trackWidth, trackHeight uint32 // tkhd and sample entry
+}
+
+func isoBox(boxType string, payload ...[]byte) []byte {
+	size := 8
+	for _, part := range payload {
+		size += len(part)
+	}
+	out := binary.BigEndian.AppendUint32(make([]byte, 0, size), uint32(size))
+	out = append(out, boxType...)
+	for _, part := range payload {
+		out = append(out, part...)
+	}
+	return out
+}
+
+func isoFullBox(boxType string, version byte, flags uint32, payload ...[]byte) []byte {
+	header := binary.BigEndian.AppendUint32(nil, uint32(version)<<24|flags)
+	return isoBox(boxType, append([][]byte{header}, payload...)...)
+}
+
+func uint32s(values ...uint32) []byte {
+	var out []byte
+	for _, value := range values {
+		out = binary.BigEndian.AppendUint32(out, value)
+	}
+	return out
+}
+
+func uint16s(values ...uint16) []byte {
+	var out []byte
+	for _, value := range values {
+		out = binary.BigEndian.AppendUint16(out, value)
+	}
+	return out
+}
+
+// build lays the file out as ftyp, meta, moov, mdat, with the item data
+// then the track sample in mdat.
+func (s avifSequence) build() []byte {
+	layout := func(mdatPayloadStart uint32) []byte {
+		ftyp := isoBox("ftyp", []byte("avis"), uint32s(0), []byte("avifavismsf1iso8mif1miaf"))
+		meta := isoFullBox("meta", 0, 0,
+			isoFullBox("hdlr", 0, 0, uint32s(0), []byte("pict"), make([]byte, 13)),
+			isoFullBox("pitm", 0, 0, uint16s(1)),
+			isoFullBox("iloc", 0, 0, []byte{0x44, 0x00}, uint16s(1, 1, 0, 1), uint32s(mdatPayloadStart, uint32(len(s.itemOBUs)))),
+			isoFullBox("iinf", 0, 0, uint16s(1),
+				isoFullBox("infe", 2, 0, uint16s(1, 0), []byte("av01"), []byte{0})),
+			isoBox("iprp",
+				isoBox("ipco",
+					isoFullBox("ispe", 0, 0, uint32s(s.itemWidth, s.itemHeight)),
+					isoFullBox("pixi", 0, 0, []byte{3, 8, 8, 8}),
+					isoBox("av1C", s.itemCodecConfig)),
+				isoFullBox("ipma", 0, 0, uint32s(1), uint16s(1), []byte{3, 0x01, 0x02, 0x83})),
+		)
+		identity := uint32s(0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+		sampleEntry := isoBox("av01",
+			make([]byte, 6), uint16s(1), make([]byte, 16),
+			uint16s(uint16(s.trackWidth), uint16(s.trackHeight)),
+			uint32s(0x00480000, 0x00480000, 0), uint16s(1), make([]byte, 32), uint16s(0x0018, 0xffff),
+			isoBox("av1C", s.trackCodecConfig))
+		moov := isoBox("moov",
+			isoFullBox("mvhd", 0, 0, uint32s(0, 0, 1000, 100, 0x00010000), uint16s(0x0100), make([]byte, 10), identity, make([]byte, 24), uint32s(2)),
+			isoBox("trak",
+				isoFullBox("tkhd", 0, 1, uint32s(0, 0, 1, 0, 100, 0, 0), uint16s(0, 0, 0, 0), identity, uint32s(s.trackWidth<<16, s.trackHeight<<16)),
+				isoBox("mdia",
+					isoFullBox("mdhd", 0, 0, uint32s(0, 0, 1000, 100), uint16s(0x55c4, 0)),
+					isoFullBox("hdlr", 0, 0, uint32s(0), []byte("pict"), make([]byte, 13)),
+					isoBox("minf",
+						isoFullBox("vmhd", 0, 1, make([]byte, 8)),
+						isoBox("dinf", isoFullBox("dref", 0, 0, uint32s(1), isoFullBox("url ", 0, 1))),
+						isoBox("stbl",
+							isoFullBox("stsd", 0, 0, uint32s(1), sampleEntry),
+							isoFullBox("stts", 0, 0, uint32s(1, 1, 100)),
+							isoFullBox("stsc", 0, 0, uint32s(1, 1, 1, 1)),
+							isoFullBox("stsz", 0, 0, uint32s(0, 1, uint32(len(s.trackOBUs)))),
+							isoFullBox("stco", 0, 0, uint32s(1, mdatPayloadStart+uint32(len(s.itemOBUs)))),
+							isoFullBox("stss", 0, 0, uint32s(1, 1)))))))
+		return slices.Concat(ftyp, meta, moov, isoBox("mdat", s.itemOBUs, s.trackOBUs))
+	}
+	headerLength := len(layout(0)) - len(s.itemOBUs) - len(s.trackOBUs)
+	return layout(uint32(headerLength))
 }

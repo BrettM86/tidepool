@@ -20,7 +20,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gen2brain/avif"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
@@ -275,10 +274,6 @@ func runMigrations(logger *slog.Logger) error {
 }
 
 func run(logger *slog.Logger) error {
-	if err := requireIsolatedAVIFDecoder(avif.Dynamic); err != nil {
-		return err
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

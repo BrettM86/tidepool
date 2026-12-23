@@ -1,6 +1,7 @@
 package materialize
 
 import (
+	"fmt"
 	"strings"
 
 	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
@@ -17,7 +18,8 @@ import (
 // using the established JohannesKaufmann/html-to-markdown library (v2)
 // rather than a hand-rolled converter: it handles entity decoding, nested
 // lists, blockquotes, and — security-relevant here — drops <script>/<style>
-// elements entirely during conversion. For post and comment bodies the
+// elements entirely during conversion. html_limits.go bounds the HTML it is
+// given; a body over those limits is refused. For post and comment bodies the
 // markdown is an intermediate form: those builders pass it through
 // convertRichText (richtext.go), which strips the markers and emits canonical
 // plaintext + social.coves.richtext.facet annotations — the model Coves
@@ -26,15 +28,16 @@ import (
 
 // markdownFromObject returns the object's body as markdown: the AP source
 // markdown when present, else the HTML content converted. Empty when the
-// object has neither (e.g. title-only link posts).
-func markdownFromObject(obj *ap.Object) string {
+// object has neither (e.g. title-only link posts). Its error is always
+// ErrMarkdownLimit: the HTML is over the limits.
+func markdownFromObject(obj *ap.Object, platform string) (string, error) {
 	if obj.Source != nil && strings.TrimSpace(obj.Source.Content) != "" {
 		mt := obj.Source.MediaType
 		if mt == "" || strings.HasPrefix(mt, "text/markdown") || strings.HasPrefix(mt, "text/plain") {
-			return stripActiveHTML(strings.TrimSpace(obj.Source.Content))
+			return stripActiveHTML(strings.TrimSpace(obj.Source.Content)), nil
 		}
 	}
-	return htmlToMarkdown(obj.Content)
+	return htmlToMarkdown(obj.Content, platform)
 }
 
 // stripActiveHTML removes raw-HTML element blocks that carry executable or
@@ -109,23 +112,27 @@ func indexTagFold(s, literal string, pos int) int {
 	return -1
 }
 
-// htmlToMarkdown converts rendered HTML to markdown. Conversion failures
-// (malformed HTML that even the tolerant parser rejects) degrade to the
-// stripped plain text rather than dropping the content.
-func htmlToMarkdown(html string) string {
+// htmlToMarkdown converts rendered HTML to markdown. HTML over the limits is
+// ErrMarkdownLimit with no text: its raw text could show what markup hides.
+// platform is the origin's, as for convertRichText: the markdown dialect the
+// result will be read as.
+func htmlToMarkdown(html, platform string) (string, error) {
 	if strings.TrimSpace(html) == "" {
-		return ""
+		return "", nil
 	}
-	md, err := htmltomarkdown.ConvertString(html)
+	document, ok := parseLimitedHTML(html, platform)
+	if !ok {
+		return "", ErrMarkdownLimit
+	}
+	markdown, err := htmltomarkdown.ConvertNode(document)
 	if err != nil {
-		return strings.TrimSpace(stripTags(html))
+		return "", fmt.Errorf("%w: %w", ErrMarkdownLimit, err)
 	}
-	return strings.TrimSpace(md)
+	return strings.TrimSpace(string(markdown)), nil
 }
 
-// stripTags is the degraded fallback when markdown conversion fails: drop
-// everything between angle brackets. Crude, but only reachable for HTML the
-// real parser refused; better a rough text body than dropped content.
+// stripTags drops everything between angle brackets, for raw HTML inside
+// markdown (richtext.go).
 func stripTags(html string) string {
 	var b strings.Builder
 	inTag := false
@@ -149,21 +156,21 @@ func graphemeCount(s string) int { return uniseg.GraphemeClusterCount(s) }
 // truncateGraphemes caps a string at max grapheme clusters (the unit
 // atproto lexicon maxGraphemes counts), appending an ellipsis when it had
 // to cut. Coves counts graphemes with the same library (rivo/uniseg).
+// uniseg.Graphemes is avoided because it also finds sentence boundaries,
+// which is quadratic on a run of closing brackets after a period.
 func truncateGraphemes(s string, max int) string {
 	if max <= 0 {
 		return ""
 	}
-	if uniseg.GraphemeClusterCount(s) <= max {
+	rest, state, keep := s, -1, 0
+	for count := 0; count < max && rest != ""; count++ {
+		keep = len(s) - len(rest)
+		_, rest, _, state = uniseg.FirstGraphemeClusterInString(rest, state)
+	}
+	if rest == "" {
 		return s
 	}
-	g := uniseg.NewGraphemes(s)
-	var b strings.Builder
-	count := 0
-	for g.Next() && count < max-1 {
-		b.WriteString(g.Str())
-		count++
-	}
-	return strings.TrimRight(b.String(), " \n\t") + "…"
+	return strings.TrimRight(s[:keep], " \n\t") + "…"
 }
 
 // truncateText caps a string against BOTH the lexicon grapheme budget and
@@ -176,13 +183,15 @@ func truncateText(s string, maxGraphemes, maxBytes int) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
-	g := uniseg.NewGraphemes(s)
-	var b strings.Builder
-	for g.Next() {
-		if b.Len()+len(g.Str()) > maxBytes {
+	rest, state, keep := s, -1, 0
+	for rest != "" {
+		var cluster string
+		cluster, rest, _, state = uniseg.FirstGraphemeClusterInString(rest, state)
+		if keep+len(cluster) > maxBytes {
 			break
 		}
-		b.WriteString(g.Str())
+		keep += len(cluster)
 	}
-	return b.String()
+	// Clone so a short result does not retain the whole source text.
+	return strings.Clone(s[:keep])
 }

@@ -222,20 +222,7 @@ func TestFacetCapNeverExposesSpoilerText(t *testing.T) {
 			for _, f := range facets {
 				assert.LessOrEqual(t, len(facetFeatures(t, f)), 20)
 			}
-			var exposed []string
-			for _, hidden := range tc.hidden {
-				for offset := 0; ; {
-					i := strings.Index(content[offset:], hidden)
-					if i < 0 {
-						break
-					}
-					start := offset + i
-					if !spoilerCovers(t, facets, start, start+len(hidden)) {
-						exposed = append(exposed, fmt.Sprintf("%s@%d", hidden, start))
-					}
-					offset = start + len(hidden)
-				}
-			}
+			exposed := exposedText(t, content, facets, tc.hidden...)
 
 			assert.Empty(t, exposed, "hidden text stored without a covering spoiler facet")
 
@@ -253,6 +240,27 @@ func TestFacetCapNeverExposesSpoilerText(t *testing.T) {
 			}
 		})
 	}
+}
+
+// exposedText lists the occurrences of hidden strings that no spoiler facet
+// covers, as text@byteOffset.
+func exposedText(t *testing.T, content string, facets []any, hidden ...string) []string {
+	t.Helper()
+	var exposed []string
+	for _, text := range hidden {
+		for offset := 0; ; {
+			i := strings.Index(content[offset:], text)
+			if i < 0 {
+				break
+			}
+			start := offset + i
+			if !spoilerCovers(t, facets, start, start+len(text)) {
+				exposed = append(exposed, fmt.Sprintf("%s@%d", text, start))
+			}
+			offset = start + len(text)
+		}
+	}
+	return exposed
 }
 
 // spoilerCovers reports whether a facet with a spoiler feature spans the

@@ -1781,7 +1781,13 @@ The worker then applies the activity, refusing under these reasons:
   from `store.BanInForceTx`). Checked for a `Create` and an `Update`, not for
   a `Delete`.
 - `content_too_long`: the Note's whole content, converted to the comment's
-  text, is over 10,000 graphemes or 100,000 bytes.
+  text, is over 10,000 graphemes or 100,000 bytes, or its Markdown is over
+  504,096 bytes.
+  A Page, Note or Article whose decoded `content` or `source` is over 512 KiB
+  (524,288 bytes, the admission cap) is refused before any conversion: a
+  mirrored one is skipped, and a direct write refuses it with this reason. A
+  direct delivery that large is normally `malformed_body` first, for its
+  256 KiB body cap.
 - `too_many_spoilers`: the content has more distinct spoiler ranges than a
   record holds facets (200); storing it would cut the text.
 - `comment_empty`: the content converts to no text and no inline image (an
@@ -1792,9 +1798,30 @@ The worker then applies the activity, refusing under these reasons:
   Spoiler blocks, quotes, lists and list items share 64 levels of nesting.
   Each list and its item count separately. The parser also limits each body
   to 262,144 checks of open containers across subsequent lines, including
-  blank lines. These limits are independent of reply depth and facet count.
-  Mirrored posts and comments that hit either limit are skipped, so an
-  over-limit edit leaves the previous record intact.
+  blank lines, and to a fixed budget (67,108,864 units, about one per byte
+  or node visited) for work that inline markup, tables and link reference
+  definitions repeat over the same text. Blocks and inline markup together
+  can nest at most 200 levels when rendered. Link destinations shown because
+  the link has no text can total at most the body's length plus 65,536
+  bytes. These limits are independent of reply depth and facet count.
+  Mirrored posts and comments that hit any of them are skipped, so an
+  over-limit edit leaves the previous record intact. So is a body whose text
+  would be cut to nothing.
+  A body with no Markdown `source` is converted from its HTML `content`
+  under limits of the same kind: 1 MiB of HTML, 150,000 nodes and attributes
+  the parser could create, 30,000 parsed nodes, 512 open elements and a fixed
+  budget (67,108,864 units) for the work of converting it. The 1 MiB is the
+  conversion's own ceiling: a size cap applied when the object is received or
+  fetched may refuse the body earlier. Elements nested
+  more than 24 levels deep are replaced by their content, except that a
+  `<details>` that deep refuses the body. Of `svg` and `math` only the text is
+  kept; one that is never closed, or whose markup leaves unclear what is text
+  and what is script or style source, refuses the body. A body containing `:::`
+  or `||`, which can delimit a spoiler, is refused when it has `svg` or
+  `math`, elements nested too deep, or so much formatting that the tags are not
+  all parsed as formatting: a delimiter could then pair with the wrong one. An
+  actor's bio or a community's description that is refused is omitted and the
+  actor still bridged.
 - `author_not_bridgeable`: the author cannot be bridged (`#nobridge` or
   `#nobot`, no usable `preferredUsername`, a tombstoned actor).
 - `comment_not_written`: the materializer skipped the comment for any other
@@ -1895,15 +1922,17 @@ The worker then applies the activity, refusing under these reasons:
   removed `post_removed`, and on a deleted post `post_deleted`. A `Create` or `Delete`
   naming a deleted post is `post_deleted` too.
 - `content_too_long`: the title is over 300 graphemes or 3,000 bytes, or
-  the whole content, converted, over 50,000 graphemes or 500,000 bytes;
+  the whole content, converted, over 50,000 graphemes or 500,000 bytes, or
+  its Markdown over 504,096 bytes, or its `content` or `source` over the
+  512 KiB admission cap described for comments;
   `too_many_spoilers`: more spoiler ranges than a record holds facets. The
   text is never cut, so the record holds what the Group re-announces.
 - `malformed_body` also covers a Page with no usable `published` time,
-  Markdown exceeding the same block depth or work limits as comments, and
-  a body Postgres refuses for good (SQLSTATE class 22 or 54). The `Announce`
-  the Group will send for a `Create` or `Update` is built and converted to
-  jsonb in the write transaction, so such a body is refused before its
-  record is written, never when Coves accepts it.
+  Markdown or HTML exceeding the same limits as comments, and a body Postgres
+  refuses for good (SQLSTATE class 22 or 54). The `Announce` the Group will
+  send for a `Create` or `Update` is built and converted to jsonb in the
+  write transaction, so such a body is refused before its record is written,
+  never when Coves accepts it.
 - `author_not_bridgeable`, as for comments (an author whose actor document
   is unusable included); `post_not_written`: the materializer skipped the
   post for any other reason.

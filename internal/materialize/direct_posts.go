@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"math"
 	"time"
 
 	"tidepool/internal/ap"
@@ -43,9 +42,10 @@ const defaultDirectPostMediaBudget = 45 * time.Second
 // outlast the inbox queue's lease.
 //
 // The record must hold what the Group later re-announces verbatim, so its
-// text is never cut: a title or content over the lexicon's bounds, or a Page
-// with an AdmissionError, is ErrContentTooLong, excessive block depth or work
-// is ErrMarkdownLimit, and more spoilers than facets fit is
+// text is never cut: a title or content over the lexicon's bounds, markdown
+// over maxDirectMarkdownBytes or a Page with an AdmissionError is
+// ErrContentTooLong; HTML over the converter's limits and excessive block
+// depth or work are ErrMarkdownLimit; and more spoilers than facets fit is
 // ErrTooManySpoilers. All are checked before the author is minted; no
 // published time is
 // ErrCommentUndated. An author EnsureActor skips is ErrAuthorNotBridgeable.
@@ -77,17 +77,11 @@ func (m *Materializer) WriteDirectPost(ctx context.Context, page *ap.Object, com
 	if len(page.Name) > maximumPostTitleBytes || graphemeCount(page.Name) > maximumPostTitleGraphemes {
 		return nil, ErrContentTooLong
 	}
-	if content := markdownFromObject(page); content != "" {
-		converted := convertRichText(content, m.originPlatform(ctx, page), math.MaxInt32, math.MaxInt32)
-		body, whole := converted.text, converted.uncut
-		switch {
-		case converted.limitExceeded:
-			return nil, ErrMarkdownLimit
-		case len(whole) > apobject.MaximumPostContentBytes || graphemeCount(whole) > apobject.MaximumPostContentGraphemes:
-			return nil, ErrContentTooLong
-		case body != whole:
-			return nil, ErrTooManySpoilers
-		}
+	platform := m.originPlatform(ctx, page)
+	converted, err := convertDirectBody(page, platform,
+		apobject.MaximumPostContentGraphemes, apobject.MaximumPostContentBytes)
+	if err != nil {
+		return nil, err
 	}
 
 	existing, err := m.objects.GetByAPID(ctx, page.ID)
@@ -121,10 +115,7 @@ func (m *Materializer) WriteDirectPost(ctx context.Context, page *ap.Object, com
 	if err != nil {
 		return nil, err
 	}
-	record, text, err := m.postV2Record(ctx, page, communityDID, author, authorDoc)
-	if err != nil {
-		return nil, err
-	}
+	record, text := m.postV2RecordFrom(page, platform, converted, communityDID, author, authorDoc)
 	mediaSubjectURI, err := m.mediaSubjectURI(ctx, did, CollectionPostV2, rkey, communityDID)
 	if err != nil {
 		return nil, err

@@ -365,7 +365,10 @@ func (m *Materializer) draftComment(note *ap.Object, platform string) (*commentD
 	if err := requireSameAuthorityAuthor(note, authorRef); err != nil {
 		return nil, err
 	}
-	content := markdownFromObject(note)
+	content, err := markdownFromObject(note, platform)
+	if err != nil {
+		return nil, skipMarkdownLimit(note.ID)
+	}
 	if content == "" {
 		return nil, skip(note.ID, "comment has no content")
 	}

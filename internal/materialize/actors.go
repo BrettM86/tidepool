@@ -1309,7 +1309,14 @@ func markdownFromSummary(doc *ap.Object) string {
 			return stripActiveHTML(strings.TrimSpace(doc.Source.Content))
 		}
 	}
-	return htmlToMarkdown(doc.Summary)
+	// No platform: a bio is stored as markdown, never parsed for spoilers.
+	description, err := htmlToMarkdown(doc.Summary, "")
+	if err != nil {
+		// A bio over the HTML limits is omitted: it must not keep the actor
+		// from being bridged.
+		return ""
+	}
+	return description
 }
 
 // provenanceLine renders the visible bridging label: sigil is "@" for

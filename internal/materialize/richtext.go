@@ -14,7 +14,6 @@ import (
 	"github.com/yuin/goldmark/extension"
 	east "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/parser"
-	"github.com/yuin/goldmark/text"
 	"github.com/yuin/goldmark/util"
 )
 
@@ -65,9 +64,13 @@ const (
 	// transport cap (goldmark's cost is superlinear on adversarial nesting).
 	parseSlack = 4096
 	// maxRenderDepth caps AST render recursion: content nested this deep is
-	// adversarial by construction, so deeper nodes render nothing rather than
-	// risk stack exhaustion on unauthenticated federation input.
+	// adversarial by construction, so a body with deeper nodes is refused
+	// rather than risk stack exhaustion on unauthenticated federation input.
 	maxRenderDepth = 200
+	// destinationTextSlack is how far the destinations rendered as link text
+	// may exceed the source's length. Written inline they are part of the
+	// source, so only references repeating one definition can pass this.
+	destinationTextSlack = 64 << 10
 
 	// maxEntityLen bounds the window scanned for an entity's closing ';'
 	// (the longest HTML5 named reference is 33 bytes).
@@ -86,15 +89,28 @@ var (
 	pylovaRichTextMarkdown = newRichTextMarkdown(util.Prioritized(telegramSpoilerParser, redditSpoilerParserPriority))
 )
 
+// newRichTextMarkdown registers goldmark's strikethrough, linkify and table
+// parsers directly, at their extensions' priorities, so each can be metered
+// (markdown_work.go). The table extension's AST transformer is left out: it
+// compares every escaped pipe with every code span, and renderCodeSpan
+// unescapes those pipes instead.
 func newRichTextMarkdown(extraInlineParsers ...util.PrioritizedValue) goldmark.Markdown {
 	inlineParsers := append(parser.DefaultInlineParsers(),
-		util.Prioritized(redditSpoilerParser, redditSpoilerParserPriority))
+		util.Prioritized(redditSpoilerParser, redditSpoilerParserPriority),
+		util.Prioritized(tildeRunParser{extension.NewStrikethroughParser()}, 500),
+		util.Prioritized(extension.NewLinkifyParser(), 999))
+	inlineParsers = append(inlineParsers, extraInlineParsers...)
+	for i, p := range inlineParsers {
+		inlineParsers[i].Value = meteredInlineParser{p.Value.(parser.InlineParser)}
+	}
 	return goldmark.New(
-		goldmark.WithExtensions(extension.Strikethrough, extension.Table, extension.Linkify),
 		goldmark.WithParser(parser.NewParser(
 			parser.WithBlockParsers(richTextBlockParsers()...),
-			parser.WithInlineParsers(append(inlineParsers, extraInlineParsers...)...),
-			parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
+			parser.WithInlineParsers(inlineParsers...),
+			parser.WithParagraphTransformers(
+				util.Prioritized(meteredReferenceTransformer{parser.LinkReferenceParagraphTransformer}, 100),
+				util.Prioritized(meteredTableTransformer{extension.NewTableParagraphTransformer()}, 200),
+			),
 			parser.WithASTTransformers(util.Prioritized(redditSpoilerTransformer{}, 100)),
 		)),
 	)
@@ -146,8 +162,15 @@ type richTextConverter struct {
 	// what re-anchors a block facet that starts mid-line (after a list-item
 	// marker) back to its line start.
 	lineStart int
-	// depth counts render recursion; see enterDepth.
-	depth int
+	// depth counts render recursion (enterDepth) and destinationText the
+	// bytes of link destinations rendered as text (renderLink). limitExceeded
+	// records that either passed its limit.
+	depth           int
+	destinationText int
+	limitExceeded   bool
+
+	// destinations caches decodeDestination: references share one.
+	destinations map[string]string
 
 	// htmlLinkStart/htmlLinkURI carry the pending raw-HTML <a> state between
 	// its open and close tags (renderRawHTML).
@@ -229,6 +252,29 @@ type imagePlacement struct {
 	start, end int
 }
 
+// cutMarkdown cuts md to at most limit bytes (fewer than it has), on a rune
+// boundary. The paragraph it cuts is dropped when it has a spoiler opener: the
+// part cut off may have the closing delimiter, or markup that decides how the
+// lines before it pair, and the text would show.
+func cutMarkdown(md, platform string, limit int) string {
+	for limit > 0 && !utf8.RuneStart(md[limit]) {
+		limit--
+	}
+	start := limit
+	for start > 0 {
+		lineStart := strings.LastIndexByte(md[:start-1], '\n') + 1
+		if start < limit && strings.TrimSpace(md[lineStart:start]) == "" {
+			break
+		}
+		start = lineStart
+	}
+	paragraph := md[start:limit]
+	if strings.Contains(paragraph, ">!") || platform == pylovaPlatform && strings.Contains(paragraph, "||") {
+		return md[:start]
+	}
+	return md[:limit]
+}
+
 // richTextConversion is the converter's result. text is the content after the
 // caps and the spoiler-overflow cut; uncut is the text before that cut (equal
 // to text when nothing was cut), so a caller that must refuse rather than cut
@@ -236,7 +282,9 @@ type imagePlacement struct {
 // still carrying its image link, so resolving with no gallery changes
 // nothing. placements are in body order and only those whose link facet
 // survived intact. dropped counts the facets lost to the spoiler cut and the
-// facet cap. A parser limit rejects the whole body before rendering.
+// facet cap. limitExceeded means the body passed a parser limit,
+// maxRenderDepth or the destination text limit, or that the caps left nothing
+// of its text; every other field is then empty.
 type richTextConversion struct {
 	limitExceeded bool
 	text          string
@@ -264,13 +312,10 @@ type richTextConversion struct {
 func convertRichText(md, platform string, maxGraphemes, maxBytes int) richTextConversion {
 	// Bound attacker-controlled parse work at the storage cap: the plaintext
 	// is truncated to maxBytes anyway, so parsing beyond the cap (plus slack)
-	// is pure waste. Cut on a rune boundary; truncateText re-caps precisely.
-	if maxBytes > 0 && len(md) > maxBytes+parseSlack {
-		cut := maxBytes + parseSlack
-		for cut > 0 && !utf8.RuneStart(md[cut]) {
-			cut--
-		}
-		md = md[:cut]
+	// is pure waste. truncateText re-caps precisely.
+	overParseCap := maxBytes > 0 && len(md) > maxBytes+parseSlack
+	if overParseCap {
+		md = cutMarkdown(md, platform, maxBytes+parseSlack)
 	}
 
 	markdown := richTextMarkdown
@@ -278,15 +323,20 @@ func convertRichText(md, platform string, maxGraphemes, maxBytes int) richTextCo
 		markdown = pylovaRichTextMarkdown
 	}
 	source := []byte(md)
-	pc := parser.NewContext()
-	root := markdown.Parser().Parse(text.NewReader(source), parser.WithContext(pc))
-	if pc.Get(blockLimitExceeded) != nil {
-		// Never expose a rejected spoiler through the raw-text fallback.
+	// Never expose a rejected spoiler through the raw-text fallback.
+	root, ok := parseMarkdown(markdown, source)
+	if !ok {
 		return richTextConversion{limitExceeded: true}
 	}
-	plain, spans, placements := renderRichText(root, source)
+	plain, spans, placements, ok := renderRichText(root, source)
+	if !ok {
+		return richTextConversion{limitExceeded: true}
+	}
 	if strings.TrimSpace(plain) == "" {
 		stripped := truncateText(strings.TrimSpace(stripTags(md)), maxGraphemes, maxBytes)
+		if stripped == "" && overParseCap {
+			return richTextConversion{limitExceeded: true}
+		}
 		return richTextConversion{text: stripped, uncut: stripped}
 	}
 	placements = placementsOutsideHiddenRanges(placements, spans)
@@ -326,6 +376,10 @@ func convertRichText(md, platform string, maxGraphemes, maxBytes int) richTextCo
 		spans = clampSpans(spans, len(truncated))
 		placements = placementsBefore(placements, len(truncated))
 		dropped = before - countFacetRanges(spans)
+	}
+	if truncated == "" {
+		// An edit must not replace a stored body with an empty one.
+		return richTextConversion{limitExceeded: true}
 	}
 	facets, capped := finalizeFacets(spans)
 	return richTextConversion{
@@ -498,16 +552,20 @@ func countFacetRanges(spans []facetSpan) int {
 
 // renderRichText renders the parsed document to plaintext plus raw
 // facet spans (unmerged, unsorted — finalizeFacets produces the wire form)
-// and the inline images' placements in body order.
-func renderRichText(root ast.Node, source []byte) (string, []facetSpan, []imagePlacement) {
-	c := &richTextConverter{source: source}
+// and the inline images' placements in body order. ok is false when the
+// body passed a render limit.
+func renderRichText(root ast.Node, source []byte) (plain string, spans []facetSpan, placements []imagePlacement, ok bool) {
+	c := &richTextConverter{source: source, destinations: map[string]string{}}
 	c.renderBlocks(root, 0)
+	if c.limitExceeded {
+		return "", nil, nil, false
+	}
 	rendered := c.b.String()
-	spans := splitContainingQuotes(rendered, c.facets)
-	return rendered, append(spans, bareURLSpans(rendered, spans)...), c.placements
+	spans = splitContainingQuotes(rendered, c.facets)
+	return rendered, append(spans, bareURLSpans(rendered, spans)...), c.placements, true
 }
 
-// bareURLSpans linkifies http(s) URLs that goldmark's Linkify extension never
+// bareURLSpans linkifies http(s) URLs that goldmark's linkify parser never
 // saw. Linkify runs over the SOURCE bytes during inline parsing, but backslash
 // escapes are only resolved at RENDER time (unescapeMarkdown) — so a federated
 // app that escapes punctuation on the way out (PieFed writes
@@ -528,12 +586,15 @@ func bareURLSpans(rendered string, existing []facetSpan) []facetSpan {
 	next := 0
 	for _, m := range bareURLRe.FindAllStringIndex(rendered, -1) {
 		start := m[0]
+		for next < len(blocked) && blocked[next][1] <= start {
+			next++
+		}
+		if next < len(blocked) && blocked[next][0] <= start {
+			continue
+		}
 		end := start + len(trimURLTail(rendered[start:m[1]]))
 		if start >= end {
 			continue
-		}
-		for next < len(blocked) && blocked[next][1] <= start {
-			next++
 		}
 		if next < len(blocked) && blocked[next][0] < end {
 			continue
@@ -577,17 +638,21 @@ func blockedLinkRanges(spans []facetSpan) [][2]int {
 // trailing punctuation belongs to the sentence, not the link, and a closing
 // bracket counts only when the URL itself opened one (Wikipedia-style paths).
 func trimURLTail(u string) string {
+	extraParens := strings.Count(u, ")") - strings.Count(u, "(")
+	extraBrackets := strings.Count(u, "]") - strings.Count(u, "[")
 	for u != "" {
 		switch u[len(u)-1] {
 		case '?', '!', '.', ',', ':', ';', '*', '_', '~', '\'', '"':
 		case ')':
-			if strings.Count(u, ")") <= strings.Count(u, "(") {
+			if extraParens <= 0 {
 				return u
 			}
+			extraParens--
 		case ']':
-			if strings.Count(u, "]") <= strings.Count(u, "[") {
+			if extraBrackets <= 0 {
 				return u
 			}
+			extraBrackets--
 		default:
 			return u
 		}
@@ -656,10 +721,14 @@ func (c *richTextConverter) addFacet(start, end int, feature map[string]any) {
 
 // enterDepth guards render recursion (blocks, quotes, lists, inlines):
 // markdown nested beyond maxRenderDepth is adversarial by construction, so
-// deeper nodes render nothing — the goldmark AST itself is already built,
-// but the converter's recursion must not chase it into the stack limit.
+// the whole body is refused (limitExceeded) — the goldmark AST itself is
+// already built, but the converter's recursion must not chase it into the
+// stack limit.
 func (c *richTextConverter) enterDepth() bool {
 	if c.depth >= maxRenderDepth {
+		c.limitExceeded = true
+	}
+	if c.limitExceeded {
 		return false
 	}
 	c.depth++
@@ -962,9 +1031,24 @@ func (c *richTextConverter) renderCodeSpan(cs *ast.CodeSpan) {
 		}
 	}
 	code := strings.ReplaceAll(buf.String(), "\n", " ")
+	if c.facetsOff {
+		// Inside a table cell a pipe is always escaped.
+		code = strings.ReplaceAll(code, `\|`, "|")
+	}
 	start := c.nextPos()
 	c.writeText(code)
 	c.addFacet(start, c.b.Len(), featureOf("code"))
+}
+
+// decodeDestination resolves a link or image destination's backslash escapes
+// and entities, once per distinct destination.
+func (c *richTextConverter) decodeDestination(destination []byte) string {
+	uri, ok := c.destinations[string(destination)]
+	if !ok {
+		uri = unescapeMarkdown(string(destination))
+		c.destinations[string(destination)] = uri
+	}
+	return uri
 }
 
 // renderLink emits the link text (or the URL itself for []() links with no
@@ -976,10 +1060,15 @@ func (c *richTextConverter) renderLink(l *ast.Link) {
 	// Destinations carry source-level backslash escapes and entities just
 	// like text segments; resolve them before the scheme check and storage
 	// so the stored uri is the one the author meant.
-	uri := unescapeMarkdown(string(l.Destination))
+	uri := c.decodeDestination(l.Destination)
 	start := c.nextPos()
 	c.renderInlines(l)
 	if c.nextPos() == start {
+		c.destinationText += len(uri)
+		if c.destinationText > len(c.source)+destinationTextSlack {
+			c.limitExceeded = true
+			return
+		}
 		c.writeText(uri)
 	}
 	if n := len(c.placements); n > 0 && c.placements[n-1].start == start && c.placements[n-1].end == c.b.Len() {
@@ -1008,7 +1097,7 @@ func (c *richTextConverter) renderAutoLink(al *ast.AutoLink) {
 // image inside another image's alt text is not one either: the outer image
 // replaces it.
 func (c *richTextConverter) renderImage(img *ast.Image) {
-	uri := unescapeMarkdown(string(img.Destination))
+	uri := c.decodeDestination(img.Destination)
 	start := c.nextPos()
 	c.renderInlines(img)
 	alt := ""
@@ -1075,37 +1164,47 @@ func splitContainingQuotes(rendered string, spans []facetSpan) []facetSpan {
 	isQuote := func(s facetSpan) bool {
 		return s.feature["$type"] == facetTypePrefix+"blockquote"
 	}
-	out := make([]facetSpan, 0, len(spans))
+	var quotes []int // indexes into spans, containing ranges first
 	for i, s := range spans {
-		if !isQuote(s) {
-			out = append(out, s)
-			continue
+		if isQuote(s) {
+			quotes = append(quotes, i)
 		}
-		// Collect the ranges of every other quote span strictly inside s
-		// (identical ranges are not containment — they merge at finalize).
-		var holes [][2]int
-		for j, inner := range spans {
-			if j == i || !isQuote(inner) {
+	}
+	sort.Slice(quotes, func(a, b int) bool {
+		x, y := spans[quotes[a]], spans[quotes[b]]
+		if x.start != y.start {
+			return x.start < y.start
+		}
+		return x.end > y.end
+	})
+	// holes[i] merges the ranges of every other quote strictly inside spans[i]
+	// (identical ranges are not containment — they merge at finalize).
+	holes := make([][][2]int, len(spans))
+	for at, i := range quotes {
+		s := spans[i]
+		var merged [][2]int
+		for _, j := range quotes[at+1:] {
+			inner := spans[j]
+			if inner.start > s.end {
+				break
+			}
+			if inner.end > s.end || (inner.start == s.start && inner.end == s.end) {
 				continue
 			}
-			if inner.start >= s.start && inner.end <= s.end &&
-				(inner.start > s.start || inner.end < s.end) {
-				holes = append(holes, [2]int{inner.start, inner.end})
+			if n := len(merged); n > 0 && inner.start <= merged[n-1][1] {
+				merged[n-1][1] = max(merged[n-1][1], inner.end)
+			} else {
+				merged = append(merged, [2]int{inner.start, inner.end})
 			}
 		}
-		if len(holes) == 0 {
+		holes[i] = merged
+	}
+	out := make([]facetSpan, 0, len(spans))
+	for i, s := range spans {
+		merged := holes[i]
+		if len(merged) == 0 {
 			out = append(out, s)
 			continue
-		}
-		sort.Slice(holes, func(a, b int) bool { return holes[a][0] < holes[b][0] })
-		merged := holes[:1]
-		for _, h := range holes[1:] {
-			last := &merged[len(merged)-1]
-			if h[0] <= last[1] {
-				last[1] = max(last[1], h[1])
-			} else {
-				merged = append(merged, h)
-			}
 		}
 		pieceStart := s.start
 		for k := 0; k <= len(merged); k++ {

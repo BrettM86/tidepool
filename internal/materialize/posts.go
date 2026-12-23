@@ -239,19 +239,27 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 // authorship claim, and a field restating it would invite a consumer to
 // trust the field over the repo.
 func (m *Materializer) postV2Record(ctx context.Context, page *ap.Object, communityDID string, author *store.BridgedActor, authorDoc *ap.Object) (map[string]any, postText, error) {
+	platform := m.originPlatform(ctx, page)
+	converted, err := convertPostBody(page, platform, apobject.MaximumPostContentGraphemes, apobject.MaximumPostContentBytes)
+	if err != nil {
+		return nil, postText{}, err
+	}
+	record, text := m.postV2RecordFrom(page, platform, converted, communityDID, author, authorDoc)
+	return record, text, nil
+}
+
+// postV2RecordFrom is postV2Record for a body already converted.
+func (m *Materializer) postV2RecordFrom(page *ap.Object, platform string, converted richTextConversion, communityDID string,
+	author *store.BridgedActor, authorDoc *ap.Object) (map[string]any, postText) {
 	record := map[string]any{
 		"$type":     CollectionPostV2,
 		"community": communityDID,
 		"createdAt": recordDatetime(page.Published.Time),
 	}
-	platform := m.originPlatform(ctx, page)
-	text, err := m.postContent(page, platform, record, apobject.MaximumPostContentGraphemes, apobject.MaximumPostContentBytes)
-	if err != nil {
-		return nil, postText{}, err
-	}
+	text := m.setPostFields(record, page, converted)
 	record["originalAuthor"] = originalAuthorOf(author, authorDoc)
 	record["federatedFrom"] = federatedFromOf(page, platform)
-	return record, text, nil
+	return record, text
 }
 
 // originalAuthorOf names the account on the ORIGIN platform. It is provenance,
@@ -397,28 +405,46 @@ type postText struct {
 	dropped    int
 }
 
-// postContent sets the shared post fields and returns facets for placeInlineImages.
-// A rejected body must never replace a stored one with an empty edit.
+// postContent converts the page's body and sets the shared post fields.
 func (m *Materializer) postContent(page *ap.Object, platform string, record map[string]any, maximumContentGraphemes, maximumContentBytes int) (postText, error) {
+	converted, err := convertPostBody(page, platform, maximumContentGraphemes, maximumContentBytes)
+	if err != nil {
+		return postText{}, err
+	}
+	return m.setPostFields(record, page, converted), nil
+}
+
+// convertPostBody converts a mirrored post's body, cut to the given caps. A
+// rejected body is a skip: it must never replace a stored one with an empty
+// edit.
+func convertPostBody(page *ap.Object, platform string, maximumGraphemes, maximumBytes int) (richTextConversion, error) {
+	content, err := markdownFromObject(page, platform)
+	if err != nil {
+		return richTextConversion{}, skipMarkdownLimit(page.ID)
+	}
+	converted := convertRichText(content, platform, maximumGraphemes, maximumBytes)
+	if converted.limitExceeded {
+		return richTextConversion{}, skipMarkdownLimit(page.ID)
+	}
+	return converted, nil
+}
+
+// setPostFields sets the shared post fields and returns the facets for
+// placeInlineImages.
+func (m *Materializer) setPostFields(record map[string]any, page *ap.Object, converted richTextConversion) postText {
 	var text postText
 	if page.Name != "" {
 		record["title"] = truncateText(page.Name, 300, 3000)
 	}
-	if content := markdownFromObject(page); content != "" {
-		// convertRichText can reduce an HTML-only body to nothing once tags
-		// are stripped; a post is still valid without content (title/embed
-		// carry it), so the field is simply omitted.
-		converted := convertRichText(content, platform, maximumContentGraphemes, maximumContentBytes)
-		if converted.limitExceeded {
-			return postText{}, skipMarkdownLimit(page.ID)
-		}
-		if converted.text != "" {
-			record["content"] = converted.text
-			text = postText{objectID: page.ID, facets: converted.facets,
-				placements: converted.placements, dropped: converted.dropped}
-		} else {
-			m.logFacetCapDrop(page.ID, converted.dropped, len(converted.facets))
-		}
+	// convertRichText can reduce an HTML-only body to nothing once tags are
+	// stripped; a post is still valid without content (title/embed carry it),
+	// so the field is simply omitted.
+	if converted.text != "" {
+		record["content"] = converted.text
+		text = postText{objectID: page.ID, facets: converted.facets,
+			placements: converted.placements, dropped: converted.dropped}
+	} else {
+		m.logFacetCapDrop(page.ID, converted.dropped, len(converted.facets))
 	}
 	if langs := recordLangs(page); len(langs) > 0 {
 		record["langs"] = langs
@@ -426,7 +452,7 @@ func (m *Materializer) postContent(page *ap.Object, platform string, record map[
 	if page.Sensitive != nil && *page.Sensitive {
 		record["labels"] = selfLabels("nsfw")
 	}
-	return text, nil
+	return text
 }
 
 // placeInlineImages sets the record's facets from text, each placement in

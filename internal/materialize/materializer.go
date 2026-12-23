@@ -135,7 +135,7 @@ func IsSkip(err error) bool { return stderrors.Is(err, ErrSkipped) }
 func skip(apID, reason string) error { return &SkipError{APID: apID, Reason: reason} }
 
 func skipMarkdownLimit(apID string) error {
-	return &SkipError{APID: apID, Reason: "markdown exceeds the block parser limits", Cause: ErrMarkdownLimit}
+	return &SkipError{APID: apID, Reason: "markdown exceeds the parser limits", Cause: ErrMarkdownLimit}
 }
 
 // skipRefusedDocument is a skip of apID because of a document over a size or

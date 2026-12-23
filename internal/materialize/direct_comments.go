@@ -19,10 +19,11 @@ import (
 // directly to a hosted community, each for good. The comment record must
 // hold what the Group re-announces verbatim, so the text is never cut.
 var (
-	// ErrMarkdownLimit means the body exceeded the block depth or work budget.
-	ErrMarkdownLimit = stderrors.New("materialize: markdown exceeds the block parser limits")
+	// ErrMarkdownLimit means the body exceeded a Markdown parse or render
+	// limit, or an HTML limit (html_limits.go).
+	ErrMarkdownLimit = stderrors.New("materialize: markdown exceeds the parser limits")
 	// ErrContentTooLong: the comment converts to text over the comment
-	// lexicon's bounds.
+	// lexicon's bounds, or its markdown is over maxDirectMarkdownBytes.
 	ErrContentTooLong = stderrors.New("materialize: comment content is over the lexicon's bounds")
 	// ErrTooManySpoilers: the comment has more distinct spoiler ranges than
 	// a record holds facets; storing it would cut its text at the first
@@ -38,6 +39,35 @@ var (
 	// actor document with no usable handle, a tombstoned actor, ...).
 	ErrAuthorNotBridgeable = stderrors.New("materialize: comment author cannot be bridged")
 )
+
+// maxDirectMarkdownBytes bounds the markdown of a directly delivered post or
+// comment before it is parsed. A comment gets the post's budget: long link
+// URLs can make its markdown far larger than its text.
+const maxDirectMarkdownBytes = apobject.MaximumPostContentBytes + parseSlack
+
+// convertDirectBody converts the whole body of a directly delivered post or
+// comment, or refuses it: its text is never cut.
+func convertDirectBody(object *ap.Object, platform string, maximumGraphemes, maximumBytes int) (richTextConversion, error) {
+	content, err := markdownFromObject(object, platform)
+	if err != nil {
+		return richTextConversion{}, err
+	}
+	if len(content) > maxDirectMarkdownBytes {
+		return richTextConversion{}, ErrContentTooLong
+	}
+	// No caps: markdown can render longer than its source, and text cut here
+	// could pass the bounds below.
+	converted := convertRichText(content, platform, math.MaxInt32, math.MaxInt32)
+	switch {
+	case converted.limitExceeded:
+		return richTextConversion{}, ErrMarkdownLimit
+	case len(converted.uncut) > maximumBytes || graphemeCount(converted.uncut) > maximumGraphemes:
+		return richTextConversion{}, ErrContentTooLong
+	case converted.text != converted.uncut:
+		return richTextConversion{}, ErrTooManySpoilers
+	}
+	return converted, nil
+}
 
 // DirectCommentCommit is what the side effect of a direct comment's commit is
 // told about the record: its at-uri, its author, and for a write its CID and
@@ -60,11 +90,12 @@ type DirectCommentSideEffect func(ctx context.Context, tx *sql.Tx, commit Direct
 // it keeps its repo and key, and the commit carries the stored record's
 // reply refs forward over reply.
 //
-// The content is converted whole and checked before the author is minted:
-// excessive block nesting or parsing work is ErrMarkdownLimit, text over the
-// lexicon's bounds, or a Note with an AdmissionError, is ErrContentTooLong,
-// more spoilers than facets fit is ErrTooManySpoilers, no text is
-// ErrCommentEmpty and no
+// The content is checked before the author is minted: HTML over the
+// converter's limits and excessive block nesting or parsing work are
+// ErrMarkdownLimit, text over the lexicon's bounds, markdown over
+// maxDirectMarkdownBytes or a Note with an AdmissionError is
+// ErrContentTooLong, more spoilers than facets fit is ErrTooManySpoilers, no
+// text is ErrCommentEmpty and no
 // published time ErrCommentUndated. An author EnsureActor skips is
 // ErrAuthorNotBridgeable (still a skip). The author is bridged through
 // EnsureActor (and so through the mint gate) outside any transaction; then
@@ -92,23 +123,13 @@ func (m *Materializer) WriteDirectComment(ctx context.Context, note *ap.Object, 
 	if err := requireSameAuthorityAuthor(note, authorRef); err != nil {
 		return nil, err
 	}
-	content := markdownFromObject(note)
-	if content == "" {
-		return nil, ErrCommentEmpty
+	converted, err := convertDirectBody(note, m.originPlatform(ctx, note),
+		apobject.MaximumCommentContentGraphemes, apobject.MaximumCommentContentBytes)
+	if err != nil {
+		return nil, err
 	}
-	// No caps: the whole text is converted, so the bounds are checked on all
-	// of it and the only cut left is the spoiler overflow's.
-	converted := convertRichText(content, m.originPlatform(ctx, note), math.MaxInt32, math.MaxInt32)
-	body, whole := converted.text, converted.uncut
-	switch {
-	case converted.limitExceeded:
-		return nil, ErrMarkdownLimit
-	case whole == "":
+	if converted.text == "" {
 		return nil, ErrCommentEmpty
-	case len(whole) > apobject.MaximumCommentContentBytes || graphemeCount(whole) > apobject.MaximumCommentContentGraphemes:
-		return nil, ErrContentTooLong
-	case body != whole:
-		return nil, ErrTooManySpoilers
 	}
 
 	existing, err := m.objects.GetByAPID(ctx, note.ID)
@@ -149,7 +170,7 @@ func (m *Materializer) WriteDirectComment(ctx context.Context, note *ap.Object, 
 	record := map[string]any{
 		"$type":     CollectionComment,
 		"reply":     reply,
-		"content":   body,
+		"content":   converted.text,
 		"createdAt": recordDatetime(note.Published.Time),
 	}
 	if len(facets) > 0 {

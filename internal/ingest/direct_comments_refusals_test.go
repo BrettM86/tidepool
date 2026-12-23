@@ -299,9 +299,12 @@ func TestDirectCommentRefusals(t *testing.T) {
 			wantKey: "not_public"},
 		{name: "excessive spoiler nesting",
 			arrange: func(t *testing.T, w *groupFollowWorld) (*remoteActor, string, map[string]any) {
-				return lemmyTestUser(w.h, groupFollowBobID, "bob"), groupFollowBobID,
-					reply(830, groupFollowBobID, "https://lemmy.test/comment/9830", directPostObjectID,
-						strings.Repeat("::: spoiler\n", 20000))
+				create := reply(830, groupFollowBobID, "https://lemmy.test/comment/9830", directPostObjectID,
+					strings.Repeat("::: spoiler\n", 20000))
+				// Keep the 240 KB Markdown source without duplicating it in the HTML.
+				create["object"].(map[string]any)["content"] = "<p>summary</p>"
+				require.Empty(t, directBodyRefusal([]byte(mustJSON(t, create)), directKindComment))
+				return lemmyTestUser(w.h, groupFollowBobID, "bob"), groupFollowBobID, create
 			},
 			wantKey: "malformed_body",
 			after: func(t *testing.T, w *groupFollowWorld) {

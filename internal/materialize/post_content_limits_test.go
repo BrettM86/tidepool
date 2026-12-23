@@ -75,7 +75,8 @@ func postV2Content(t *testing.T, body string) string {
 	t.Helper()
 	page := mustObject(t, limitsPage(t, body))
 	author := &store.BridgedActor{APActorID: "https://lemmy.example/u/alice"}
-	record := limitsMaterializer(t).buildPostV2Record(context.Background(), page, "did:plc:community", author, nil, "did:plc:alice")
+	record, _, err := limitsMaterializer(t).postV2Record(context.Background(), page, "did:plc:community", author, nil)
+	require.NoError(t, err)
 	content, _ := record["content"].(string)
 	return content
 }
@@ -109,11 +110,27 @@ func TestBuildPostV2Record_BodyOverThePostLimitIsTruncated(t *testing.T) {
 
 func TestBuildPostRecord_LegacyBodyKeepsTheDeprecatedPostLimit(t *testing.T) {
 	page := mustObject(t, limitsPage(t, strings.Repeat("a", 20000)))
-	record := limitsMaterializer(t).buildPostRecord(context.Background(), page, "did:plc:community", "did:plc:alice", "did:plc:alice")
+	record, err := limitsMaterializer(t).buildPostRecord(context.Background(), page, "did:plc:community", "did:plc:alice")
+	require.NoError(t, err)
 	content, _ := record["content"].(string)
 	require.NotEmpty(t, content)
 	assert.LessOrEqual(t, uniseg.GraphemeClusterCount(content), 10000)
 	assert.LessOrEqual(t, len(content), 100000)
+}
+
+func TestMarkdownLimitSkipsLegacyPostAndComment(t *testing.T) {
+	m := limitsMaterializer(t)
+	doc := limitsPage(t, strings.Repeat(">", 65)+"deep")
+	record, err := m.buildPostRecord(context.Background(), mustObject(t, doc), "did:plc:community", "did:plc:alice")
+	require.Nil(t, record)
+	require.True(t, IsSkip(err))
+	require.ErrorIs(t, err, ErrMarkdownLimit)
+
+	doc["type"], doc["id"], doc["inReplyTo"] = "Note", "https://lemmy.example/comment/1", doc["id"]
+	draft, err := m.draftComment(mustObject(t, doc), "")
+	require.Nil(t, draft)
+	require.True(t, IsSkip(err))
+	require.ErrorIs(t, err, ErrMarkdownLimit)
 }
 
 func TestDraftComment_BodyOverTheCommentLimitIsTruncated(t *testing.T) {
@@ -193,7 +210,9 @@ func TestFacetCapNeverExposesSpoilerText(t *testing.T) {
 				doc := limitsPage(t, tc.body)
 				doc["id"] = tc.id
 				record := map[string]any{}
-				m.fillPostContent(mustObject(t, doc), tc.platform, record, 10000, 100000)
+				text, err := m.postContent(mustObject(t, doc), tc.platform, record, 10000, 100000)
+				require.NoError(t, err)
+				m.placeInlineImages(record, text, nil)
 				content, _ = record["content"].(string)
 				facets, _ = record["facets"].([]any)
 			}

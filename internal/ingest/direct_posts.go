@@ -476,7 +476,7 @@ func authorDeletedPost(current store.AnnounceState) (store.AnnounceState, bool) 
 
 // outcome maps the result of a direct post's write or delete: a refusal
 // decided in its transaction is counted and skipped, as is every permanent
-// refusal of the write (a title or content over the lexicon's bounds, more
+// refusal of the write (parser or lexicon limits, more
 // spoilers than facets, no published time, an author who cannot be
 // bridged, a body the store refuses for good, and as a last resort any
 // other skip, under post_not_written); a post already stored is skipped;
@@ -500,7 +500,10 @@ func (w *directPostWrite) outcome(err error) error {
 		return w.h.refuseDirect(w.activity, w.signer, refusalContentTooLong)
 	case stderrors.Is(err, materialize.ErrTooManySpoilers):
 		return w.h.refuseDirect(w.activity, w.signer, refusalTooManySpoilers)
-	case stderrors.Is(err, materialize.ErrCommentUndated), stderrors.Is(err, materialize.ErrContentTooDeep):
+	case stderrors.Is(err, materialize.ErrMarkdownLimit):
+		w.h.logger.Info("direct post refused: markdown parser limit", "activity", w.activity.ID)
+		return w.h.refuseDirect(w.activity, w.signer, refusalMalformedBody)
+	case stderrors.Is(err, materialize.ErrCommentUndated):
 		return w.h.refuseDirect(w.activity, w.signer, refusalMalformedBody)
 	case stderrors.Is(err, materialize.ErrAuthorNotBridgeable):
 		w.h.logger.Info("direct post refused: its author cannot be bridged", "activity", w.activity.ID, "error", err)

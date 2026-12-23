@@ -1040,7 +1040,7 @@ func TestRedditSpoilerOpenerRecordsLineEnd(t *testing.T) {
 // closer, every later `>` or `!` on the line asks whether the pair can still
 // close. These are the adversarial single-line inputs at the post size
 // convertRichText parses (the content byte cap plus parseSlack, as
-// fillPostContent calls it); TestRedditSpoilerOpenerOnLine pins the O(1)
+// postContent calls it); TestRedditSpoilerOpenerOnLine pins the O(1)
 // check that keeps them linear.
 func BenchmarkRichTextRedditSpoilerPendingOpener(b *testing.B) {
 	size := apobject.MaximumPostContentBytes + parseSlack
@@ -1128,7 +1128,7 @@ func TestRichTextBareURLTailTrimmed(t *testing.T) {
 	}
 }
 
-// TestRichTextBlockNestingLimit checks that quotes and spoilers share one budget.
+// TestRichTextBlockNestingLimit checks that all block containers share one budget.
 func TestRichTextBlockNestingLimit(t *testing.T) {
 	const fence = "::: spoiler\n"
 	content, facets, _ := todayRichText(strings.Repeat(fence, 64)+"secret", "", 10000, 100000)
@@ -1136,14 +1136,27 @@ func TestRichTextBlockNestingLimit(t *testing.T) {
 	requireOneFacet(t, facets, "spoiler")
 
 	for _, md := range []string{
+		strings.Repeat("- ", 32) + "item",
+		strings.Repeat(">", 63) + "a\n::: spoiler\nsecret\n:::", // closing siblings don't count
+		strings.Repeat(">", 64) + "123 ordinary text",
+	} {
+		got := convertRichText(md, "", 10000, 100000)
+		require.NotEmpty(t, got.text)
+	}
+
+	for _, md := range []string{
 		strings.Repeat(fence, 65),
 		strings.Repeat(">", 65),
 		strings.Repeat(fence, 32) + strings.Repeat(">", 33),
 		strings.Repeat(">", 64) + fence,
+		strings.Repeat("- ", 33),
+		strings.Repeat(">", 63) + "1. ",
+		strings.Repeat("- ", 32) + "> ",
+		strings.Repeat(fence, 64) + strings.Repeat("\n", 5000),
 	} {
 		for _, platform := range []string{"", pylovaPlatform} {
 			got := convertRichText("prefix\n\n"+md+"secret", platform, 10000, 100000)
-			require.True(t, got.tooDeep)
+			require.True(t, got.limitExceeded)
 			require.Empty(t, got.text, "neither partial text nor raw spoilers should escape")
 		}
 	}
@@ -1190,6 +1203,12 @@ func TestMaterializePostStoresSpoilerFacet(t *testing.T) {
 	// the converter-level tests already pin.
 	spoiler := requireOneFacet(t, facets, "spoiler")
 	assert.Equal(t, "Transcript", facetFeatures(t, spoiler)[0]["reason"])
+
+	page.Source.Content = "Edited introduction\n\n" + strings.Repeat(">", 65) + "deep"
+	_, err = h.m.MaterializePost(context.Background(), page, groupID)
+	require.True(t, IsSkip(err), "over-limit edit must be skipped: %v", err)
+	require.ErrorIs(t, err, ErrMarkdownLimit)
+	assert.Equal(t, record, h.recordFor(t, pageID), "preserve the whole previous record")
 }
 
 // TestRichTextNoImageBodiesHaveNoPlacements: a body with no inline image

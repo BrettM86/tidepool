@@ -604,7 +604,7 @@ func (w *directCommentWrite) finishAppliedDelete(ctx context.Context, mapping *s
 
 // outcome maps the result of a direct comment's write or delete: a refusal
 // decided in its transaction is counted and skipped, as is every permanent
-// refusal of the write (content over the lexicon's bounds, more spoilers
+// refusal of the write (parser or lexicon limits, more spoilers
 // than facets, no text, no published time, an author who cannot be bridged,
 // a body the store refuses for good, and as a last resort any other skip,
 // under comment_not_written); a comment already stored is skipped; the rest
@@ -624,7 +624,10 @@ func (w *directCommentWrite) outcome(err error) error {
 		return w.h.refuseDirect(w.activity, w.signer, refusalTooManySpoilers)
 	case stderrors.Is(err, materialize.ErrCommentEmpty):
 		return w.h.refuseDirect(w.activity, w.signer, refusalCommentEmpty)
-	case stderrors.Is(err, materialize.ErrCommentUndated), stderrors.Is(err, materialize.ErrContentTooDeep):
+	case stderrors.Is(err, materialize.ErrMarkdownLimit):
+		w.h.logger.Info("direct comment refused: markdown parser limit", "activity", w.activity.ID)
+		return w.h.refuseDirect(w.activity, w.signer, refusalMalformedBody)
+	case stderrors.Is(err, materialize.ErrCommentUndated):
 		return w.h.refuseDirect(w.activity, w.signer, refusalMalformedBody)
 	case stderrors.Is(err, materialize.ErrAuthorNotBridgeable):
 		w.h.logger.Info("direct comment refused: its author cannot be bridged", "activity", w.activity.ID, "error", err)

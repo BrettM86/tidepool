@@ -364,6 +364,9 @@ func (m *Materializer) draftComment(note *ap.Object, platform string) (*commentD
 		return nil, skip(note.ID, "comment has no content")
 	}
 	converted := convertRichText(content, platform, 3000, 30000)
+	if converted.limitExceeded {
+		return nil, skipMarkdownLimit(note.ID)
+	}
 	body := converted.text
 	if body == "" {
 		// An HTML-only body can reduce to nothing once tags are stripped; a

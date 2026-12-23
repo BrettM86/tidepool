@@ -1780,8 +1780,14 @@ The worker then applies the activity, refusing under these reasons:
 - `comment_empty`: the content converts to no text and no inline image (an
   attachment-only reply).
 - `malformed_body` also covers a Note with no usable `published` time (the
-  record key is derived from it), and a body Postgres refuses for good
-  (SQLSTATE class 22 or 54) while it is stored or announced.
+  record key is derived from it), a body Postgres refuses for good
+  (SQLSTATE class 22 or 54), or Markdown that exceeds the parser limits.
+  Spoiler blocks, quotes, lists and list items share 64 levels of nesting.
+  Each list and its item count separately. The parser also limits each body
+  to 262,144 checks of open containers across subsequent lines, including
+  blank lines. These limits are independent of reply depth and facet count.
+  Mirrored posts and comments that hit either limit are skipped, so an
+  over-limit edit leaves the previous record intact.
 - `author_not_bridgeable`: the author cannot be bridged (`#nobridge` or
   `#nobot`, no usable `preferredUsername`, a tombstoned actor).
 - `comment_not_written`: the materializer skipped the comment for any other
@@ -1885,8 +1891,9 @@ The worker then applies the activity, refusing under these reasons:
   the whole content, converted, over 50,000 graphemes or 500,000 bytes;
   `too_many_spoilers`: more spoiler ranges than a record holds facets. The
   text is never cut, so the record holds what the Group re-announces.
-- `malformed_body` also covers a Page with no usable `published` time and a
-  body Postgres refuses for good (SQLSTATE class 22 or 54). The `Announce`
+- `malformed_body` also covers a Page with no usable `published` time,
+  Markdown exceeding the same block depth or work limits as comments, and
+  a body Postgres refuses for good (SQLSTATE class 22 or 54). The `Announce`
   the Group will send for a `Create` or `Update` is built and converted to
   jsonb in the write transaction, so such a body is refused before its
   record is written, never when Coves accepts it.

@@ -15,7 +15,7 @@ import (
 )
 
 // maximumPostTitleGraphemes and maximumPostTitleBytes are the postv2
-// lexicon's title bounds (fillPostContent cuts a bridged title to them).
+// lexicon's title bounds (postContent cuts a bridged title to them).
 const (
 	maximumPostTitleGraphemes = 300
 	maximumPostTitleBytes     = 3000
@@ -44,8 +44,9 @@ const defaultDirectPostMediaBudget = 45 * time.Second
 //
 // The record must hold what the Group later re-announces verbatim, so its
 // text is never cut: a title or content over the lexicon's bounds is
-// ErrContentTooLong and more spoilers than facets fit is ErrTooManySpoilers,
-// both checked before the author is minted; no published time is
+// ErrContentTooLong, excessive block depth or work is ErrMarkdownLimit,
+// and more spoilers than facets fit is ErrTooManySpoilers. All are
+// checked before the author is minted; no published time is
 // ErrCommentUndated. An author EnsureActor skips is ErrAuthorNotBridgeable.
 // The author is bridged through EnsureActor (and so through the mint gate)
 // outside any transaction, as is the embed's media; then the record, its
@@ -76,8 +77,8 @@ func (m *Materializer) WriteDirectPost(ctx context.Context, page *ap.Object, com
 		converted := convertRichText(content, m.originPlatform(ctx, page), math.MaxInt32, math.MaxInt32)
 		body, whole := converted.text, converted.uncut
 		switch {
-		case converted.tooDeep:
-			return nil, ErrContentTooDeep
+		case converted.limitExceeded:
+			return nil, ErrMarkdownLimit
 		case len(whole) > apobject.MaximumPostContentBytes || graphemeCount(whole) > apobject.MaximumPostContentGraphemes:
 			return nil, ErrContentTooLong
 		case body != whole:
@@ -116,7 +117,10 @@ func (m *Materializer) WriteDirectPost(ctx context.Context, page *ap.Object, com
 	if err != nil {
 		return nil, err
 	}
-	record, text := m.postV2Record(ctx, page, communityDID, author, authorDoc)
+	record, text, err := m.postV2Record(ctx, page, communityDID, author, authorDoc)
+	if err != nil {
+		return nil, err
+	}
 	mediaSubjectURI, err := m.mediaSubjectURI(ctx, did, CollectionPostV2, rkey, communityDID)
 	if err != nil {
 		return nil, err

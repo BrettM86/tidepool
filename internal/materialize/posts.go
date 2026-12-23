@@ -151,7 +151,7 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 	// embed union has no imagesWithAttachment.
 	var text postText
 	if collection == CollectionPost {
-		record = m.buildPostRecord(ctx, page, community.DID, author.DID, did)
+		record, err = m.buildPostRecord(ctx, page, community.DID, author.DID)
 	} else {
 		// Provenance is built from the FETCHED actor document, never from the
 		// page's own attributedTo: on a content path that object is authored by
@@ -161,11 +161,14 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 		// fetch for a profile still inside its TTL — provenance that appeared
 		// or vanished with profile freshness would churn the record (and the
 		// firehose) on every re-materialization.
-		authorDoc, err := m.actorDoc(ctx, authorRef, false)
-		if err != nil {
-			return nil, err
+		authorDoc, fetchErr := m.actorDoc(ctx, authorRef, false)
+		if fetchErr != nil {
+			return nil, fetchErr
 		}
-		record, text = m.postV2Record(ctx, page, community.DID, author, authorDoc)
+		record, text, err = m.postV2Record(ctx, page, community.DID, author, authorDoc)
+	}
+	if err != nil {
+		return nil, err
 	}
 	// The media store counts the post as a live reference of its images
 	// only when its community has no removal of it standing, so a
@@ -225,13 +228,6 @@ func (m *Materializer) MaterializePost(ctx context.Context, page *ap.Object, com
 	return res, nil
 }
 
-// buildPostV2Record is postV2Record with every inline image left a link.
-func (m *Materializer) buildPostV2Record(ctx context.Context, page *ap.Object, communityDID string, author *store.BridgedActor, authorDoc *ap.Object, _ string) map[string]any {
-	record, text := m.postV2Record(ctx, page, communityDID, author, authorDoc)
-	m.placeInlineImages(record, text, nil)
-	return record
-}
-
 // postV2Record translates the Page per the community.postv2 lexicon: the
 // shared text fields but the facets, plus the provenance a bridged record
 // owes its readers. The body's facets come back as text, for
@@ -239,17 +235,20 @@ func (m *Materializer) buildPostV2Record(ctx context.Context, page *ap.Object, c
 // the embed). There is deliberately no `author` — the record's repo is the
 // authorship claim, and a field restating it would invite a consumer to
 // trust the field over the repo.
-func (m *Materializer) postV2Record(ctx context.Context, page *ap.Object, communityDID string, author *store.BridgedActor, authorDoc *ap.Object) (map[string]any, postText) {
+func (m *Materializer) postV2Record(ctx context.Context, page *ap.Object, communityDID string, author *store.BridgedActor, authorDoc *ap.Object) (map[string]any, postText, error) {
 	record := map[string]any{
 		"$type":     CollectionPostV2,
 		"community": communityDID,
 		"createdAt": recordDatetime(page.Published.Time),
 	}
 	platform := m.originPlatform(ctx, page)
-	text := m.postContent(page, platform, record, apobject.MaximumPostContentGraphemes, apobject.MaximumPostContentBytes)
+	text, err := m.postContent(page, platform, record, apobject.MaximumPostContentGraphemes, apobject.MaximumPostContentBytes)
+	if err != nil {
+		return nil, postText{}, err
+	}
 	record["originalAuthor"] = originalAuthorOf(author, authorDoc)
 	record["federatedFrom"] = federatedFromOf(page, platform)
-	return record, text
+	return record, text, nil
 }
 
 // originalAuthorOf names the account on the ORIGIN platform. It is provenance,
@@ -365,7 +364,7 @@ func isPublicCollection(iri string) bool {
 // buildPostRecord translates the Page fields per the DEPRECATED
 // community.post lexicon, all but the embed, which MaterializePost adds. Reached only for a post already materialized under
 // that collection, which keeps being updated where it lies.
-func (m *Materializer) buildPostRecord(ctx context.Context, page *ap.Object, communityDID, authorDID, _ string) map[string]any {
+func (m *Materializer) buildPostRecord(ctx context.Context, page *ap.Object, communityDID, authorDID string) (map[string]any, error) {
 	record := map[string]any{
 		"$type":     CollectionPost,
 		"community": communityDID,
@@ -374,17 +373,12 @@ func (m *Materializer) buildPostRecord(ctx context.Context, page *ap.Object, com
 	}
 	// The deprecated community.post lexicon keeps the 10000-grapheme /
 	// 100000-byte body limit postv2 has outgrown.
-	m.fillPostContent(page, m.originPlatform(ctx, page), record, 10000, 100000)
-	return record
-}
-
-// fillPostContent adds the text fields both post eras share — title, body
-// and facets, langs, self-labels — with every inline image a link. The body
-// is truncated to the era's lexicon limits. platform is the Page's
-// originPlatform, which selects the markdown dialect. The embed is added by
-// MaterializePost, which can fail on it.
-func (m *Materializer) fillPostContent(page *ap.Object, platform string, record map[string]any, maximumContentGraphemes, maximumContentBytes int) {
-	m.placeInlineImages(record, m.postContent(page, platform, record, maximumContentGraphemes, maximumContentBytes), nil)
+	text, err := m.postContent(page, m.originPlatform(ctx, page), record, 10000, 100000)
+	if err != nil {
+		return nil, err
+	}
+	m.placeInlineImages(record, text, nil)
+	return record, nil
 }
 
 // postText is a post body's rich text before its inline images are placed:
@@ -398,9 +392,9 @@ type postText struct {
 	dropped    int
 }
 
-// postContent is fillPostContent without the facets, which it returns as
-// text for placeInlineImages.
-func (m *Materializer) postContent(page *ap.Object, platform string, record map[string]any, maximumContentGraphemes, maximumContentBytes int) postText {
+// postContent sets the shared post fields and returns facets for placeInlineImages.
+// A rejected body must never replace a stored one with an empty edit.
+func (m *Materializer) postContent(page *ap.Object, platform string, record map[string]any, maximumContentGraphemes, maximumContentBytes int) (postText, error) {
 	var text postText
 	if page.Name != "" {
 		record["title"] = truncateText(page.Name, 300, 3000)
@@ -410,6 +404,9 @@ func (m *Materializer) postContent(page *ap.Object, platform string, record map[
 		// are stripped; a post is still valid without content (title/embed
 		// carry it), so the field is simply omitted.
 		converted := convertRichText(content, platform, maximumContentGraphemes, maximumContentBytes)
+		if converted.limitExceeded {
+			return postText{}, skipMarkdownLimit(page.ID)
+		}
 		if converted.text != "" {
 			record["content"] = converted.text
 			text = postText{objectID: page.ID, facets: converted.facets,
@@ -424,7 +421,7 @@ func (m *Materializer) postContent(page *ap.Object, platform string, record map[
 	if page.Sensitive != nil && *page.Sensitive {
 		record["labels"] = selfLabels("nsfw")
 	}
-	return text
+	return text, nil
 }
 
 // placeInlineImages sets the record's facets from text, each placement in

@@ -335,6 +335,7 @@ func TestDirectPostTextBoundsAreRefusalsNotCuts(t *testing.T) {
 		{name: "title over 3000 bytes", title: strings.Repeat(familyEmoji, 121), markdown: "hi", wantKey: "content_too_long"},
 		{name: "content over the post bound", title: "t", markdown: strings.Repeat("a", 50001), wantKey: "content_too_long"},
 		{name: "more spoilers than the facet cap", title: "t", markdown: spoilers(201), wantKey: "too_many_spoilers"},
+		{name: "excessive list nesting", title: "t", markdown: strings.Repeat("- ", 33) + "item", wantKey: "malformed_body"},
 		{name: "no published time", title: "t", markdown: "hi",
 			edit: func(p map[string]any) { delete(p, "published") }, wantKey: "malformed_body"},
 	}
@@ -347,11 +348,15 @@ func TestDirectPostTextBoundsAreRefusalsNotCuts(t *testing.T) {
 			if row.edit != nil {
 				row.edit(create["object"].(map[string]any))
 			}
+			require.Empty(t, directBodyRefusal([]byte(mustJSON(t, create)), directKindPost))
 			before := directRefusals(t, row.wantKey)
 
 			h.deliverToUserInbox(bob, create)
 			h.drain()
 
+			event := queuedEventOf(t, h, directBobPageCreateID)
+			assert.Equal(t, 1, event.Attempts)
+			assert.NotNil(t, event.ProcessedAt)
 			assert.Equal(t, int64(1), directRefusals(t, row.wantKey)-before, "one %s refusal", row.wantKey)
 			assert.Empty(t, postRecordsOf(t, h, bridgedDIDOf(t, h.db, groupFollowBobID)), "no post is written")
 			assert.Empty(t, storedInboundOf(t, h.db, directBobPageCreateID), "nothing is stored")

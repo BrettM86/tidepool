@@ -133,6 +133,10 @@ func IsSkip(err error) bool { return stderrors.Is(err, ErrSkipped) }
 
 func skip(apID, reason string) error { return &SkipError{APID: apID, Reason: reason} }
 
+func skipMarkdownLimit(apID string) error {
+	return &SkipError{APID: apID, Reason: "markdown exceeds the block parser limits", Cause: ErrMarkdownLimit}
+}
+
 // ErrActorOptedOut is the Cause of a skip because the actor withholds
 // bridging consent (#nobridge/#nobot), so a caller can tell an opt-out from
 // the other skips.

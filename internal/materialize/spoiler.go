@@ -32,9 +32,19 @@ import (
 // the degradation (inner closes first) keeps every range well-formed.
 const spoilerParserPriority = 750 // between FencedCodeBlock (700) and Blockquote (800)
 
-const maxBlockDepth = 64
+// Each nested list costs two levels (list and item). Goldmark also keeps
+// a lineStat for every open block on every line, including blank lines.
+// Bound those visits separately: 256K container entries occupy 6 MiB on
+// 64-bit hosts, before slice growth and the leaf blocks' own entries.
+const (
+	maxBlockDepth  = 64
+	maxBlockVisits = 256 << 10
+)
 
-var blockDepthExceeded = parser.NewContextKey()
+var (
+	blockVisitsKey     = parser.NewContextKey()
+	blockLimitExceeded = parser.NewContextKey()
+)
 
 // spoilerOpenRe matches an opening fence, capturing the colon run and the
 // optional title. `\b` after the container name keeps ":::spoilered" from
@@ -57,24 +67,6 @@ func (n *spoilerNode) Dump(source []byte, level int) {
 	ast.DumpHelper(n, source, level, map[string]string{"Reason": n.Reason}, nil)
 }
 
-// Goldmark retains line state for every open ancestor before rendering.
-// Count the actual parent chain: OpenedBlocks can still include siblings
-// being closed. Stop at EOF on overflow so later lines cost nothing and
-// unmatched fences cannot turn hidden content into ordinary text.
-func exceedsBlockDepth(parent ast.Node, reader text.Reader, pc parser.Context) bool {
-	for depth := 0; parent.Parent() != nil; parent = parent.Parent() {
-		depth++
-		if depth == maxBlockDepth {
-			pc.Set(blockDepthExceeded, true)
-			line, _ := reader.Position()
-			end := len(reader.Source())
-			reader.SetPosition(line, text.NewSegment(end, end))
-			return true
-		}
-	}
-	return false
-}
-
 // spoilerBlockParser parses the container as a child-bearing block, so its
 // contents keep their normal markdown structure (images, emphasis, lists).
 type spoilerBlockParser struct{}
@@ -88,7 +80,7 @@ func (spoilerBlockParser) Open(parent ast.Node, reader text.Reader, pc parser.Co
 		return nil, parser.NoChildren
 	}
 	m := spoilerOpenRe.FindSubmatch(util.TrimRightSpace(line[pos:]))
-	if m == nil || exceedsBlockDepth(parent, reader, pc) {
+	if m == nil {
 		return nil, parser.NoChildren
 	}
 	// The fence line is metadata, not content: consume it whole so the title
@@ -278,9 +270,6 @@ func (p redditSpoilerBlockquoteParser) Open(parent ast.Node, reader text.Reader,
 	if pos := pc.BlockOffset(); pos >= 0 && redditSpoilerLineRe.Match(line[pos:]) {
 		return nil, parser.NoChildren
 	}
-	if exceedsBlockDepth(parent, reader, pc) {
-		return nil, parser.NoChildren
-	}
 	return p.BlockParser.Open(parent, reader, pc)
 }
 
@@ -294,14 +283,58 @@ func (p redditSpoilerBlockquoteParser) Continue(node ast.Node, reader text.Reade
 	return p.BlockParser.Continue(node, reader, pc)
 }
 
-// richTextBlockParsers is goldmark's default block parser list with the
-// blockquote parser wrapped, plus the `::: spoiler` container.
+type boundedContainer struct{ parser.BlockParser }
+
+func (p boundedContainer) Open(parent ast.Node, reader text.Reader, pc parser.Context) (ast.Node, parser.State) {
+	// A trigger such as a digit need not actually open a list.
+	node, state := p.BlockParser.Open(parent, reader, pc)
+	if node == nil {
+		return nil, state
+	}
+	// OpenedBlocks can still include siblings that are being closed.
+	for depth := 1; parent.Parent() != nil; parent = parent.Parent() {
+		if depth == maxBlockDepth {
+			abortBlockParse(reader, pc)
+			return nil, parser.NoChildren
+		}
+		depth++
+	}
+	return node, state
+}
+
+func (p boundedContainer) Continue(node ast.Node, reader text.Reader, pc parser.Context) parser.State {
+	visits, _ := pc.Get(blockVisitsKey).(*int)
+	if visits == nil {
+		visits = new(int)
+		pc.Set(blockVisitsKey, visits)
+	}
+	*visits++
+	if *visits > maxBlockVisits {
+		abortBlockParse(reader, pc)
+		return parser.Close
+	}
+	return p.BlockParser.Continue(node, reader, pc)
+}
+
+// Let Goldmark close pending blocks normally, then discard the partial tree.
+func abortBlockParse(reader text.Reader, pc parser.Context) {
+	pc.Set(blockLimitExceeded, true)
+	line, _ := reader.Position()
+	end := len(reader.Source())
+	reader.SetPosition(line, text.NewSegment(end, end))
+}
+
 func richTextBlockParsers() []util.PrioritizedValue {
 	parsers := parser.DefaultBlockParsers()
 	for i, p := range parsers {
-		if p.Value == parser.NewBlockquoteParser() {
-			parsers[i].Value = redditSpoilerBlockquoteParser{parser.NewBlockquoteParser()}
+		switch p.Value {
+		case parser.NewBlockquoteParser():
+			parsers[i].Value = boundedContainer{redditSpoilerBlockquoteParser{parser.NewBlockquoteParser()}}
+		case parser.NewListParser():
+			parsers[i].Value = boundedContainer{parser.NewListParser()}
+		case parser.NewListItemParser():
+			parsers[i].Value = boundedContainer{parser.NewListItemParser()}
 		}
 	}
-	return append(parsers, util.Prioritized(spoilerBlockParser{}, spoilerParserPriority))
+	return append(parsers, util.Prioritized(boundedContainer{spoilerBlockParser{}}, spoilerParserPriority))
 }

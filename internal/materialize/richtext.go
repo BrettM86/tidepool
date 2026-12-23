@@ -236,14 +236,14 @@ type imagePlacement struct {
 // still carrying its image link, so resolving with no gallery changes
 // nothing. placements are in body order and only those whose link facet
 // survived intact. dropped counts the facets lost to the spoiler cut and the
-// facet cap.
+// facet cap. A parser limit rejects the whole body before rendering.
 type richTextConversion struct {
-	tooDeep    bool
-	text       string
-	uncut      string
-	facets     []any
-	placements []imagePlacement
-	dropped    int
+	limitExceeded bool
+	text          string
+	uncut         string
+	facets        []any
+	placements    []imagePlacement
+	dropped       int
 }
 
 // convertRichText converts a markdown body into the content, facets and image
@@ -280,9 +280,9 @@ func convertRichText(md, platform string, maxGraphemes, maxBytes int) richTextCo
 	source := []byte(md)
 	pc := parser.NewContext()
 	root := markdown.Parser().Parse(text.NewReader(source), parser.WithContext(pc))
-	if pc.Get(blockDepthExceeded) != nil {
+	if pc.Get(blockLimitExceeded) != nil {
 		// Never expose a rejected spoiler through the raw-text fallback.
-		return richTextConversion{tooDeep: true}
+		return richTextConversion{limitExceeded: true}
 	}
 	plain, spans, placements := renderRichText(root, source)
 	if strings.TrimSpace(plain) == "" {

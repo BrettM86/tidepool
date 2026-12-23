@@ -1109,4 +1109,51 @@ func TestStripActiveHTML(t *testing.T) {
 	// Case-insensitive.
 	assert.Equal(t, "a b",
 		stripActiveHTML("a <SCRIPT>x</SCRIPT>b"))
+	// Lowercasing shrinks İ and expands Ⱥ. Slices must use original offsets.
+	assert.Equal(t, "İstanbul 🌊",
+		stripActiveHTML("İstanbul <ScRiPt src='x'>İ</sCrIpT>🌊"))
+	assert.Equal(t, "ȺȺȺȺ", stripActiveHTML("ȺȺȺȺ<script>x</script>"))
+	assert.Equal(t, "b", stripActiveHTML("<script>x</script>b"))
+	// Dropping an unterminated tail must preserve earlier removals in the same pass.
+	assert.Equal(t, "ab", stripActiveHTML("a<script>x</script>b<script>y"))
+	assert.Equal(t, "a<scripting>bc",
+		stripActiveHTML("a<script>x</script><script>y</script><scripting>b<script>z</script>c"))
+	assert.Equal(t, "ab",
+		stripActiveHTML("a<iframe>x</iframe><object>y</object><embed>z</embed>b<style"))
+}
+
+func TestStripActiveHTMLAllocations(t *testing.T) {
+	// Mixed case makes repeated whole-input lowercasing observable even for false matches.
+	input := strings.Repeat("<ScRipting><ScRiPt>x</script>", 1024)
+	var got string
+	allocs := testing.AllocsPerRun(5, func() {
+		got = stripActiveHTML(input)
+	})
+	assert.Equal(t, strings.Repeat("<ScRipting>", 1024), got)
+	assert.LessOrEqual(t, allocs, 5.0, "allocations must not scale with the number of matches")
+}
+
+func BenchmarkStripActiveHTML(b *testing.B) {
+	for _, size := range []struct {
+		name string
+		n    int
+	}{
+		{"64KiB", 64 << 10},
+		{"1MiB", 1 << 20},
+		{"5MiB", 5 << 20},
+	} {
+		for _, tc := range []struct{ name, chunk string }{
+			{"blocks", "text<ScRiPt>x</script>"},
+			{"prefixes", "text<scripting>"},
+		} {
+			b.Run(tc.name+"/"+size.name, func(b *testing.B) {
+				input := strings.Repeat(tc.chunk, size.n/len(tc.chunk))
+				b.SetBytes(int64(len(input)))
+				b.ReportAllocs()
+				for b.Loop() {
+					stripActiveHTML(input)
+				}
+			})
+		}
+	}
 }

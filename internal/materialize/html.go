@@ -55,30 +55,58 @@ func stripActiveHTML(s string) string {
 func stripElementBlocks(s, tag string) string {
 	open := "<" + tag
 	closeTag := "</" + tag + ">"
-	searchFrom := 0
-	for {
-		lower := strings.ToLower(s)
-		rel := strings.Index(lower[searchFrom:], open)
-		if rel < 0 {
-			return s
+	var out strings.Builder
+	keepFrom := 0
+	// Search only the unvisited suffix. Compare fixed-size tag names in
+	// place: lowercasing the whole input can change UTF-8 byte offsets.
+	for pos := 0; pos < len(s); {
+		i := indexTagFold(s, open, pos)
+		if i < 0 {
+			break
 		}
-		i := searchFrom + rel
 		after := i + len(open)
 		// Require a tag-name boundary; otherwise it's a false match
 		// (`<scripting>`) — resume the search past it.
 		if after < len(s) {
-			if c := lower[after]; c != ' ' && c != '>' && c != '/' && c != '\t' && c != '\n' {
-				searchFrom = after
+			if c := s[after]; c != ' ' && c != '>' && c != '/' && c != '\t' && c != '\n' {
+				pos = after
 				continue
 			}
 		}
-		j := strings.Index(lower[after:], closeTag)
+		j := indexTagFold(s, closeTag, after)
 		if j < 0 {
-			return s[:i] // unterminated block: drop to end
+			s = s[:i] // unterminated block: drop to end
+			break
 		}
-		s = s[:i] + s[after+j+len(closeTag):]
-		searchFrom = i
+		next := j + len(closeTag)
+		if keepFrom == 0 {
+			out.Grow(len(s) - (next - i))
+		}
+		out.WriteString(s[keepFrom:i])
+		keepFrom = next
+		pos = keepFrom
 	}
+	if keepFrom == 0 {
+		return s
+	}
+	out.WriteString(s[keepFrom:])
+	return out.String()
+}
+
+// indexTagFold searches for a literal starting with '<' from byte pos.
+func indexTagFold(s, literal string, pos int) int {
+	for pos <= len(s)-len(literal) {
+		offset := strings.IndexByte(s[pos:], '<')
+		if offset < 0 {
+			break
+		}
+		pos += offset
+		if pos+len(literal) <= len(s) && strings.EqualFold(s[pos:pos+len(literal)], literal) {
+			return pos
+		}
+		pos++
+	}
+	return -1
 }
 
 // htmlToMarkdown converts rendered HTML to markdown. Conversion failures

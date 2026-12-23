@@ -104,6 +104,10 @@ services:
     container_name: tidepool-prod
     logging: *journald-logging
     restart: unless-stopped
+    # Docker's default is 10s, less than the 15s shutdown drain (shutdownTimeout
+    # in cmd/tidepool/main.go). A kill during the drain counts as a crash, and
+    # an inbox event on its last attempt is then poisoned.
+    stop_grace_period: 30s
     ports:
       - "127.0.0.1:8091:80" # host-local ops access (admin API without a round trip through Caddy)
       # Authoritative DNS for the bridged handle zone. Bound to the host's public

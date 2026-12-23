@@ -735,11 +735,17 @@ type InboxEvents interface {
 	// unprocessed, unpoisoned event shares its ordering key. An empty queue
 	// returns an error satisfying errors.IsNotFound.
 	//
-	// The returned event's ClaimedUntil is the fencing/claim token for this
+	// An event whose claim lapsed unsettled with maxAttempts (must be
+	// positive) already counted is poisoned instead of claimed, once a short
+	// grace has passed for its worker to finish writing an outcome. It is
+	// returned with FailedAt set, no ClaimedUntil and its attempts unchanged;
+	// the caller must not process it.
+	//
+	// A claimed event's ClaimedUntil is the fencing/claim token for this
 	// claim: MarkProcessed/Release/ReleaseParked/MarkPoisoned require it so a
 	// worker whose lease expired and was re-claimed by another cannot overwrite
 	// the newer attempt's outcome.
-	ClaimNext(ctx context.Context, lease time.Duration) (*InboxEvent, error)
+	ClaimNext(ctx context.Context, lease time.Duration, maxAttempts int) (*InboxEvent, error)
 
 	// MarkProcessed stamps the event as successfully processed and clears any
 	// recorded error. claimToken must equal the ClaimedUntil returned by the

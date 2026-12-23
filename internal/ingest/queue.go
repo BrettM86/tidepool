@@ -3,8 +3,10 @@ package ingest
 import (
 	"context"
 	stderrors "errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -52,6 +54,11 @@ const (
 // then deferred when the deferrer takes it, else poisoned. A host-gone event
 // the deferrer refuses is retried like any other failure; one whose deferral
 // the deferrer fails to write is retried with backoff, even at the cap.
+// A panic is recovered and retried like any other failure, but poisoned at
+// the cap, never deferred.
+// All of this holds only if the outcome write lands. It is tried once; when it
+// fails the claim lapses, and the event is redelivered below the cap but
+// poisoned as abandoned at it, whatever the outcome was.
 type Processor interface {
 	Process(ctx context.Context, event *store.InboxEvent) error
 }
@@ -65,14 +72,15 @@ type QueueOptions struct {
 	// older pending sibling.
 	Workers int
 	// MaxAttempts defers or poisons an event after this many failed claims
-	// (default 3).
+	// (default 3). Claims whose worker died count too; an event whose last
+	// one did is poisoned by ClaimNext.
 	MaxAttempts int
 	// RetryBaseDelay is the first backoff step, doubling per attempt up to
 	// an hour (default 30s).
 	RetryBaseDelay time.Duration
 	// Lease is how long a claim lasts before a crashed worker's event
-	// becomes claimable again; it also bounds one event's processing time
-	// (default 2m).
+	// becomes claimable again (or, at MaxAttempts, is poisoned after a short
+	// grace); it also bounds one event's processing time (default 2m).
 	Lease time.Duration
 	// ParkDelay is how long a throttled event waits before its next claim
 	// (default 2m). Jitter of up to a quarter of it goes on top.
@@ -223,11 +231,11 @@ func (q *Queue) workerLoop(ctx context.Context) {
 }
 
 // processNext claims and processes one event, reporting whether anything
-// was claimed (false = queue idle). Every outcome is recorded on the row;
-// bookkeeping failures are logged, never fatal — the lease expiry
-// re-delivers the event.
+// was claimed or poisoned at claim (false = queue idle). Every outcome is
+// recorded on the row; bookkeeping failures are logged, never fatal — the
+// lease expiry re-delivers the event, or poisons it at the attempt cap.
 func (q *Queue) processNext(ctx context.Context) bool {
-	event, err := q.events.ClaimNext(ctx, q.lease)
+	event, err := q.events.ClaimNext(ctx, q.lease, q.maxAttempts)
 	if err != nil {
 		if !errors.IsNotFound(err) && ctx.Err() == nil {
 			q.logger.Error("claim next inbox event", "error", err)
@@ -241,6 +249,14 @@ func (q *Queue) processNext(ctx context.Context) bool {
 	// nudge, so this self-terminates.
 	q.Nudge()
 
+	if event.FailedAt != nil {
+		// ClaimNext poisoned it: its last claim lapsed at the attempt cap.
+		q.logger.Error("inbox event poisoned (abandoned at the attempt cap)",
+			"activity_id", event.ActivityID, "type", event.Type,
+			"attempts", event.Attempts)
+		return true
+	}
+
 	// The lease ClaimNext stamped is this attempt's fencing token; the
 	// outcome writes below present it so a stale worker cannot clobber a
 	// re-claim.
@@ -250,20 +266,8 @@ func (q *Queue) processNext(ctx context.Context) bool {
 	// or a second worker could process the same event concurrently. Its
 	// fetches take InboundFetch turns from the host gate.
 	procCtx, cancel := context.WithTimeout(hostgate.WithClass(ctx, hostgate.InboundFetch), q.lease)
-	err = q.processor.Process(procCtx, event)
+	err = q.process(procCtx, event)
 	cancel()
-
-	// Shutdown is not a processing failure. If the parent context was
-	// cancelled, a non-nil err is (almost certainly) cancellation, not a
-	// real fault: do not classify it — leave the row untouched so the lease
-	// lapses and the event is redelivered intact, rather than burning the
-	// attempt into a retry/poison. A successful Process (err == nil) still
-	// falls through so its outcome is durably acked below.
-	if err != nil && ctx.Err() != nil {
-		q.logger.Info("shutdown interrupted inbox event processing; leaving for redelivery",
-			"activity_id", event.ActivityID, "type", event.Type)
-		return true
-	}
 
 	// Record the outcome on a context detached from the worker's, so an
 	// event that just completed is durably acked even though shutdown has
@@ -271,6 +275,23 @@ func (q *Queue) processNext(ctx context.Context) bool {
 	// a stuck DB cannot hang shutdown forever and a slow step before a write
 	// cannot spend that write's time.
 	detached := context.WithoutCancel(ctx)
+
+	// Shutdown is not a processing failure. If the parent context was
+	// cancelled, a non-nil err is (almost certainly) cancellation, not a
+	// real fault: do not classify it — leave the row untouched so the lease
+	// lapses and the event is redelivered intact, rather than burning the
+	// attempt into a retry/poison. At the cap ClaimNext would take the lapsed
+	// claim for a crash and poison it, so there the attempt is handed back. A
+	// panic is a real fault, and a successful Process (err == nil) is durably
+	// acked; both fall through.
+	if err != nil && ctx.Err() != nil && !isPanic(err) {
+		q.logger.Info("shutdown interrupted inbox event processing; leaving for redelivery",
+			"activity_id", event.ActivityID, "type", event.Type)
+		if event.Attempts >= q.maxAttempts {
+			q.handBackInterrupted(detached, event, token)
+		}
+		return true
+	}
 
 	var retryAt *hostgate.RetryAtError
 	switch {
@@ -292,7 +313,8 @@ func (q *Queue) processNext(ctx context.Context) bool {
 		// Throttling says nothing about the event, so it waits without
 		// spending an attempt. This case sits above the attempt cap so a
 		// throttled event that used its attempts on real failures is not
-		// poisoned for being throttled. Coves's 429s park at least as long
+		// poisoned for being throttled, unless the park write fails at the
+		// cap (see Processor). Coves's 429s park at least as long
 		// as Coves asked, up to maxCovesRetryAfterPark.
 		delay := q.parkWait()
 		var reportsLimited *covesreports.RateLimitedError
@@ -316,13 +338,63 @@ func (q *Queue) processNext(ctx context.Context) bool {
 	return true
 }
 
+// panicError is a recovered processor panic. It carries only the Go type of
+// the panic value and does not unwrap: the value may quote the event's
+// payload, which must not reach the stored error or the log.
+type panicError struct {
+	valueType string
+}
+
+func (e *panicError) Error() string {
+	return "ingest: processor panicked with a value of type " + e.valueType
+}
+
+func isPanic(err error) bool {
+	var panicked *panicError
+	return stderrors.As(err, &panicked)
+}
+
+// process runs the processor, turning a panic into a *panicError so one bad
+// event cannot take the process down.
+func (q *Queue) process(ctx context.Context, event *store.InboxEvent) (err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			// Log the value's type only: the value may quote the payload.
+			valueType := fmt.Sprintf("%T", value)
+			q.logger.Error("inbox event processor panicked",
+				"activity_id", event.ActivityID, "type", event.Type,
+				"panic_type", valueType, "stack", string(debug.Stack()))
+			err = &panicError{valueType: valueType}
+		}
+	}()
+	return q.processor.Process(ctx, event)
+}
+
+// handBackInterrupted releases an event shutdown interrupted, due now and
+// with its attempt handed back, keeping the error an earlier attempt stored.
+func (q *Queue) handBackInterrupted(detached context.Context, event *store.InboxEvent, token time.Time) {
+	message := event.Error
+	if message == "" {
+		message = "processing interrupted by shutdown"
+	}
+	ctx, cancel := bookkeeping(detached)
+	defer cancel()
+	applied, err := q.events.ReleaseParked(ctx, event.ActivityID, message, q.now(), token)
+	if err != nil {
+		q.logger.Error("park inbox event", "activity_id", event.ActivityID, "error", err)
+	} else if !applied {
+		q.logger.Warn("stale claim; park discarded", "activity_id", event.ActivityID)
+	}
+}
+
 // handleHeld records an attempt a host gate hold refused: the hold says when
 // the host may be asked again, not that the event is bad. Announced content
 // the deferrer takes leaves the queue, due when the hold ends, so the
 // community's later events go on; anything else (a vote, delete or undo, or
 // content the deferrer refuses, cannot write, or there is no deferrer for) is
-// parked until the hold ends with its attempt handed back, and so is never
-// poisoned for the hold.
+// parked until the hold ends with its attempt handed back, and so is not
+// poisoned for the hold, unless the park write fails at the cap (see
+// Processor).
 //
 // An Announce of a bare IRI is the exception: its type is unknown until the
 // fetch the hold refused, and the deferred retry drops whatever turns out not
@@ -368,10 +440,12 @@ func announcesBareIRI(event *store.InboxEvent) bool {
 // this attempt, and a fetch of the event's content its live host does not
 // serve is a skip. Otherwise the event is retried with backoff until the
 // attempt cap, where it is deferred when the deferrer takes it, else
-// poisoned. A refused host-gone deferral falls through to the cases below:
-// retry, or poison at the cap. A deferral the deferrer accepted but could
-// not write is retried with backoff even at the cap, so deferrable content
-// is not poisoned for a failed write.
+// poisoned. A panic is never deferred: it is a fault in our code, not at the
+// origin, so it is poisoned at the cap. A refused host-gone deferral falls
+// through to the cases below: retry, or poison at the cap. A deferral the
+// deferrer accepted but could not write is retried with backoff even at the
+// cap, so deferrable content is not poisoned for that failed write; if the
+// Release fails too, a claim at the cap is poisoned as abandoned.
 func (q *Queue) handleFailure(detached context.Context, event *store.InboxEvent, token time.Time, err error) {
 	deferralTried, deferralWriteFailed := false, false
 	if q.deferrer != nil {
@@ -395,7 +469,7 @@ func (q *Queue) handleFailure(detached context.Context, event *store.InboxEvent,
 		}
 	}
 	if event.Attempts >= q.maxAttempts {
-		if !deferralTried {
+		if !deferralTried && !isPanic(err) {
 			deferred, writeErr := q.deferEvent(detached, event, err)
 			if deferred {
 				q.finish(detached, event, token)

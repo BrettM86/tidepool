@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	stderrors "errors"
@@ -59,20 +60,20 @@ func TestQueueOrderingPerKey(t *testing.T) {
 	qh.enqueue(t, "b-1", "community-b")
 
 	// First claim: the oldest event overall.
-	first, err := qh.events.ClaimNext(ctx, time.Minute)
+	first, err := qh.events.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	assert.Equal(t, "a-1", first.ActivityID)
 	assert.Equal(t, 1, first.Attempts)
 
 	// While a-1 is in flight, a-2 (same key) is invisible; b-1 (other key)
 	// is claimable.
-	second, err := qh.events.ClaimNext(ctx, time.Minute)
+	second, err := qh.events.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	assert.Equal(t, "b-1", second.ActivityID,
 		"a community's next event must wait for the in-flight one; other communities proceed")
 
 	// Queue is now drained from a claimer's perspective.
-	_, err = qh.events.ClaimNext(ctx, time.Minute)
+	_, err = qh.events.ClaimNext(ctx, time.Minute, 3)
 	assert.True(t, errors.IsNotFound(err))
 
 	// Completing a-1 releases a-2. The claim holder presents its fencing
@@ -81,7 +82,7 @@ func TestQueueOrderingPerKey(t *testing.T) {
 	applied, err := qh.events.MarkProcessed(ctx, "a-1", *first.ClaimedUntil)
 	require.NoError(t, err)
 	require.True(t, applied)
-	third, err := qh.events.ClaimNext(ctx, time.Minute)
+	third, err := qh.events.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	assert.Equal(t, "a-2", third.ActivityID)
 }
@@ -93,7 +94,7 @@ func TestQueueRetryBackoff(t *testing.T) {
 	ctx := context.Background()
 	qh.enqueue(t, "retry-1", "community-a")
 
-	event, err := qh.events.ClaimNext(ctx, time.Minute)
+	event, err := qh.events.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	require.Equal(t, 1, event.Attempts)
 	require.NotNil(t, event.ClaimedUntil)
@@ -104,19 +105,19 @@ func TestQueueRetryBackoff(t *testing.T) {
 	applied, err := qh.events.Release(ctx, "retry-1", "remote 503", time.Now().Add(backoff), *event.ClaimedUntil)
 	require.NoError(t, err)
 	require.True(t, applied)
-	_, err = qh.events.ClaimNext(ctx, time.Minute)
+	_, err = qh.events.ClaimNext(ctx, time.Minute, 3)
 	assert.True(t, errors.IsNotFound(err), "backed-off events must not be claimable")
 
 	// ...and it still blocks younger events on the same key (serial order).
 	qh.enqueue(t, "retry-2", "community-a")
-	_, err = qh.events.ClaimNext(ctx, time.Minute)
+	_, err = qh.events.ClaimNext(ctx, time.Minute, 3)
 	assert.True(t, errors.IsNotFound(err),
 		"a backing-off event must keep blocking its ordering key")
 
 	// Once the backoff elapses it is claimable again, attempts accumulate,
 	// and the last failure is recorded.
 	time.Sleep(2 * backoff)
-	event, err = qh.events.ClaimNext(ctx, time.Minute)
+	event, err = qh.events.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	assert.Equal(t, "retry-1", event.ActivityID)
 	assert.Equal(t, 2, event.Attempts)
@@ -132,7 +133,7 @@ func TestQueueFencingToken(t *testing.T) {
 	qh.enqueue(t, "fence-1", "community-a")
 
 	// Worker A claims with a short lease, then its lease expires.
-	claimA, err := qh.events.ClaimNext(ctx, 60*time.Millisecond)
+	claimA, err := qh.events.ClaimNext(ctx, 60*time.Millisecond, 3)
 	require.NoError(t, err)
 	require.NotNil(t, claimA.ClaimedUntil)
 	tokenA := *claimA.ClaimedUntil
@@ -140,7 +141,7 @@ func TestQueueFencingToken(t *testing.T) {
 	time.Sleep(120 * time.Millisecond)
 
 	// Worker B re-claims the same event (a new attempt, a new token).
-	claimB, err := qh.events.ClaimNext(ctx, time.Minute)
+	claimB, err := qh.events.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	require.Equal(t, "fence-1", claimB.ActivityID)
 	require.NotNil(t, claimB.ClaimedUntil)
@@ -190,7 +191,7 @@ func TestQueueMarkProcessedAndPoisonMutuallyExclusive(t *testing.T) {
 	ctx := context.Background()
 	qh.enqueue(t, "excl-1", "community-a")
 
-	claim, err := qh.events.ClaimNext(ctx, time.Minute)
+	claim, err := qh.events.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	require.NotNil(t, claim.ClaimedUntil)
 	token := *claim.ClaimedUntil
@@ -218,7 +219,7 @@ func TestQueuePoison(t *testing.T) {
 	qh.enqueue(t, "poison-1", "community-a")
 	qh.enqueue(t, "poison-2", "community-a")
 
-	event, err := qh.events.ClaimNext(ctx, time.Minute)
+	event, err := qh.events.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	require.Equal(t, "poison-1", event.ActivityID)
 	require.NotNil(t, event.ClaimedUntil)
@@ -233,7 +234,7 @@ func TestQueuePoison(t *testing.T) {
 	assert.Nil(t, stored.ProcessedAt)
 
 	// The poisoned head no longer blocks the key.
-	next, err := qh.events.ClaimNext(ctx, time.Minute)
+	next, err := qh.events.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	assert.Equal(t, "poison-2", next.ActivityID)
 	require.NotNil(t, next.ClaimedUntil)
@@ -241,7 +242,7 @@ func TestQueuePoison(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, applied)
 
-	_, err = qh.events.ClaimNext(ctx, time.Minute)
+	_, err = qh.events.ClaimNext(ctx, time.Minute, 3)
 	assert.True(t, errors.IsNotFound(err), "poisoned events are never re-claimed")
 }
 
@@ -252,13 +253,13 @@ func TestQueueLeaseExpiry(t *testing.T) {
 	ctx := context.Background()
 	qh.enqueue(t, "lease-1", "community-a")
 
-	_, err := qh.events.ClaimNext(ctx, 50*time.Millisecond)
+	_, err := qh.events.ClaimNext(ctx, 50*time.Millisecond, 3)
 	require.NoError(t, err)
-	_, err = qh.events.ClaimNext(ctx, time.Minute)
+	_, err = qh.events.ClaimNext(ctx, time.Minute, 3)
 	require.True(t, errors.IsNotFound(err), "a live lease blocks re-claiming")
 
 	time.Sleep(80 * time.Millisecond)
-	event, err := qh.events.ClaimNext(ctx, time.Minute)
+	event, err := qh.events.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	assert.Equal(t, "lease-1", event.ActivityID)
 	assert.Equal(t, 2, event.Attempts, "the re-delivery counts as a new attempt")
@@ -627,7 +628,7 @@ type parkRecordingEvents struct {
 	nextAttempts []time.Time
 }
 
-func (e *parkRecordingEvents) ClaimNext(context.Context, time.Duration) (*store.InboxEvent, error) {
+func (e *parkRecordingEvents) ClaimNext(context.Context, time.Duration, int) (*store.InboxEvent, error) {
 	token := time.Date(2026, 11, 1, 12, 2, 0, 0, time.UTC)
 	return &store.InboxEvent{
 		ActivityID:   "park-1",
@@ -756,4 +757,201 @@ func TestQueueParkHonoursCovesRetryAfter(t *testing.T) {
 			assert.LessOrEqual(t, delay, test.max)
 		})
 	}
+}
+
+// processorFunc lets a test write its Processor inline.
+type processorFunc func(ctx context.Context, event *store.InboxEvent) error
+
+func (f processorFunc) Process(ctx context.Context, event *store.InboxEvent) error {
+	return f(ctx, event)
+}
+
+// TestQueuePanicIsAFailedAttempt: a processor panic is retried with backoff
+// and poisoned at the cap, even with a deferrer that would accept the event
+// and even when the panic value is an error the queue would classify. The
+// value itself reaches neither the stored error nor the log; the stack does
+// reach the log.
+func TestQueuePanicIsAFailedAttempt(t *testing.T) {
+	const secret = "marker-secret-7f3a"
+	tests := []struct {
+		name  string
+		value any
+	}{
+		{name: "string value", value: "bad token " + secret},
+		{name: "validation error value", value: errors.NewValidationError("object", secret)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			qh := newQueueHarness(t)
+			ctx := context.Background()
+			processor := processorFunc(func(_ context.Context, event *store.InboxEvent) error {
+				if event.ActivityID == "panic-1" {
+					panic(tt.value)
+				}
+				return nil
+			})
+			q := qh.newDeferringQueue(t, processor, &fakeEventDeferrer{results: []deferResult{{deferred: true}}})
+			var logs bytes.Buffer
+			q.logger = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			qh.enqueue(t, "panic-1", "community-a")
+			qh.enqueue(t, "behind-1", "community-a")
+
+			wantNext := []time.Time{
+				time.Date(2026, 11, 13, 9, 0, 30, 0, time.UTC),
+				time.Date(2026, 11, 13, 9, 1, 0, 0, time.UTC),
+			}
+			for attempt, want := range wantNext {
+				require.True(t, q.processNext(ctx), "attempt %d is claimed", attempt+1)
+				stored := qh.stored(t, "panic-1")
+				require.Nil(t, stored.FailedAt, "attempt %d is retried, not poisoned", attempt+1)
+				require.Nil(t, stored.ProcessedAt, "attempt %d is retried, not finished", attempt+1)
+				assert.Equal(t, attempt+1, stored.Attempts)
+				assert.NotEmpty(t, stored.Error)
+				assert.NotContains(t, stored.Error, secret)
+				assert.Truef(t, want.Equal(stored.NextAttemptAt),
+					"attempt %d retries at %s, got %s", attempt+1, want, stored.NextAttemptAt.UTC())
+				qh.makeDue(t, "panic-1")
+			}
+
+			require.True(t, q.processNext(ctx), "attempt 3 is claimed")
+			stored := qh.stored(t, "panic-1")
+			assert.NotNil(t, stored.FailedAt, "the third panic poisons the event")
+			assert.Nil(t, stored.ProcessedAt, "a panicking event is not deferred")
+			assert.Equal(t, 3, stored.Attempts)
+			assert.NotEmpty(t, stored.Error)
+			assert.NotContains(t, stored.Error, secret)
+
+			require.True(t, q.processNext(ctx), "the event behind is claimed")
+			assert.NotNil(t, qh.stored(t, "behind-1").ProcessedAt, "the event behind is processed")
+
+			assert.NotContains(t, logs.String(), secret)
+			assert.Contains(t, logs.String(), "queue_test.go", "the logged stack names the file that panicked")
+		})
+	}
+}
+
+// TestQueuePoisonsAnEventWhoseWorkersKeepDying: an event claimed up to the
+// cap and never settled is poisoned by the next processNext without being
+// processed again, and the event behind it is processed.
+func TestQueuePoisonsAnEventWhoseWorkersKeepDying(t *testing.T) {
+	qh := newQueueHarness(t)
+	ctx := context.Background()
+	qh.enqueue(t, "crash-1", "community-a")
+	qh.enqueue(t, "behind-1", "community-a")
+
+	for attempt := 1; attempt <= 3; attempt++ {
+		claimed, err := qh.events.ClaimNext(ctx, time.Minute, 3)
+		require.NoError(t, err)
+		require.Equal(t, "crash-1", claimed.ActivityID)
+		require.Equal(t, attempt, claimed.Attempts)
+		// The worker died: its claim lapses, unsettled, past the grace.
+		_, err = qh.database.ExecContext(ctx,
+			`UPDATE inbox_events SET claimed_until = CURRENT_TIMESTAMP - interval '1 minute' WHERE activity_id = $1`,
+			"crash-1")
+		require.NoError(t, err)
+	}
+
+	processor := &claimScriptedProcessor{}
+	q := qh.newDeferringQueue(t, processor, nil)
+	require.True(t, q.processNext(ctx), "poisoning at claim keeps the worker draining")
+	assert.Empty(t, processor.activityIDs, "the poisoned event is not processed")
+	stored := qh.stored(t, "crash-1")
+	assert.NotNil(t, stored.FailedAt, "the event is poisoned")
+	assert.Nil(t, stored.ProcessedAt)
+	assert.Equal(t, 3, stored.Attempts)
+	assert.NotEmpty(t, stored.Error)
+
+	require.True(t, q.processNext(ctx), "the event behind is claimed")
+	assert.Equal(t, []string{"behind-1"}, processor.activityIDs)
+	assert.NotNil(t, qh.stored(t, "behind-1").ProcessedAt)
+}
+
+// TestQueueShutdownAtTheCapHandsBackTheAttempt: shutdown during an event's
+// last attempt settles the claim and gives the attempt back, so the next
+// claim does not find an abandoned event at the cap and poison it.
+func TestQueueShutdownAtTheCapHandsBackTheAttempt(t *testing.T) {
+	qh := newQueueHarness(t)
+	qh.enqueue(t, "shutdown-cap-1", "community-a")
+	_, err := qh.database.ExecContext(context.Background(),
+		`UPDATE inbox_events SET attempts = 2 WHERE activity_id = $1`, "shutdown-cap-1")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	q := qh.newDeferringQueue(t, processorFunc(func(procCtx context.Context, event *store.InboxEvent) error {
+		assert.Equal(t, 3, event.Attempts, "the interrupted attempt is the one at the cap")
+		cancel()
+		<-procCtx.Done()
+		return procCtx.Err()
+	}), nil)
+	require.True(t, q.processNext(ctx))
+
+	stored := qh.stored(t, "shutdown-cap-1")
+	assert.Nil(t, stored.FailedAt, "shutdown must not poison")
+	assert.Nil(t, stored.ProcessedAt, "shutdown must not mark processed")
+	assert.Nil(t, stored.ClaimedUntil, "the lease is cleared")
+	assert.Equal(t, 2, stored.Attempts, "the interrupted attempt is handed back")
+}
+
+// TestQueueRunReturnsOnlyAfterWorkersSettle: main waits for Run before it
+// closes the database, so Run must not return while a worker still has an
+// outcome to write.
+func TestQueueRunReturnsOnlyAfterWorkersSettle(t *testing.T) {
+	qh := newQueueHarness(t)
+	qh.enqueue(t, "run-settle-1", "community-a")
+	_, err := qh.database.ExecContext(context.Background(),
+		`UPDATE inbox_events SET attempts = 2 WHERE activity_id = $1`, "run-settle-1")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	interrupted, unblock := make(chan struct{}), make(chan struct{})
+	q := qh.newDeferringQueue(t, processorFunc(func(procCtx context.Context, _ *store.InboxEvent) error {
+		cancel()
+		<-procCtx.Done()
+		close(interrupted)
+		<-unblock
+		return procCtx.Err()
+	}), nil)
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		q.Run(ctx)
+	}()
+
+	<-interrupted
+	select {
+	case <-returned:
+		t.Error("Run returned while a worker was still processing")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(unblock)
+	<-returned
+
+	stored := qh.stored(t, "run-settle-1")
+	assert.Nil(t, stored.ClaimedUntil, "the claim is settled by the time Run returns")
+	assert.Equal(t, 2, stored.Attempts, "the interrupted attempt is handed back")
+}
+
+// TestQueuePanicDuringShutdownIsAFailure: a panic is recorded as a failed
+// attempt even when shutdown has already cancelled the worker's context.
+func TestQueuePanicDuringShutdownIsAFailure(t *testing.T) {
+	qh := newQueueHarness(t)
+	qh.enqueue(t, "shutdown-panic-1", "community-a")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	q := qh.newDeferringQueue(t, processorFunc(func(context.Context, *store.InboxEvent) error {
+		cancel()
+		panic("nil map write")
+	}), nil)
+	require.True(t, q.processNext(ctx))
+
+	stored := qh.stored(t, "shutdown-panic-1")
+	assert.NotEmpty(t, stored.Error, "the panic is recorded")
+	assert.Nil(t, stored.FailedAt, "the first failed attempt is retried")
+	assert.Nil(t, stored.ClaimedUntil, "the lease is cleared")
+	assert.Equal(t, 1, stored.Attempts, "the attempt is spent")
+	assert.Truef(t, time.Date(2026, 11, 13, 9, 0, 30, 0, time.UTC).Equal(stored.NextAttemptAt),
+		"the event is retried 30s later, got %s", stored.NextAttemptAt.UTC())
 }

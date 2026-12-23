@@ -54,9 +54,22 @@ const eventColumns = `id, activity_id, type, COALESCE(payload, ''::bytea), actor
 	ordering_key, attempts, next_attempt_at, claimed_until, failed_at,
 	received_at, processed_at, COALESCE(error, ''), coves_inbox`
 
-func (r *postgresInboxEvents) ClaimNext(ctx context.Context, lease time.Duration) (*InboxEvent, error) {
+// abandonedClaimGrace is how long past its lease a claim at the attempt cap is
+// left alone before ClaimNext poisons it. A worker that used its whole lease is
+// still writing its outcome, and a park or deferral must win over the poison.
+// It covers the ingest queue's three bounded steps after a lease: the origin
+// probe, the deferral and the outcome write, 10s each.
+const abandonedClaimGrace = 30 * time.Second
+
+// abandonedClaimMessage is the error stored on an event ClaimNext poisons.
+const abandonedClaimMessage = "attempt cap reached: the last claim lapsed without an outcome"
+
+func (r *postgresInboxEvents) ClaimNext(ctx context.Context, lease time.Duration, maxAttempts int) (*InboxEvent, error) {
 	if lease <= 0 {
 		return nil, errors.NewValidationError("lease", "must be positive")
+	}
+	if maxAttempts <= 0 {
+		return nil, errors.NewValidationError("max_attempts", "must be positive")
 	}
 
 	// The candidate is the oldest processable event: unprocessed, not
@@ -94,10 +107,24 @@ func (r *postgresInboxEvents) ClaimNext(ctx context.Context, lease time.Duration
 	// semantics). FOR UPDATE SKIP LOCKED lets concurrent workers
 	// race without serializing on row locks; the claiming UPDATE stamps the
 	// lease and counts the attempt atomically.
+	//
+	// A candidate at the attempt cap that still has claimed_until set was
+	// abandoned: every settled claim clears it, so the last worker died or its
+	// outcome write failed. The row cannot show which, so an event whose
+	// success, park or retry was not written is poisoned too. Claiming it again could crash workers forever, so
+	// the same UPDATE poisons it instead, without counting an attempt. It
+	// becomes a candidate only abandonedClaimGrace after its lease lapsed. An
+	// event released at the cap has no claimed_until and is claimed as usual.
 	query := `
 		UPDATE inbox_events
-		SET claimed_until = CURRENT_TIMESTAMP + make_interval(secs => $1),
-		    attempts = attempts + 1
+		SET claimed_until = CASE WHEN claimed_until IS NOT NULL AND attempts >= $2::int
+		        THEN NULL ELSE CURRENT_TIMESTAMP + make_interval(secs => $1) END,
+		    attempts = CASE WHEN claimed_until IS NOT NULL AND attempts >= $2::int
+		        THEN attempts ELSE attempts + 1 END,
+		    failed_at = CASE WHEN claimed_until IS NOT NULL AND attempts >= $2::int
+		        THEN CURRENT_TIMESTAMP ELSE failed_at END,
+		    error = CASE WHEN claimed_until IS NOT NULL AND attempts >= $2::int
+		        THEN $4::text ELSE error END
 		WHERE id = (
 			SELECT c.id FROM inbox_events c
 			WHERE c.id = ANY (ARRAY(
@@ -124,13 +151,15 @@ func (r *postgresInboxEvents) ClaimNext(ctx context.Context, lease time.Duration
 			  AND c.processed_at IS NULL
 			  AND c.failed_at IS NULL
 			  AND c.next_attempt_at <= CURRENT_TIMESTAMP
-			  AND (c.claimed_until IS NULL OR c.claimed_until <= CURRENT_TIMESTAMP)
+			  AND (c.claimed_until IS NULL OR c.claimed_until <= CURRENT_TIMESTAMP -
+			       make_interval(secs => CASE WHEN c.attempts >= $2::int THEN $3::float8 ELSE 0 END))
 			ORDER BY c.id
 			LIMIT 1
 			FOR UPDATE OF c SKIP LOCKED)
 		RETURNING ` + eventColumns
 
-	event, err := scanInboxEvent(r.db.QueryRowContext(ctx, query, lease.Seconds()))
+	event, err := scanInboxEvent(r.db.QueryRowContext(ctx, query,
+		lease.Seconds(), maxAttempts, abandonedClaimGrace.Seconds(), abandonedClaimMessage))
 	if err != nil {
 		if stderrors.Is(err, sql.ErrNoRows) {
 			return nil, errors.NewNotFoundError("inbox_event", "next claimable")

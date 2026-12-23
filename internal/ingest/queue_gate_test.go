@@ -161,7 +161,7 @@ func TestQueueDefersContentRefusedByAFetchHold(t *testing.T) {
 				CreatedAt: queueGateNow, NextRetryAt: tc.wantNextRetry,
 			}}, deferredRows(t, h))
 
-			next, err := h.events.ClaimNext(ctx, time.Minute)
+			next, err := h.events.ClaimNext(ctx, time.Minute, 3)
 			require.NoError(t, err, "the next event on the community's line is claimable at once")
 			assert.Equal(t, behindID, next.ActivityID)
 		})
@@ -395,7 +395,7 @@ func TestQueueBareIRIAnnounceUnderAFetchHold(t *testing.T) {
 			if !tc.park {
 				assert.NotNil(t, event.ProcessedAt, "a long hold defers the event")
 				require.Len(t, deferredRows(t, h), 1, "the bare IRI is deferred")
-				next, err := h.events.ClaimNext(ctx, time.Minute)
+				next, err := h.events.ClaimNext(ctx, time.Minute, 3)
 				require.NoError(t, err, "the next event on the community's line is claimable at once")
 				assert.Equal(t, behindID, next.ActivityID)
 				return

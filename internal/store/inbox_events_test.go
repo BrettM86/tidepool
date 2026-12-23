@@ -45,7 +45,7 @@ func TestInboxEvents_MarkProcessed(t *testing.T) {
 
 	// The worker must hold the claim to record an outcome: the fencing token
 	// is the ClaimedUntil ClaimNext stamped.
-	claimed, err := repo.ClaimNext(ctx, time.Minute)
+	claimed, err := repo.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	require.NotNil(t, claimed.ClaimedUntil)
 	token := *claimed.ClaimedUntil
@@ -72,7 +72,7 @@ func TestInboxEvents_MarkFailedThenRecovers(t *testing.T) {
 
 	// Claim so the event is leased (MarkFailed leaves the lease intact, so a
 	// later MarkProcessed by the same worker still holds a valid token).
-	claimed, err := repo.ClaimNext(ctx, time.Minute)
+	claimed, err := repo.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	require.NotNil(t, claimed.ClaimedUntil)
 	token := *claimed.ClaimedUntil
@@ -103,7 +103,7 @@ func TestInboxEvents_MarkFailedOnProcessedEventIsNoOp(t *testing.T) {
 
 	_, err := repo.RecordEvent(ctx, testActivityID, "Create")
 	require.NoError(t, err)
-	claimed, err := repo.ClaimNext(ctx, time.Minute)
+	claimed, err := repo.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	require.NotNil(t, claimed.ClaimedUntil)
 	applied, err := repo.MarkProcessed(ctx, testActivityID, *claimed.ClaimedUntil)
@@ -174,7 +174,7 @@ func TestInboxEvents_DeepBacklogDoesNotBlockOtherKeys(t *testing.T) {
 
 	// Claim the big community's head and put it into backoff — the classic
 	// failing-event pileup.
-	head, err := repo.ClaimNext(ctx, time.Minute)
+	head, err := repo.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	assert.Equal(t, bigKey, head.OrderingKey)
 	applied, err := repo.Release(ctx, head.ActivityID, "transient failure",
@@ -184,12 +184,12 @@ func TestInboxEvents_DeepBacklogDoesNotBlockOtherKeys(t *testing.T) {
 
 	// The 499 younger big-community events are invisible; the other key's
 	// event is the only claimable one.
-	small, err := repo.ClaimNext(ctx, time.Minute)
+	small, err := repo.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	assert.Equal(t, "https://lemmy.world/c/small", small.OrderingKey)
 
 	// Nothing else claimable while big backs off and small is leased.
-	_, err = repo.ClaimNext(ctx, time.Minute)
+	_, err = repo.ClaimNext(ctx, time.Minute, 3)
 	require.Error(t, err)
 	assert.True(t, errors.IsNotFound(err))
 
@@ -198,7 +198,7 @@ func TestInboxEvents_DeepBacklogDoesNotBlockOtherKeys(t *testing.T) {
 		`UPDATE inbox_events SET next_attempt_at = CURRENT_TIMESTAMP WHERE activity_id = $1`,
 		head.ActivityID)
 	require.NoError(t, err)
-	again, err := repo.ClaimNext(ctx, time.Minute)
+	again, err := repo.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	assert.Equal(t, head.ActivityID, again.ActivityID,
 		"the key's head must be re-claimed before any younger sibling")
@@ -214,7 +214,7 @@ func TestInboxEvents_ReleaseParkedHandsBackTheClaimAttempt(t *testing.T) {
 	_, err := repo.RecordEvent(ctx, testActivityID, "Create")
 	require.NoError(t, err)
 
-	first, err := repo.ClaimNext(ctx, time.Minute)
+	first, err := repo.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	require.NotNil(t, first.ClaimedUntil)
 	applied, err := repo.Release(ctx, testActivityID, "remote 503",
@@ -222,7 +222,7 @@ func TestInboxEvents_ReleaseParkedHandsBackTheClaimAttempt(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, applied)
 
-	second, err := repo.ClaimNext(ctx, time.Minute)
+	second, err := repo.ClaimNext(ctx, time.Minute, 3)
 	require.NoError(t, err)
 	require.Equal(t, 2, second.Attempts)
 	require.NotNil(t, second.ClaimedUntil)
@@ -249,7 +249,7 @@ func TestInboxEvents_ReleaseParkedRefusals(t *testing.T) {
 
 	claim := func(t *testing.T, repo InboxEvents) *InboxEvent {
 		t.Helper()
-		claimed, err := repo.ClaimNext(context.Background(), time.Minute)
+		claimed, err := repo.ClaimNext(context.Background(), time.Minute, 3)
 		require.NoError(t, err)
 		require.NotNil(t, claimed.ClaimedUntil)
 		return claimed
@@ -340,4 +340,96 @@ func TestInboxEvents_ReleaseParkedRefusals(t *testing.T) {
 			assert.Equal(t, before, after, "a refused park writes nothing")
 		})
 	}
+}
+
+// TestInboxEvents_ClaimNextAtTheAttemptCap: a claim abandoned at the cap is
+// poisoned once its lease lapsed more than the 30s grace ago, freeing the
+// events behind it. Below the cap, or with its claim settled, the event is
+// claimed; with its lease live or inside the grace it is left alone.
+func TestInboxEvents_ClaimNextAtTheAttemptCap(t *testing.T) {
+	const (
+		headID   = testActivityID + "/head"
+		behindID = testActivityID + "/behind"
+	)
+	type outcome int
+	const (
+		poisoned outcome = iota
+		claimed
+		nothing
+	)
+	tests := []struct {
+		name     string
+		attempts int
+		// claimedUntil is seconds from now; nil is a settled claim.
+		claimedUntil *int
+		want         outcome
+	}{
+		{name: "lapsed beyond the grace at the cap", attempts: 3, claimedUntil: new(-31), want: poisoned},
+		{name: "lapsed beyond the grace above the cap", attempts: 7, claimedUntil: new(-31), want: poisoned},
+		{name: "lapsed beyond the grace one below the cap", attempts: 2, claimedUntil: new(-31), want: claimed},
+		{name: "just lapsed one below the cap", attempts: 2, claimedUntil: new(-1), want: claimed},
+		{name: "unexpired lease at the cap", attempts: 3, claimedUntil: new(60), want: nothing},
+		{name: "lapsed inside the grace at the cap", attempts: 3, claimedUntil: new(-20), want: nothing},
+		{name: "released at the cap", attempts: 3, claimedUntil: nil, want: claimed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			database := testDB(t)
+			repo := NewInboxEvents(database)
+			ctx := context.Background()
+			for _, id := range []string{headID, behindID} {
+				_, err := repo.Enqueue(ctx, InboxEvent{
+					ActivityID: id, Type: "Announce", OrderingKey: "https://lemmy.world/c/x",
+				})
+				require.NoError(t, err)
+			}
+			_, err := database.ExecContext(ctx, `
+				UPDATE inbox_events
+				SET attempts = $2, claimed_until = CURRENT_TIMESTAMP + make_interval(secs => $3)
+				WHERE activity_id = $1`, headID, tt.attempts, tt.claimedUntil)
+			require.NoError(t, err)
+
+			got, err := repo.ClaimNext(ctx, time.Minute, 3)
+
+			if tt.want == nothing {
+				require.Truef(t, errors.IsNotFound(err), "nothing is claimable, got event %+v, error %v", got, err)
+				stored, err := repo.GetEvent(ctx, headID)
+				require.NoError(t, err)
+				assert.Nil(t, stored.FailedAt, "the event is not poisoned")
+				assert.Equal(t, tt.attempts, stored.Attempts)
+				require.NotNil(t, stored.ClaimedUntil)
+				applied, err := repo.MarkProcessed(ctx, headID, *stored.ClaimedUntil)
+				require.NoError(t, err)
+				assert.True(t, applied, "the original claim can still settle the event")
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, headID, got.ActivityID)
+			if tt.want == claimed {
+				assert.Nil(t, got.FailedAt, "a claimed event is not poisoned")
+				assert.NotNil(t, got.ClaimedUntil)
+				assert.Equal(t, tt.attempts+1, got.Attempts)
+				return
+			}
+
+			require.NotNil(t, got.FailedAt, "the returned event is poisoned")
+			assert.Nil(t, got.ClaimedUntil, "a poisoned event carries no claim")
+			assert.Equal(t, tt.attempts, got.Attempts, "poisoning spends no attempt")
+			assert.NotEmpty(t, got.Error)
+			stored, err := repo.GetEvent(ctx, headID)
+			require.NoError(t, err)
+			assert.Equal(t, got, stored, "the returned event is the stored row")
+			next, err := repo.ClaimNext(ctx, time.Minute, 3)
+			require.NoError(t, err)
+			assert.Equal(t, behindID, next.ActivityID, "the event behind is claimable")
+			assert.Equal(t, 1, next.Attempts)
+		})
+	}
+}
+
+func TestInboxEvents_ClaimNextRejectsANonPositiveCap(t *testing.T) {
+	repo := NewInboxEvents(testDB(t))
+	_, err := repo.ClaimNext(context.Background(), time.Minute, 0)
+	assert.True(t, errors.IsValidation(err), "expected validation error, got %v", err)
 }

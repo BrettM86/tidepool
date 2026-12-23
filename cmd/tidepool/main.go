@@ -901,7 +901,15 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	go queue.Run(ctx)
+	// The shutdown drain waits for the workers too: an outcome write lost to
+	// process exit leaves the claim set, and a claim at the attempt cap is
+	// poisoned after the restart.
+	var inboxQueue sync.WaitGroup
+	inboxQueue.Add(1)
+	go func() {
+		defer inboxQueue.Done()
+		queue.Run(ctx)
+	}()
 
 	inbox, err := ingest.NewInbox(ingest.InboxOptions{
 		Verifier:                      ap.NewVerifier(apClient),
@@ -1332,12 +1340,14 @@ func run(logger *slog.Logger) error {
 			if err := server.Shutdown(shutdownCtx); err != nil {
 				return fmt.Errorf("graceful shutdown: %w", err)
 			}
-			// Drain in-flight backfill. ctx is already cancelled, so async runs
+			// Drain the inbox queue and in-flight backfill. ctx is already cancelled, so async runs
 			// are unwinding (they stop pulling remote pages and leave
 			// last_backfill_at unset, which is resumable). Wait bounded so a stuck
 			// run can't hold shutdown open past the deadline.
 			drained := make(chan struct{})
 			go func() {
+				// First: a worker finishing its event can still start a backfill.
+				inboxQueue.Wait()
 				backfill.Wait()
 				deferredRetries.Wait()
 				admin.Wait()
@@ -1348,7 +1358,7 @@ func run(logger *slog.Logger) error {
 			select {
 			case <-drained:
 			case <-shutdownCtx.Done():
-				logger.Warn("backfill/refresh-profile/handle-rename/community-reconcile drain timed out; abandoning in-flight run (re-triggerable on restart)")
+				logger.Warn("inbox-queue/backfill/refresh-profile/handle-rename/community-reconcile drain timed out; abandoning in-flight run (re-triggerable on restart, except an inbox event on its last attempt, which is poisoned)")
 			}
 			// Wait for the consumer's read loop to exit. Its shutdown path flushes
 			// the cursor on a fresh context, so cutting the process short here

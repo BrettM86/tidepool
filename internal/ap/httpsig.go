@@ -59,6 +59,9 @@ const ServiceKeyBits = 2048
 // verification fails. Lemmy tolerates one hour (EXPIRES_AFTER); we match it.
 const maxDateSkew = time.Hour
 
+// maxInboundRSAKeyBits bounds verification work before the sender has authenticated.
+const maxInboundRSAKeyBits = 4096
+
 // GenerateRSAKey generates a new 2048-bit RSA keypair for AP signing.
 func GenerateRSAKey() (*rsa.PrivateKey, error) {
 	key, err := rsa.GenerateKey(rand.Reader, ServiceKeyBits)
@@ -281,9 +284,9 @@ func NewVerifier(resolver KeyResolver) *Verifier {
 // that owns the signing key. body must be the request payload already read
 // by the caller (the inbox buffers it anyway to parse the activity).
 //
-// Validation rules (matching Lemmy's verifier plus the digest rules
-// bridgy-fed applies):
+// Validation rules:
 //   - a Signature header must be present, with keyId, headers, signature;
+//   - the RSA signing key must not exceed maxInboundRSAKeyBits, including on rotation;
 //   - "(request-target)" and "date" must be among the signed headers;
 //   - the Date header must be within maxDateSkew of now (Lemmy: one hour);
 //   - requests with a body must have a Digest header, it must be signed,
@@ -374,6 +377,9 @@ func (v *Verifier) Verify(ctx context.Context, req *http.Request, body []byte) (
 	if err != nil {
 		return "", fmt.Errorf("ap: resolve signing key %q: %w", keyID, err)
 	}
+	if err := checkSigningKeySize(key); err != nil {
+		return "", err
+	}
 
 	host := req.Host
 	if host == "" {
@@ -403,15 +409,30 @@ func (v *Verifier) Verify(ctx context.Context, req *http.Request, body []byte) (
 	if fresh, ok := v.resolver.(freshKeyResolver); ok && fromCache {
 		freshKey, freshOwner, ferr := fresh.ResolveKeyFresh(ctx, keyID)
 		var retryAt *hostgate.RetryAtError
-		if ferr != nil && (isGateRefusal(ferr) || stderrors.As(ferr, &retryAt)) {
+		var rejection SignatureError
+		if ferr != nil && (isGateRefusal(ferr) || stderrors.As(ferr, &retryAt) || stderrors.As(ferr, &rejection)) {
 			return "", fmt.Errorf("ap: refresh signing key %q: %w", keyID, ferr)
 		}
-		if ferr == nil && !freshKey.Equal(key) &&
-			rsa.VerifyPKCS1v15(freshKey, crypto.SHA256, hashed[:], signature) == nil {
-			return freshOwner, nil
+		if ferr == nil {
+			if err := checkSigningKeySize(freshKey); err != nil {
+				return "", err
+			}
+			if !freshKey.Equal(key) && rsa.VerifyPKCS1v15(freshKey, crypto.SHA256, hashed[:], signature) == nil {
+				return freshOwner, nil
+			}
 		}
 	}
 	return "", SignatureError{Reason: "signature does not verify"}
+}
+
+func checkSigningKeySize(key *rsa.PublicKey) error {
+	if key == nil || key.N == nil {
+		return SignatureError{Reason: "RSA signing key missing modulus"}
+	}
+	if key.N.BitLen() > maxInboundRSAKeyBits {
+		return SignatureError{Reason: fmt.Sprintf("RSA signing key exceeds %d bits", maxInboundRSAKeyBits)}
+	}
+	return nil
 }
 
 // digestMatches compares a Digest header (possibly multi-valued, e.g.

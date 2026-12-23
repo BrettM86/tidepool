@@ -1280,6 +1280,9 @@ func (c *Client) resolveKeyUncached(ctx context.Context, keyID string) (*rsa.Pub
 	if err != nil {
 		return nil, "", err
 	}
+	if err := checkSigningKeySize(key); err != nil {
+		return nil, "", err
+	}
 
 	c.mu.Lock()
 	c.evictKeyCacheLocked()

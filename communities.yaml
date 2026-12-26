@@ -209,3 +209,10 @@ instances:
   - host: "feddit.uk"
     skip_nsfw: true
     requests_per_second: 1
+  # added 2026-12-26 on request: solarpunk, climate and sustainability.
+  # Lemmy 0.19.22, 154 local communities, about 140 monthly active users.
+  # Of 148 publicly listed communities, none were flagged NSFW and two
+  # advertised #NoBridge (Unschooling and YouthLiberation).
+  - host: "slrpnk.net"
+    skip_nsfw: true
+    requests_per_second: 1

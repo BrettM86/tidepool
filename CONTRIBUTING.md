@@ -41,6 +41,7 @@ Jetstream, or Coves AppView.
 | Command | Runs |
 | --- | --- |
 | `make test` | Unit and integration tests against local Postgres and MinIO |
+| `make fmt` | Formats Go code (`GO_FMT_FILE=<path> make fmt` formats one changed file before committing) |
 | `make lint` | Formatting checks (`fmt-check`) and the pinned Go linter |
 | `make check-lexicons` | Verifies vendored lexicons match `lexicons/MANIFEST.sha256` (and `../coves` when present) |
 | `make e2e` | End-to-end suite in an isolated Docker Compose stack (defaults to `PEER=lemmy019`) |

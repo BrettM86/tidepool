@@ -99,11 +99,11 @@ db-migrate-down: ## Roll back the last migration on the dev database
 
 test-db-up: ## Start the test database (port 5443)
 	@echo "$(GREEN)Starting test database...$(RESET)"
-	@$(COMPOSE) --profile test up -d --wait postgres-test
+	@bash scripts/test-db-container.sh up
 	@echo "$(GREEN)✓ PostgreSQL (test) on localhost:5443$(RESET)"
 
 test-db-down: ## Stop the test database
-	@$(COMPOSE) --profile test stop postgres-test
+	@bash scripts/test-db-container.sh stop
 	@echo "$(GREEN)✓ Test database stopped$(RESET)"
 
 test-s3-up: ## Start the test MinIO (S3 API on 127.0.0.1:9010)

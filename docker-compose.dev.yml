@@ -48,8 +48,7 @@ services:
     # uncapped default of half of host RAM.
     tmpfs:
       - /var/lib/postgresql/data:size=3g
-    networks:
-      - tidepool-dev
+    # Only the test project's default network. Worktrees use the published port.
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_TEST_USER:-tidepool_test} -d ${POSTGRES_TEST_DB:-tidepool_test}"]
       interval: 2s

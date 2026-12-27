@@ -123,9 +123,10 @@ test-s3-down: ## Stop the test MinIO
 	@$(TEST_S3_COMPOSE) down
 	@echo "$(GREEN)✓ Test MinIO stopped$(RESET)"
 
+test: export TIDEPOOL_TEST_DATABASE_URL := $(or $(TIDEPOOL_TEST_DATABASE_URL),$(TEST_DATABASE_URL))
 test: test-db-up test-s3-up ## Run the test suite against real postgres and MinIO (migrations run in-process)
 	@echo "$(GREEN)Running tests (store tests migrate the test database themselves)...$(RESET)"
-	@TIDEPOOL_TEST_DATABASE_URL="$(TEST_DATABASE_URL)" $(TEST_S3_ENV) go test -tags nodynamic ./...
+	@$(TEST_S3_ENV) go test -tags nodynamic ./...
 	@echo "$(GREEN)✓ Tests complete$(RESET)"
 
 ##@ End-to-end (real Lemmy + PLC + Jetstream)

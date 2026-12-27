@@ -8,7 +8,7 @@
 #      hand-edited vendored files and half-done syncs — including in CI,
 #      where no Coves checkout exists.
 #   2. Upstream drift check (when a Coves checkout is available, default
-#      ~/Code/coves or $1): the vendored tree must byte-match what
+#      ~/Code/coves, $1 or --upstream for fresh GitHub main): the vendored tree must byte-match what
 #      sync-lexicons.sh would copy today. Skipped gracefully when the
 #      checkout is absent (CI).
 #
@@ -51,6 +51,13 @@ fi
 echo "ok: vendored lexicons match MANIFEST.sha256 ($(echo "$listed" | wc -l | tr -d ' ') files)"
 
 # ── 2. Upstream drift check ────────────────────────────────────────────────
+if [[ $COVES == --upstream ]]; then
+  COVES=$(mktemp -d)
+  trap 'rm -rf -- "$COVES"' EXIT
+  git clone -q --depth 1 --branch main --filter=blob:none --sparse https://github.com/BrettM86/coves.git "$COVES"
+  git -C "$COVES" sparse-checkout set internal/atproto/lexicon
+  echo "Checking Coves main at $(git -C "$COVES" rev-parse HEAD)"
+fi
 SRC="$COVES/internal/atproto/lexicon"
 # Only a truly-absent checkout is a skip; a Coves checkout that exists but
 # is unreadable or missing its lexicon dir is an error, not silence.

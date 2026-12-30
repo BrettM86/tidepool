@@ -222,3 +222,8 @@ instances:
   - host: "ttrpg.network"
     skip_nsfw: true
     requests_per_second: 1
+  # added 2026-12-29 on request: nature, science and conservation.
+  # Lemmy 0.19.20, six public local communities, none flagged NSFW.
+  - host: "r1b.it"
+    skip_nsfw: true
+    requests_per_second: 1

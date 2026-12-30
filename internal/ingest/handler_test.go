@@ -588,6 +588,144 @@ func TestConsentTransitionOnProfileUpdate(t *testing.T) {
 	assert.True(t, mapping.IsDeleted(), "existing content must be scrubbed on opt-out")
 }
 
+func TestServiceConsentUpdateUsesCurrentOriginForOptIn(t *testing.T) {
+	for _, restore := range []bool{false, true} {
+		name := "stale signed update"
+		if restore {
+			name = "genuine opt-in"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			group := h.subscribeTechnology()
+			h.serveLemmyWorldContent()
+			author := h.newRemoteActor(personID, person(personID, "LeftLeaningFreedomFighters", nil))
+			h.announceCreate(group, "https://lemmy.world/activities/announce/create/service-consent",
+				loadFixture(t, "page_lemmy_world.json"))
+			ctx := t.Context()
+			before, err := h.actors.GetByAPActorID(ctx, personID)
+			require.NoError(t, err)
+			mintsBefore := h.minter.mintCount()
+			optedOut := person(personID, "LeftLeaningFreedomFighters", map[string]any{
+				"type": "Service", "summary": "#nobridge",
+			})
+			h.serveActorDoc(personID, optedOut, &author.key.PublicKey)
+			require.Equal(t, http.StatusAccepted, h.deliver(author, map[string]any{
+				"id":   "https://lemmy.world/activities/update/service-opt-out",
+				"type": "Update", "actor": personID, "object": optedOut,
+			}))
+			h.drain()
+			after, err := h.actors.GetByAPActorID(ctx, personID)
+			require.NoError(t, err)
+			require.Equal(t, store.ConsentStateNoBridge, after.ConsentState)
+			profileMapping, err := h.objects.GetByAPID(ctx, personID)
+			require.NoError(t, err)
+			require.True(t, profileMapping.IsDeleted(), "opt-out scrubs the profile")
+
+			noMarker := person(personID, "LeftLeaningFreedomFighters", map[string]any{
+				"type": "Service", "name": "Restored News Bot",
+			})
+			if restore {
+				h.serveActorDoc(personID, noMarker, &author.key.PublicKey)
+			}
+			require.Equal(t, http.StatusAccepted, h.deliver(author, map[string]any{
+				"id":   "https://lemmy.world/activities/update/service-no-marker",
+				"type": "Update", "actor": personID, "object": noMarker,
+			}))
+			h.drain()
+			after, err = h.actors.GetByAPActorID(ctx, personID)
+			require.NoError(t, err)
+			assert.Equal(t, before.DID, after.DID)
+			assert.Equal(t, mintsBefore, h.minter.mintCount())
+			profileMapping, err = h.objects.GetByAPID(ctx, personID)
+			require.NoError(t, err)
+			post, err := h.objects.GetByAPID(ctx, pageID)
+			require.NoError(t, err)
+			assert.True(t, post.IsDeleted(), "opt-in never restores old posts")
+			_, _, err = h.manager.GetRecord(ctx, post.DID, post.Collection, post.RKey)
+			assert.True(t, errors.IsNotFound(err), "the old post record stays absent")
+			if restore {
+				assert.Equal(t, store.ConsentStateOK, after.ConsentState)
+				assert.False(t, profileMapping.IsDeleted(), "opt-in must restore the profile mapping")
+				assert.Equal(t, before.DID, profileMapping.DID)
+				profile, _, err := h.manager.GetRecord(ctx, before.DID,
+					materialize.CollectionActorProfile, materialize.ProfileRKey)
+				require.NoError(t, err)
+				assert.Equal(t, "Restored News Bot", profile["displayName"])
+				assert.Equal(t, true, profile["originBot"])
+			} else {
+				assert.Equal(t, store.ConsentStateNoBridge, after.ConsentState,
+					"a stale signed no-marker update cannot override the opted-out origin")
+				assert.True(t, profileMapping.IsDeleted())
+				_, _, err := h.manager.GetRecord(ctx, before.DID,
+					materialize.CollectionActorProfile, materialize.ProfileRKey)
+				assert.True(t, errors.IsNotFound(err), "the scrubbed profile stays absent")
+			}
+		})
+	}
+}
+
+func TestBareServiceUpdateForKnownPersonRefreshesProfile(t *testing.T) {
+	for _, objectType := range []string{"Person", "Service"} {
+		t.Run(objectType, func(t *testing.T) {
+			h := newHarness(t)
+			group := h.subscribeTechnology()
+			h.serveLemmyWorldContent()
+			author := h.newRemoteActor(personID, person(personID, "LeftLeaningFreedomFighters", nil))
+			h.announceCreate(group, "https://lemmy.world/activities/announce/create/bot-profile",
+				loadFixture(t, "page_lemmy_world.json"))
+			ctx := t.Context()
+			actorBefore, err := h.actors.GetByAPActorID(ctx, personID)
+			require.NoError(t, err)
+			require.Equal(t, store.ActorTypePerson, actorBefore.ActorType)
+			mintsBefore := h.minter.mintCount()
+
+			updated := person(personID, "LeftLeaningFreedomFighters", map[string]any{
+				"type": objectType,
+				"name": "News Aggregator (renamed)",
+			})
+			h.serveActorDoc(personID, updated, &author.key.PublicKey)
+			require.Equal(t, http.StatusAccepted, h.deliver(author, map[string]any{
+				"id":     "https://lemmy.world/activities/update/bot-profile",
+				"type":   "Update",
+				"actor":  personID,
+				"object": updated,
+			}))
+			h.drain()
+
+			profile, _, err := h.manager.GetRecord(ctx, actorBefore.DID,
+				materialize.CollectionActorProfile, materialize.ProfileRKey)
+			require.NoError(t, err)
+			assert.Equal(t, "News Aggregator (renamed)", profile["displayName"],
+				"a self-signed Service update must refresh a known Person just like a Person update")
+			if objectType == "Service" {
+				assert.Equal(t, true, profile["originBot"], "Service profiles must expose their bot origin")
+			} else {
+				assert.NotContains(t, profile, "originBot", "Person profiles must omit the bot marker")
+			}
+			assert.Equal(t, mintsBefore, h.minter.mintCount(), "refreshing must not mint another identity")
+			actorAfter, err := h.actors.GetByAPActorID(ctx, personID)
+			require.NoError(t, err)
+			assert.Equal(t, actorBefore.DID, actorAfter.DID)
+
+			if objectType == "Service" {
+				personAgain := person(personID, "LeftLeaningFreedomFighters", nil)
+				h.serveActorDoc(personID, personAgain, &author.key.PublicKey)
+				require.Equal(t, http.StatusAccepted, h.deliver(author, map[string]any{
+					"id":     "https://lemmy.world/activities/update/person-again",
+					"type":   "Update",
+					"actor":  personID,
+					"object": personAgain,
+				}))
+				h.drain()
+				profile, _, err = h.manager.GetRecord(ctx, actorBefore.DID,
+					materialize.CollectionActorProfile, materialize.ProfileRKey)
+				require.NoError(t, err)
+				assert.NotContains(t, profile, "originBot", "a subsequent Person update must clear the bot marker")
+			}
+		})
+	}
+}
+
 // TestDeleteActorTombstonesRepo: Delete(Actor) scrubs and terminally
 // tombstones the bridged actor.
 func TestDeleteActorTombstonesRepo(t *testing.T) {

@@ -30,7 +30,7 @@ those activities without an error.
   `tidepool_content_bare_dropped`. This includes replies sent straight to a
   persona inbox and replies with no audience. Bare `Undo{Delete}` restores are
   dropped the same way.
-- A bare `Update{Person|Group}` only refreshes actors already bridged.
+- A bare `Update{Person|Service|Group}` only refreshes actors already bridged.
 - Activities the bridge sent itself come back inside community `Announce`s.
   The bridge recognizes them as its own and drops them, so they are not
   duplicated, counted twice, or read as moderation.
@@ -132,8 +132,10 @@ norms. The materializer enforces them and fails closed.
 - If a bridged actor adds the marker, the bridge sees it on a profile `Update`
   or the next profile re-fetch. It deletes every record they authored, the
   blobs those records referenced, and their `vote_events` rows, and stops
-  materializing new content. Removing the marker upstream restores bridging
-  (records, media and future votes) on the next profile refresh. No
+  materializing new content. To restore bridging, Tidepool fetches the current
+  profile from the origin, even for a signed `Update`. If the marker is gone,
+  it restores consent and the profile on the same DID in one transaction.
+  New content can bridge again; scrubbed posts and comments stay deleted. No
   `#account` frame is sent and the repo stays active. Each of their posts and
   comments a hosted Group holds is retracted as for an account deletion (see
   Remote author deletes outside the Group inbox), with
@@ -408,8 +410,8 @@ writer commits the stored reading.
   deletes the record after the profile and before the consent state changes;
   a failed delete leaves the scrub to be retried. The writer writes a new
   record only once consent is `ok` and the profile is bridged again (a live
-  profile mapping); withdrawing `#nobridge` alone does not re-commit the
-  profile, so the record does not come back with it.
+  profile). The next stats pass can write the record after the profile refresh
+  confirms that the community withdrew `#nobridge`.
 - Reemit. `POST /admin/reemit` re-creates the record after the profile, then
   marks it unwritten, so the next pass writes the current counts over the
   re-emitted snapshot.
@@ -664,7 +666,7 @@ What the user origin serves:
 | Route | Purpose |
 |---|---|
 | `GET /.well-known/webfinger?resource=acct:alice@…` | Discovery for a minted local part, scoped to the request's `Host`. Lists every enabled actor of the name, Person first (see below) |
-| `GET /ap/actor/{did}` | The user's `Person` document (`publicKey`, `inbox`, `endpoints.sharedInbox`, `outbox`, `published`) |
+| `GET /ap/actor/{did}` | The user's `Person` or `Service` document (`publicKey`, `inbox`, `endpoints.sharedInbox`, `outbox`, `published`) |
 | `GET /ap/actor/{did}/outbox` | An empty `OrderedCollection`. Lemmy requires the field and rejects an actor without it |
 | `GET /ap/object/{did}/{collection}/{rkey}` | A native post or comment the bridge delivered directly to a bridged community, so peers can re-fetch it by id. A native post or comment a hosted Group announced is served here at its last announced version, and a browser opening it is redirected to its Coves page: see "Native posts in hosted Groups" |
 | `GET /ap/activity/{hash}` | An activity the bridge delivered |
@@ -708,6 +710,22 @@ two `rel: self` links (`application/activity+json`, then `application/ld+json`),
 and each link carries
 `properties["https://www.w3.org/ns/activitystreams#type"]` set to `Person` or
 `Group`, as Lemmy's links do. `aliases` lists the actor ids in the same order.
+
+Like Lemmy and PieFed, Tidepool advertises bots as users (`Person`) in
+WebFinger and marks them as `Service` in the actor document. With the
+consumer enabled, Tidepool checks `social.coves.aggregator.service/self`
+on the user's PDS at most once an hour during normal operation. The last
+confirmed type (initially `Person`) survives restarts, pauses and outages,
+and supplies `formerType` on tombstones. After a restart the first eligible
+request checks again. Failed lookups retry on demand after a minute.
+Peers see changes when they next fetch the actor. A remote `Service`
+uses the same bridged identity and consent rules as a `Person`.
+
+Tidepool writes `originBot: true` on a `Service` profile and omits it for a
+`Person`. Coves accepts this badge only from a trusted bridge. It grants no
+aggregator permissions. Deploy the Coves reader first. Existing accounts pick
+up the badge at their next profile refresh or through the [admin profile
+refresh](ADMIN_API.md) for all users.
 
 With `NATIVE_COMMUNITY_FEDERATION_ENABLED` on, start mints one service Person,
 `@moderation@<user origin host>`, DID `did:tidepool:moderation`, served at

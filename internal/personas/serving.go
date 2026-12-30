@@ -532,8 +532,10 @@ func (s *Service) handleActorDocument(w http.ResponseWriter, r *http.Request, di
 		return
 	}
 
-	canBackfill := s.fetchProfile != nil && did != ModerationPersonDID && actor.Enabled && !actor.DeliveryPaused
-	if canBackfill && !actor.AvatarChecked && s.backfillAvatar(r.Context(), did) {
+	canRead := did != ModerationPersonDID && actor.Enabled && !actor.DeliveryPaused
+	checked := canRead && s.isAggregator != nil && s.refreshAggregator(r.Context(), did)
+	avatarChecked := canRead && s.fetchProfile != nil && !actor.AvatarChecked && s.backfillAvatar(r.Context(), did)
+	if checked || avatarChecked {
 		// A profile may predate the first federating interaction. Re-read after
 		// the network call so a concurrent removal or withdrawal wins.
 		actor, err = s.actors.GetByDID(r.Context(), did)
@@ -558,7 +560,7 @@ func (s *Service) handleActorDocument(w http.ResponseWriter, r *http.Request, di
 	doc := map[string]any{
 		"@context":          []any{asNamespace, securityNamespace},
 		"id":                actor.ActorID,
-		"type":              ap.TypePerson,
+		"type":              nativeActorType(actor),
 		"preferredUsername": actor.LocalPart,
 		"name":              name,
 		"inbox":             inbox,
@@ -593,6 +595,55 @@ func (s *Service) handleActorDocument(w http.ResponseWriter, r *http.Request, di
 	}
 
 	writeJSON(w, ap.ContentTypeActivityJSON, doc)
+}
+
+// Lemmy and PieFed mark bots on the actor document. Their WebFinger links
+// still use Person to distinguish user accounts from same-name Groups.
+func nativeActorType(actor *store.APActor) string {
+	if actor.Aggregator {
+		return ap.TypeService
+	}
+	return ap.TypePerson
+}
+
+// Only the refresh deadline is local. An outage, restart or busy worker
+// leaves the last confirmed type on the actor, including after withdrawal.
+func (s *Service) refreshAggregator(ctx context.Context, did string) bool {
+	if until, ok := s.aggregatorRetry.Get(did); ok && time.Now().Before(until) {
+		return false
+	}
+	result := s.actorTypeFlight.DoChan(did, func() (any, error) {
+		if until, ok := s.aggregatorRetry.Get(did); ok && time.Now().Before(until) {
+			return true, nil // another lookup finished after the caller read the actor
+		}
+		// Share the avatar lookup budget so peer traffic cannot drive
+		// unbounded PLC and PDS reads.
+		select {
+		case s.avatarSlots <- struct{}{}:
+			defer func() { <-s.avatarSlots }()
+		default:
+			return false, nil
+		}
+		lookup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		bot, err := s.isAggregator(lookup, did)
+		if err == nil {
+			err = s.actors.SetAggregator(lookup, did, bot)
+		}
+		if err != nil {
+			s.logger.Warn("could not check aggregator declaration", "did", did, "error", err)
+			s.aggregatorRetry.Add(did, time.Now().Add(time.Minute))
+		} else {
+			s.aggregatorRetry.Add(did, time.Now().Add(time.Hour))
+		}
+		return true, nil
+	})
+	select {
+	case res := <-result:
+		return res.Val.(bool)
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // backfillAvatar reports whether the caller waited on I/O and should re-read
@@ -713,7 +764,7 @@ func (s *Service) writeActorTombstone(w http.ResponseWriter, actor *store.APActo
 		"@context":   []any{asNamespace, securityNamespace},
 		"id":         actor.ActorID,
 		"type":       ap.TypeTombstone,
-		"formerType": ap.TypePerson,
+		"formerType": nativeActorType(actor),
 		"deleted":    actor.TombstonedAt.UTC().Format(time.RFC3339),
 		// See handleActorDocument: this is here so a peer can still verify the
 		// signature on the withdrawal activity itself, which may arrive after

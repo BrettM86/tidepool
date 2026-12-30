@@ -35,7 +35,7 @@ import (
 	"tidepool/internal/store"
 )
 
-// applyProfileUpdate handles Update{Person|Group}. The embedded document is
+// applyProfileUpdate handles Update{Person|Service|Group}. The embedded document is
 // passed to the materializer (which trusts it) ONLY when the verified
 // signer is the updated actor itself; otherwise the update degrades to a
 // forced re-fetch by IRI — same effect, no trust in the delivered body.

@@ -190,7 +190,9 @@ func (m *Materializer) ensureKnownActorDoc(ctx context.Context, stored *store.Br
 		if err := m.optedOut(ctx, stored.APActorID); err != nil {
 			return nil, nil, err
 		}
-		doc, err := m.knownActorDoc(ctx, stored, actorRef, allowEmbedded)
+		// A signed Update proves authorship, not ordering. Only the current
+		// document at the origin can reverse an outstanding opt-out.
+		doc, err := m.knownActorDoc(ctx, current, actorRef, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -202,12 +204,7 @@ func (m *Materializer) ensureKnownActorDoc(ctx context.Context, stored *store.Br
 			}
 			return nil, nil, skipOptedOut(stored.APActorID)
 		}
-		if err := m.actors.SetConsentState(ctx, stored.APActorID, store.ConsentStateOK); err != nil {
-			return nil, nil, fmt.Errorf("materialize: restore consent for %s: %w", stored.APActorID, err)
-		}
-		m.logger.Info("actor removed nobridge marker; bridging restored", "ap_actor_id", stored.APActorID)
-		stored.ConsentState = store.ConsentStateOK
-		return m.rematerializeProfileWithDocument(ctx, stored, doc)
+		return m.rematerializeProfileWithDocument(ctx, current, doc)
 	case store.ConsentStateOK:
 		if !force && m.profileFresh(stored) {
 			return stored, nil, nil
@@ -563,8 +560,16 @@ func (m *Materializer) rematerializeProfile(ctx context.Context, stored *store.B
 			record["originSoftware"] = platform
 		}
 	}
-	if _, err := m.commitRecord(ctx, stored.DID, collection, ProfileRKey, record, doc, stored.DID, ""); err != nil {
+	var restore *store.BridgedActor
+	if stored.ConsentState == store.ConsentStateNoBridge {
+		restore = stored
+	}
+	if _, err := m.commitRecord(ctx, stored.DID, collection, ProfileRKey, record, doc, stored.DID, "", nil, restore); err != nil {
 		return nil, err
+	}
+	if restore != nil {
+		stored.ConsentState = store.ConsentStateOK
+		m.logger.Info("actor removed nobridge marker; bridging restored", "ap_actor_id", stored.APActorID)
 	}
 	// Before the stamp, so a failed flag write leaves the profile stale and
 	// the next touch refreshes again.
@@ -1183,6 +1188,9 @@ func (m *Materializer) buildActorProfile(doc *ap.Object, fallbackCreatedAt time.
 	record := map[string]any{
 		"$type":     CollectionActorProfile,
 		"createdAt": recordDatetime(actorCreatedAt(doc, fallbackCreatedAt)),
+	}
+	if doc.Type == ap.TypeService {
+		record["originBot"] = true
 	}
 	displayName := doc.Name
 	if displayName == "" {

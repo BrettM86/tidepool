@@ -216,3 +216,9 @@ instances:
   - host: "slrpnk.net"
     skip_nsfw: true
     requests_per_second: 1
+  # added 2026-12-27 on request: tabletop roleplaying games. Lemmy 0.19.20,
+  # 63 local communities, 94 monthly active users. Of 60 publicly listed
+  # communities, two were flagged NSFW (random and cwcarchive).
+  - host: "ttrpg.network"
+    skip_nsfw: true
+    requests_per_second: 1

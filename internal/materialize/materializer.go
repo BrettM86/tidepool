@@ -562,6 +562,13 @@ type Result struct {
 	Ancestors []string
 }
 
+// commitRecordWith runs then last in the content commit's transaction, after
+// the mapping and withholds. Its error rolls the commit back, record included.
+func (m *Materializer) commitRecordWith(ctx context.Context, did, collection, rkey string, record map[string]any, obj *ap.Object,
+	authorDID, communityDID string, then repo.TxSideEffect) (*Result, error) {
+	return m.commitRecord(ctx, did, collection, rkey, record, obj, authorDID, communityDID, then, nil)
+}
+
 // commitRecord is the single write path for every materialized record:
 // lexicon-validate, then commit the record AND upsert its ap_objects
 // mapping in ONE transaction (repo.PutRecordTx + PutMappingTx — task 11
@@ -575,15 +582,8 @@ type Result struct {
 // mapping bound to any other community refuses the commit. It never rewrites
 // a live mapping into a different collection: that is a skip, decided before
 // anything is written.
-func (m *Materializer) commitRecord(ctx context.Context, did, collection, rkey string, record map[string]any, obj *ap.Object, authorDID, communityDID string) (*Result, error) {
-	return m.commitRecordWith(ctx, did, collection, rkey, record, obj, authorDID, communityDID, nil)
-}
-
-// commitRecordWith is commitRecord with then run last in the commit's
-// transaction, after the mapping and withholds; its error rolls the commit
-// back, record included.
-func (m *Materializer) commitRecordWith(ctx context.Context, did, collection, rkey string, record map[string]any, obj *ap.Object,
-	authorDID, communityDID string, then repo.TxSideEffect) (*Result, error) {
+func (m *Materializer) commitRecord(ctx context.Context, did, collection, rkey string, record map[string]any, obj *ap.Object,
+	authorDID, communityDID string, then repo.TxSideEffect, restore *store.BridgedActor) (*Result, error) {
 	// Don't resurrect deleted content. AP delivery is unordered, so a Create
 	// or Update can arrive (or be re-delivered) after a Delete already
 	// tombstoned this object's mapping. Re-materializing would un-tombstone it
@@ -626,7 +626,7 @@ func (m *Materializer) commitRecordWith(ctx context.Context, did, collection, rk
 				"id already maps a %s record; refusing to remap it as %s", existing.Collection, collection),
 				Cause: errors.ErrCollectionImmutable}
 		}
-		if existing.IsDeleted() {
+		if existing.IsDeleted() && (restore == nil || !isProfileCollection(collection) || existing.DID != did || existing.RKey != ProfileRKey) {
 			return nil, skip(obj.ID, "object was deleted upstream; not resurrecting")
 		}
 		carryForward = isContentCollection(collection)
@@ -664,6 +664,23 @@ func (m *Materializer) commitRecordWith(ctx context.Context, did, collection, rk
 
 	var stored *store.APObjectMapping
 	putMapping := func(ctx context.Context, tx *sql.Tx, res *repo.CommitResult) error {
+		if restore != nil {
+			// PutMappingTx clears deleted_at. Restore consent in that same
+			// transaction only if the opt-out we checked is still current.
+			if err := store.LockAccountTx(ctx, tx, did); err != nil {
+				return err
+			}
+			var restored string
+			err := tx.QueryRowContext(ctx, `UPDATE bridged_actors SET consent_state = 'ok', profile_synced_at = NULL
+				WHERE ap_actor_id = $1 AND did = $2 AND consent_state = 'nobridge'
+				AND profile_synced_at IS NOT DISTINCT FROM $3 RETURNING did`, obj.ID, did, restore.ProfileSyncedAt).Scan(&restored)
+			if stderrors.Is(err, sql.ErrNoRows) {
+				return skip(obj.ID, "consent changed during profile restoration")
+			}
+			if err != nil {
+				return fmt.Errorf("materialize: restore consent for %s: %w", obj.ID, err)
+			}
+		}
 		mapping.CID = res.RecordCID
 		// Derived HERE, not above, because carryForwardFields may have
 		// rewritten the record between the two points: an update whose

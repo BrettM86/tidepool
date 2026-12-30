@@ -42,6 +42,10 @@
             "maxLength": 64,
             "description": "Bridge-written home instance software; display only. maxLength counts UTF-8 bytes."
           },
+          "originBot": {
+            "type": "boolean",
+            "description": "True when the trusted bridge reports an automated account on its home instance. Display only; does not register an aggregator."
+          },
           "descriptionFacets": {
             "type": "array",
             "maxLength": 50,

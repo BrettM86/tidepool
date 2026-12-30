@@ -62,6 +62,7 @@ type APActor struct {
 	Summary       string
 	AvatarURL     string
 	AvatarChecked bool
+	Aggregator    bool
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -88,7 +89,7 @@ var apActorColumns = `
 	rsa_key_sealed, rsa_key_version, public_key_pem,
 	enabled, enabled_at, disabled_at, delivery_paused,
 	` + takedownPauseSourceCondition("pause_sources") + `, tombstoned_at,
-	display_name, summary, avatar_url, avatar_checked, created_at, updated_at`
+	display_name, summary, avatar_url, avatar_checked, aggregator, created_at, updated_at`
 
 func (r *postgresAPActors) Create(ctx context.Context, actor APActor) (*APActor, error) {
 	// The lifecycle and profile columns are deliberately absent from the
@@ -319,6 +320,15 @@ func (r *postgresAPActors) SetFallbackName(ctx context.Context, did, handle stri
 		WHERE did = $1 AND display_name = ''`, did, handle)
 }
 
+func (r *postgresAPActors) SetAggregator(ctx context.Context, did string, aggregator bool) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE ap_actors SET aggregator = $2, updated_at = now()
+		WHERE did = $1 AND aggregator <> $2 AND enabled AND NOT delivery_paused AND tombstoned_at IS NULL`, did, aggregator)
+	if err != nil {
+		return fmt.Errorf("cache aggregator status for %s: %w", did, err)
+	}
+	return nil
+}
+
 func (r *postgresAPActors) BackfillAvatar(ctx context.Context, did, avatarURL string) error {
 	_, err := r.db.ExecContext(ctx, `UPDATE ap_actors SET avatar_url = $2, avatar_checked = true, updated_at = now()
 		WHERE did = $1 AND NOT avatar_checked AND enabled AND tombstoned_at IS NULL AND NOT delivery_paused`, did, avatarURL)
@@ -359,7 +369,7 @@ func scanAPActor(row rowScanner) (*APActor, error) {
 		&actor.NormalizedOrigin, &actor.LocalPart,
 		&actor.RSAKeySealed, &actor.RSAKeyVersion, &actor.PublicKeyPEM,
 		&actor.Enabled, &enabledAt, &disabledAt, &actor.DeliveryPaused, &actor.TakedownPaused, &tombstonedAt,
-		&actor.DisplayName, &actor.Summary, &actor.AvatarURL, &actor.AvatarChecked,
+		&actor.DisplayName, &actor.Summary, &actor.AvatarURL, &actor.AvatarChecked, &actor.Aggregator,
 		&actor.CreatedAt, &actor.UpdatedAt,
 	)
 	if err != nil {

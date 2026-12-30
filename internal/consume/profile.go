@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"tidepool/internal/apobject"
 	"tidepool/internal/errors"
@@ -26,6 +27,24 @@ import (
 // FetchProfile reads the current self record when a profile predates its
 // Person. Only a confirmed missing record counts as an empty profile.
 func (r *HandleResolver) FetchProfile(ctx context.Context, did string) (map[string]any, error) {
+	return r.fetchSelfRecord(ctx, did, CollectionProfile)
+}
+
+// IsAggregator uses the same service declaration as the Coves indexer.
+func (r *HandleResolver) IsAggregator(ctx context.Context, did string) (bool, error) {
+	record, err := r.fetchSelfRecord(ctx, did, "social.coves.aggregator.service")
+	if err != nil || record == nil {
+		return false, err
+	}
+	// The indexer accepts older declarations without a DID, but never a
+	// declaration naming another account.
+	if owner := record["did"]; (owner != nil && owner != "" && owner != did) || stringField(record, "displayName") == "" {
+		return false, fmt.Errorf("invalid aggregator declaration")
+	}
+	return true, nil
+}
+
+func (r *HandleResolver) fetchSelfRecord(ctx context.Context, did, collection string) (map[string]any, error) {
 	base, err := r.PDSEndpoint(ctx, did)
 	if err != nil {
 		return nil, err
@@ -34,7 +53,7 @@ func (r *HandleResolver) FetchProfile(ctx context.Context, did string) (map[stri
 	if err != nil {
 		return nil, err
 	}
-	query := url.Values{"repo": {did}, "collection": {CollectionProfile}, "rkey": {"self"}}
+	query := url.Values{"repo": {did}, "collection": {collection}, "rkey": {"self"}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+query.Encode(), nil)
 	if err != nil {
 		return nil, err
@@ -44,22 +63,29 @@ func (r *HandleResolver) FetchProfile(ctx context.Context, did string) (map[stri
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch profile: %w", err)
+		return nil, fmt.Errorf("fetch %s: %w", collection, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	var result struct {
-		URI   string         `json:"uri"`
-		Value map[string]any `json:"value"`
-		Error string         `json:"error"`
+		URI     string         `json:"uri"`
+		Value   map[string]any `json:"value"`
+		Error   string         `json:"error"`
+		Message string         `json:"message"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
-		return nil, fmt.Errorf("decode profile (HTTP %d): %w", resp.StatusCode, err)
+		return nil, fmt.Errorf("decode %s (HTTP %d): %w", collection, resp.StatusCode, err)
 	}
 	if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound) && result.Error == "RecordNotFound" {
 		return nil, nil
 	}
-	if resp.StatusCode != http.StatusOK || result.URI != "at://"+did+"/"+CollectionProfile+"/self" || result.Value["$type"] != CollectionProfile {
-		return nil, fmt.Errorf("unexpected profile response (HTTP %d)", resp.StatusCode)
+	// The reference PDS also reports missing records as InvalidRequest.
+	// Other validation failures do not establish absence.
+	if resp.StatusCode == http.StatusBadRequest && result.Error == "InvalidRequest" &&
+		strings.Contains(strings.ToLower(result.Message), "could not locate record") {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK || result.URI != "at://"+did+"/"+collection+"/self" || result.Value["$type"] != collection {
+		return nil, fmt.Errorf("unexpected %s response (HTTP %d)", collection, resp.StatusCode)
 	}
 	return result.Value, nil
 }

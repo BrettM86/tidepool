@@ -444,6 +444,8 @@ type APActors interface {
 	UpdateProfile(ctx context.Context, did string, profile APActorProfile) error
 	// SetFallbackName fills an empty name without claiming the profile has been read.
 	SetFallbackName(ctx context.Context, did, handle string) error
+	// SetAggregator caches a confirmed declaration or absence for an active actor.
+	SetAggregator(ctx context.Context, did string, aggregator bool) error
 	// BackfillAvatar never overwrites a profile event, including a removal.
 	BackfillAvatar(ctx context.Context, did, avatarURL string) error
 }

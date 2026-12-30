@@ -32,7 +32,7 @@ func (m *Materializer) HandleUpdate(ctx context.Context, obj *ap.Object, communi
 		return nil, errors.NewValidationError("object", "must carry an AP object id")
 	}
 	switch obj.Type {
-	case ap.TypePerson:
+	case ap.TypePerson, ap.TypeService:
 		if _, err := m.RefreshActor(ctx, obj); err != nil {
 			return nil, err
 		}

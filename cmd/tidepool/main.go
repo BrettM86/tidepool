@@ -1788,6 +1788,7 @@ func startPersonas(ctx context.Context, cfg *config.Config, opts personas.Option
 			return nil, err
 		}
 		opts.FetchProfile = resolver.FetchProfile
+		opts.IsAggregator = resolver.IsAggregator
 	}
 	service, err := personas.New(opts)
 	if err != nil {

@@ -667,7 +667,7 @@ func (h *Handler) classifyEcho(ctx context.Context, activityID string, envelope 
 
 // handleBareCreateUpdate processes a Create/Update delivered directly by a
 // user (or community) actor rather than through group fan-out. A bare Create or
-// Update of a Person or Group goes to the refresh-only profile path (see
+// Update of a Person, Service or Group goes to the refresh-only profile path (see
 // applyProfileUpdate); everything else is dropped.
 func (h *Handler) handleBareCreateUpdate(ctx context.Context, activity *ap.Object, signer string) error {
 	obj := activity.Object
@@ -683,9 +683,8 @@ func (h *Handler) handleBareCreateUpdate(ctx context.Context, activity *ap.Objec
 	// PieFed and Mbin are assumed to follow the same FEP-1b12 fan-out. So the
 	// drop loses no genuine traffic. The drop costs a
 	// bare delivery no fetch, tombstone work or mint. A bare reference (no
-	// type) counts as content here, and actor types other than Person and Group
-	// (Service, Application) are dropped too.
-	if obj.Type != ap.TypePerson && obj.Type != ap.TypeGroup {
+	// type) counts as content here. Application actors are dropped too.
+	if obj.Type != ap.TypePerson && obj.Type != ap.TypeService && obj.Type != ap.TypeGroup {
 		return h.dropBareContent(activity, obj, signer,
 			"bare delivery of a non-profile object; content is materialized only from its community's Announce")
 	}
@@ -706,9 +705,9 @@ func (h *Handler) materializeContent(ctx context.Context, obj *ap.Object, signer
 	// The signer of an Announce is the community that announced it.
 	announcer := signer
 
-	// An announced profile update (Announce{Update{Person|Group}}) takes the
+	// An announced profile update (Announce{Update{Person|Service|Group}}) takes the
 	// same refresh-only profile path as a bare one; nothing below applies.
-	if obj.Type == ap.TypePerson || obj.Type == ap.TypeGroup {
+	if obj.Type == ap.TypePerson || obj.Type == ap.TypeService || obj.Type == ap.TypeGroup {
 		return h.applyProfileUpdate(ctx, obj, signer)
 	}
 

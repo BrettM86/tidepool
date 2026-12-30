@@ -77,6 +77,8 @@ type Options struct {
 	MediaBaseURL string
 	// FetchProfile reads the native profile for a Person whose avatar is unknown.
 	FetchProfile func(context.Context, string) (map[string]any, error)
+	// IsAggregator checks the native account's service declaration.
+	IsAggregator func(context.Context, string) (bool, error)
 	// NativeCommunityFederation is NATIVE_COMMUNITY_FEDERATION_ENABLED, the
 	// global switch for native community federation. Off, the service
 	// moderation Person is never minted.
@@ -120,11 +122,14 @@ type Service struct {
 	// the store.
 	groupCache *groupcache.Cache
 	// mediaBaseURL is Options.MediaBaseURL.
-	mediaBaseURL string
-	fetchProfile func(context.Context, string) (map[string]any, error)
-	avatarFlight singleflight.Group
-	avatarSlots  chan struct{}
-	avatarRetry  *lru.Cache[string, time.Time]
+	mediaBaseURL    string
+	fetchProfile    func(context.Context, string) (map[string]any, error)
+	isAggregator    func(context.Context, string) (bool, error)
+	aggregatorRetry *lru.Cache[string, time.Time]
+	actorTypeFlight singleflight.Group
+	avatarFlight    singleflight.Group
+	avatarSlots     chan struct{}
+	avatarRetry     *lru.Cache[string, time.Time]
 	// nativeCommunityFederation is Options.NativeCommunityFederation.
 	nativeCommunityFederation bool
 	logger                    *slog.Logger
@@ -164,6 +169,10 @@ func New(opts Options) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create avatar retry cache: %w", err)
 	}
+	aggregatorRetry, err := lru.New[string, time.Time](4096)
+	if err != nil {
+		return nil, fmt.Errorf("create actor type cache: %w", err)
+	}
 	return &Service{
 		actors:     store.NewAPActors(opts.DB),
 		custodian:  opts.Custodian,
@@ -180,6 +189,8 @@ func New(opts Options) (*Service, error) {
 		groupCache:         opts.GroupCache,
 		mediaBaseURL:       opts.MediaBaseURL,
 		fetchProfile:       opts.FetchProfile,
+		isAggregator:       opts.IsAggregator,
+		aggregatorRetry:    aggregatorRetry,
 		avatarSlots:        make(chan struct{}, 8),
 		avatarRetry:        avatarRetry,
 		logger:             logger,

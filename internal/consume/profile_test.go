@@ -28,6 +28,8 @@ func TestFetchProfile(t *testing.T) {
 	}{
 		{"no avatar", 200, `{"uri":"` + uri + `","value":{"$type":"social.coves.actor.profile"}}`, false},
 		{"absent", 400, `{"error":"RecordNotFound"}`, false},
+		{"absent InvalidRequest", 400, `{"error":"InvalidRequest","message":"Could not locate record"}`, false},
+		{"unrelated InvalidRequest", 400, `{"error":"InvalidRequest","message":"Invalid repo DID"}`, true},
 		{"absent 404", 404, `{"error":"RecordNotFound"}`, false},
 		{"unrelated 404", 404, `{"error":"NotFound"}`, true},
 		{"outage", 503, `{"error":"RecordNotFound"}`, true},
@@ -63,6 +65,63 @@ func TestFetchProfile(t *testing.T) {
 			} else {
 				assert.Nil(t, record)
 			}
+		})
+	}
+}
+
+func TestIsAggregator(t *testing.T) {
+	const collection = "social.coves.aggregator.service"
+	const uri = "at://" + dispatchNativeDID + "/" + collection + "/self"
+	declaration := func(did string) string {
+		return fmt.Sprintf(`{"$type":%q,"did":%q,"displayName":"News Bot","createdAt":"2026-08-12T10:00:00.000Z"}`, collection, did)
+	}
+	for _, tc := range []struct {
+		name           string
+		status         int
+		body           string
+		wantAggregator bool
+		wantError      bool
+	}{
+		{name: "declared", status: 200, body: `{"uri":"` + uri + `","value":` + declaration(dispatchNativeDID) + `}`, wantAggregator: true},
+		{name: "absent", status: 400, body: `{"error":"RecordNotFound"}`},
+		{name: "absent InvalidRequest", status: 400, body: `{"error":"InvalidRequest","message":"Could not locate record"}`},
+		{name: "unrelated InvalidRequest", status: 400, body: `{"error":"InvalidRequest","message":"Invalid repo DID"}`, wantError: true},
+		{name: "absent 404", status: 404, body: `{"error":"RecordNotFound"}`},
+		{name: "mismatched DID", status: 200, body: `{"uri":"` + uri + `","value":` + declaration("did:plc:44ybard66vv44zksje25o7dz") + `}`, wantError: true},
+		{name: "unrelated 404", status: 404, body: `{"error":"NotFound"}`, wantError: true},
+		{name: "outage", status: 503, body: `{"error":"RecordNotFound"}`, wantError: true},
+		{name: "malformed", status: 200, body: `{`, wantError: true},
+		{name: "other record", status: 200, body: `{"uri":"` + uri + `2","value":` + declaration(dispatchNativeDID) + `}`, wantError: true},
+		{name: "missing value", status: 200, body: `{"uri":"` + uri + `"}`, wantError: true},
+		{name: "wrong type", status: 200, body: `{"uri":"` + uri + `","value":{"$type":"social.coves.actor.profile","did":"` + dispatchNativeDID + `"}}`, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			mux.HandleFunc("/"+dispatchNativeDID, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = fmt.Fprintf(w, `{"service":[{"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":%q}]}`, server.URL+"/pds")
+			})
+			calls := 0
+			mux.HandleFunc("/pds/xrpc/com.atproto.repo.getRecord", func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				assert.Equal(t, dispatchNativeDID, r.URL.Query().Get("repo"))
+				assert.Equal(t, collection, r.URL.Query().Get("collection"))
+				assert.Equal(t, "self", r.URL.Query().Get("rkey"))
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			})
+			resolver, err := NewHandleResolver(ResolverOptions{PLCDirectoryURL: server.URL, HTTPClient: server.Client(), AllowInsecureStatusEndpoint: true})
+			require.NoError(t, err)
+			aggregator, err := resolver.IsAggregator(t.Context(), dispatchNativeDID)
+			assert.Equal(t, 1, calls, "read the declaration from the DID's resolved PDS")
+			if tc.wantError {
+				require.Error(t, err)
+				assert.False(t, aggregator)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantAggregator, aggregator)
 		})
 	}
 }

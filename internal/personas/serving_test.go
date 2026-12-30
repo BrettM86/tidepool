@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -82,6 +83,111 @@ func mintTestActor(t *testing.T, svc *Service, handle string) *store.APActor {
 	require.NoError(t, err)
 	require.NotNil(t, actor)
 	return actor
+}
+
+func TestServeNativeActor_AggregatorType(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		aggregator bool
+		lookupErr  error
+		wantType   string
+	}{
+		{name: "aggregator", aggregator: true, wantType: "Service"},
+		{name: "person", wantType: "Person"},
+		{name: "lookup error", lookupErr: errors.New("PDS unavailable"), wantType: "Person"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := personasTestDB(t)
+			minting, custodian := newTestService(t, database)
+			actor := mintTestActor(t, minting, testHandle)
+			calls := 0
+			svc, err := New(Options{
+				DB: database, Custodian: custodian, UserOrigin: userOrigin,
+				IsAggregator: func(ctx context.Context, did string) (bool, error) {
+					calls++
+					assert.NoError(t, ctx.Err())
+					assert.Equal(t, actor.DID, did)
+					return tc.aggregator, tc.lookupErr
+				},
+			})
+			require.NoError(t, err)
+
+			rec := serveOnUserOrigin(svc, http.MethodGet, actorPath(actor.DID), nil)
+			require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+			doc := decodeJSON(t, rec)
+			assert.Equal(t, tc.wantType, doc["type"])
+			assert.Equal(t, actor.ActorID, doc["id"])
+			assert.Positive(t, calls, "actor serving must consult the native aggregator record")
+
+			for _, resource := range []string{"acct:" + actor.LocalPart + "@" + userHost, actor.ActorID} {
+				jrd := webfingerJRD(t, svc, resource)
+				assert.Equal(t, []ap.WebFingerLink{
+					{Rel: "self", Type: ap.ContentTypeActivityJSON, Href: actor.ActorID,
+						Properties: map[string]any{"https://www.w3.org/ns/activitystreams#type": "Person"}},
+					{Rel: "self", Type: contentTypeLDJSON, Href: actor.ActorID,
+						Properties: map[string]any{"https://www.w3.org/ns/activitystreams#type": "Person"}},
+				}, selfLinks(jrd))
+			}
+		})
+	}
+}
+
+func TestServeNativeServiceTypeSurvivesRestart(t *testing.T) {
+	for _, state := range []string{"paused", "tombstoned", "confirmed negative", "outage", "busy"} {
+		t.Run(state, func(t *testing.T) {
+			database := personasTestDB(t)
+			minting, custodian := newTestService(t, database)
+			actor := mintTestActor(t, minting, testHandle)
+			newServing := func(bot bool, lookupErr error) *Service {
+				t.Helper()
+				svc, err := New(Options{
+					DB: database, Custodian: custodian, UserOrigin: userOrigin,
+					IsAggregator: func(context.Context, string) (bool, error) { return bot, lookupErr },
+				})
+				require.NoError(t, err)
+				return svc
+			}
+			confirmed := serveOnUserOrigin(newServing(true, nil), http.MethodGet, actorPath(actor.DID), nil)
+			require.Equal(t, http.StatusOK, confirmed.Code)
+			require.Equal(t, "Service", decodeJSON(t, confirmed)["type"])
+			actors := store.NewAPActors(database)
+			switch state {
+			case "paused":
+				require.NoError(t, actors.SetPaused(t.Context(), actor.DID, true))
+			case "tombstoned":
+				require.NoError(t, actors.Tombstone(t.Context(), actor.DID))
+			case "confirmed negative":
+				// A restart must recheck immediately: the persisted confirmation
+				// has no persistent TTL that could hide a deleted declaration.
+				negative := serveOnUserOrigin(newServing(false, nil), http.MethodGet, actorPath(actor.DID), nil)
+				require.Equal(t, http.StatusOK, negative.Code)
+				assert.Equal(t, "Person", decodeJSON(t, negative)["type"])
+				require.NoError(t, actors.SetPaused(t.Context(), actor.DID, true))
+			}
+			// No in-memory cache is shared with either previous service.
+			restarted := newServing(false, errors.New("PDS unavailable"))
+			if state == "busy" {
+				restarted = newServing(false, nil)
+				for range cap(restarted.avatarSlots) {
+					restarted.avatarSlots <- struct{}{}
+				}
+			}
+			rec := serveOnUserOrigin(restarted, http.MethodGet, actorPath(actor.DID), nil)
+			if state == "tombstoned" {
+				require.Equal(t, http.StatusGone, rec.Code)
+				doc := decodeJSON(t, rec)
+				assert.Equal(t, "Tombstone", doc["type"])
+				assert.Equal(t, "Service", doc["formerType"])
+			} else {
+				require.Equal(t, http.StatusOK, rec.Code)
+				want := "Service"
+				if state == "confirmed negative" {
+					want = "Person"
+				}
+				assert.Equal(t, want, decodeJSON(t, rec)["type"])
+			}
+		})
+	}
 }
 
 // TestServeActorDocument_Shape covers the document a bare actor (no profile

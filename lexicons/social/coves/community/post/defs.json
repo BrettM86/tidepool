@@ -436,6 +436,11 @@
         "saved": {
           "type": "boolean"
         },
+        "saveVersion": {
+          "type": "ref",
+          "ref": "social.coves.feed.bookmark#saveVersion",
+          "description": "Opaque version of the viewer's current save, present only when saved is true."
+        },
         "savedUri": {
           "type": "string",
           "format": "at-uri"

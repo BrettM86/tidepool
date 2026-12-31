@@ -7,7 +7,7 @@ toolchain go1.27.4
 require (
 	github.com/JohannesKaufmann/dom v0.3.1
 	github.com/JohannesKaufmann/html-to-markdown/v2 v2.5.2
-	github.com/bluesky-social/indigo v0.0.0-20261106080107-a20146f0f81d
+	github.com/bluesky-social/indigo v0.0.0-20261130212241-c6fa5eee6ba5
 	github.com/gen2brain/avif v0.6.0
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/gorilla/websocket v1.5.3

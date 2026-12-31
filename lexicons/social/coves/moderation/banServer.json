@@ -1,0 +1,82 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.moderation.banServer",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Ban current and future users whose resolved PDS or trusted ActivityPub origin matches this hostname. Communities remain available. Only instance admins can ban servers. Repeating an active ban preserves its original reason.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#input"
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#output"
+        }
+      },
+      "errors": [
+        {
+          "name": "AuthRequired",
+          "description": "Authentication is required."
+        },
+        {
+          "name": "Forbidden",
+          "description": "The authenticated caller is not an instance admin."
+        },
+        {
+          "name": "InvalidRequest",
+          "description": "The request is incomplete or the server target is invalid."
+        },
+        {
+          "name": "UnsupportedReason",
+          "description": "The supplied reason is not supported for server bans."
+        },
+        {
+          "name": "ModerationUnavailable",
+          "description": "The moderation service is temporarily unavailable."
+        }
+      ]
+    },
+    "input": {
+      "type": "object",
+      "description": "Server to ban and reason for the decision",
+      "required": [
+        "hostname",
+        "reason"
+      ],
+      "properties": {
+        "hostname": {
+          "type": "string",
+          "description": "Exact hostname without a scheme, port, path or wildcard. Matching ignores case and a trailing dot."
+        },
+        "reason": {
+          "type": "ref",
+          "ref": "social.coves.moderation.defs#reasonType",
+          "description": "Reason for banning this server."
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "description": "Result of the requested change",
+      "required": [
+        "outcome"
+      ],
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "knownValues": [
+            "applied",
+            "unchanged"
+          ],
+          "description": "Applied when the rule changed, unchanged when it already had the requested state."
+        }
+      }
+    }
+  }
+}

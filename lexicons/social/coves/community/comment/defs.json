@@ -272,6 +272,15 @@
           "format": "at-uri",
           "description": "AT-URI of the viewer's vote record"
         },
+        "saved": {
+          "type": "boolean",
+          "description": "Whether the viewer has saved this comment. Omitted when unknown or not authorized."
+        },
+        "saveVersion": {
+          "type": "ref",
+          "ref": "social.coves.feed.bookmark#saveVersion",
+          "description": "Opaque version of the viewer's current save, present only when saved is true."
+        },
         "moderation": {
           "type": "array",
           "description": "Moderation actions the viewer may take on this comment, using the modlog action tokens: remove plus label, or remove plus retract-label when this instance's nsfw label is active, on a live comment; restore on a comment this instance removed. Omitted when there are none.",

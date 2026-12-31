@@ -1,0 +1,90 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.feed.bookmark.delete",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Unsave a subject from the authenticated owner's private saves. Removes only the save identities behind the observed saveVersion; a newer save of the same subject survives. Already absent records count as removed. Requires the owner's session; the Space and owner are derived server-side.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#input"
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#output"
+        }
+      },
+      "errors": [
+        {
+          "name": "ConsentRequired",
+          "description": "The owner has not enabled saves on this instance, or its grant is no longer usable."
+        },
+        {
+          "name": "UnsupportedProvider",
+          "description": "The owner's PDS does not support private Spaces."
+        },
+        {
+          "name": "InvalidRequest",
+          "description": "A required field is missing or the saveVersion is malformed."
+        },
+        {
+          "name": "InvalidSubject",
+          "description": "The subject is not a valid AT URI with a DID authority."
+        },
+        {
+          "name": "StaleVersion",
+          "description": "The saveVersion does not match the current save for this instance, enrollment, owner and subject. Refresh and wait for a new user action."
+        },
+        {
+          "name": "TemporarilyUnavailable",
+          "description": "The removal was not attempted or definitely failed."
+        },
+        {
+          "name": "OutcomeUnknown",
+          "description": "Removal is unconfirmed and may be partial. Do not automatically resend. Refresh the saved state and wait for a new user action with a current saveVersion."
+        }
+      ]
+    },
+    "input": {
+      "type": "object",
+      "required": [
+        "subject",
+        "saveVersion"
+      ],
+      "properties": {
+        "subject": {
+          "type": "ref",
+          "ref": "social.coves.feed.bookmark#subject"
+        },
+        "saveVersion": {
+          "type": "ref",
+          "ref": "social.coves.feed.bookmark#saveVersion"
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "description": "Confirms that the save identities behind the observed version are removed.",
+      "required": [
+        "subject",
+        "saveVersion"
+      ],
+      "properties": {
+        "subject": {
+          "type": "ref",
+          "ref": "social.coves.feed.bookmark#subject"
+        },
+        "saveVersion": {
+          "type": "ref",
+          "ref": "social.coves.feed.bookmark#saveVersion",
+          "description": "The removed version, as submitted."
+        }
+      }
+    }
+  }
+}

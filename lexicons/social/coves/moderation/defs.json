@@ -241,6 +241,142 @@
         }
       }
     },
+    "serverTarget": {
+      "type": "object",
+      "description": "Server selected for an instance-wide ban",
+      "required": [
+        "hostname"
+      ],
+      "properties": {
+        "hostname": {
+          "type": "string",
+          "description": "Exact hostname without a scheme, port, path or wildcard. Matching ignores case and a trailing dot."
+        }
+      }
+    },
+    "adminActionDetails": {
+      "type": "object",
+      "description": "Details of a moderation action in the private administrator log",
+      "required": [
+        "ref",
+        "action",
+        "authorityDid",
+        "scope",
+        "createdAt",
+        "origin"
+      ],
+      "properties": {
+        "ref": {
+          "type": "ref",
+          "ref": "#actionRef",
+          "description": "Stable reference to this moderation action"
+        },
+        "action": {
+          "type": "string",
+          "maxLength": 64,
+          "knownValues": [
+            "remove",
+            "restore",
+            "apply-removal",
+            "retract-removal",
+            "label",
+            "retract-label",
+            "grant-role",
+            "remove-role",
+            "transfer-ownership",
+            "ban-server",
+            "unban-server"
+          ],
+          "description": "Moderation transition represented by this action"
+        },
+        "authorityDid": {
+          "type": "string",
+          "format": "did",
+          "description": "DID of the authority that issued the action"
+        },
+        "scope": {
+          "type": "ref",
+          "ref": "#scopeView",
+          "description": "Scope in which the action applies"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "Time this moderation log recorded the action on its server"
+        },
+        "origin": {
+          "type": "string",
+          "maxLength": 64,
+          "knownValues": [
+            "local",
+            "inherited"
+          ],
+          "description": "Whether the action originated locally or was inherited from another authority"
+        },
+        "subject": {
+          "type": "ref",
+          "ref": "#subjectRef",
+          "description": "Public subject targeted by the action"
+        },
+        "reason": {
+          "type": "ref",
+          "ref": "#actionReasonType",
+          "description": "Reason classification for this action"
+        },
+        "labelValue": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "knownValues": [
+            "nsfw"
+          ],
+          "description": "Content label applied or retracted by a label action"
+        },
+        "actor": {
+          "type": "ref",
+          "ref": "#actorRef",
+          "description": "Public actor responsible for the action"
+        },
+        "adminActing": {
+          "type": "boolean",
+          "description": "True when an instance admin took this community-scope action for the community without a usable community role that permits the action; omitted otherwise"
+        },
+        "role": {
+          "type": "string",
+          "maxLength": 64,
+          "knownValues": [
+            "owner",
+            "moderator"
+          ],
+          "description": "Community role granted, removed or transferred; present only on grant-role, remove-role and transfer-ownership actions"
+        },
+        "reverses": {
+          "type": "ref",
+          "ref": "#actionRef",
+          "description": "Earlier moderation action reversed by this action"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "When a temporary account ban ends; present only on the remove action of a temporary account ban. The ban stops applying at this time with no further action"
+        },
+        "issuedAt": {
+          "type": "string",
+          "format": "datetime",
+          "description": "Source label creation time, not a moderation-log sort key"
+        },
+        "contentSnapshot": {
+          "type": "ref",
+          "ref": "#contentSnapshot",
+          "description": "Text of a removed subject, captured at removal; a restore carries the snapshot of the removal it reverses. Omitted when the subject is withheld or deleted by its author. Never present on a label or retract-label entry; listAdminActions carries a labelled post's current text on adminActionView.contentSnapshot instead. Returned by listActions and listAdminActions only, never in a mutation result"
+        },
+        "server": {
+          "type": "ref",
+          "ref": "#serverTarget",
+          "description": "Server targeted by a ban-server or unban-server action"
+        }
+      }
+    },
     "adminActionView": {
       "type": "object",
       "description": "Administrative moderation action projection with private operator context",
@@ -250,8 +386,8 @@
       "properties": {
         "action": {
           "type": "ref",
-          "ref": "#actionView",
-          "description": "Public moderation action projection"
+          "ref": "#adminActionDetails",
+          "description": "Moderation action including its server target when applicable"
         },
         "actorDid": {
           "type": "string",

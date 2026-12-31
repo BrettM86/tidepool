@@ -1,0 +1,59 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.moderation.unbanServer",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Lift this instance's ban on an exact server target. Instance admins can lift a ban even when it applies to them. Other restrictions remain in force.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "social.coves.moderation.defs#serverTarget"
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#output"
+        }
+      },
+      "errors": [
+        {
+          "name": "AuthRequired",
+          "description": "Authentication is required."
+        },
+        {
+          "name": "Forbidden",
+          "description": "The authenticated caller is not an instance admin."
+        },
+        {
+          "name": "InvalidRequest",
+          "description": "The request is incomplete or the server target is invalid."
+        },
+        {
+          "name": "ModerationUnavailable",
+          "description": "The moderation service is temporarily unavailable."
+        }
+      ]
+    },
+    "output": {
+      "type": "object",
+      "description": "Result of the requested change",
+      "required": [
+        "outcome"
+      ],
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "knownValues": [
+            "applied",
+            "unchanged"
+          ],
+          "description": "Applied when the rule changed, unchanged when it already had the requested state."
+        }
+      }
+    }
+  }
+}

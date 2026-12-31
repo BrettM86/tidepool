@@ -1,0 +1,48 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.moderation.listServerBans",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "List this instance's active server bans for instance admins, ordered by hostname.",
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "ref",
+          "ref": "#output"
+        }
+      },
+      "errors": [
+        {
+          "name": "AuthRequired",
+          "description": "Authentication is required."
+        },
+        {
+          "name": "Forbidden",
+          "description": "The authenticated caller is not an instance admin."
+        },
+        {
+          "name": "ModerationUnavailable",
+          "description": "The moderation service is temporarily unavailable."
+        }
+      ]
+    },
+    "output": {
+      "type": "object",
+      "description": "Active server bans",
+      "required": [
+        "bans"
+      ],
+      "properties": {
+        "bans": {
+          "type": "array",
+          "items": {
+            "type": "ref",
+            "ref": "social.coves.moderation.defs#serverTarget"
+          },
+          "description": "Active server targets with normalized hostnames."
+        }
+      }
+    }
+  }
+}

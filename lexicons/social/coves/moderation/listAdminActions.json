@@ -43,7 +43,9 @@
               "retract-label",
               "grant-role",
               "remove-role",
-              "transfer-ownership"
+              "transfer-ownership",
+              "ban-server",
+              "unban-server"
             ],
             "description": "Return actions with this moderation transition"
           },

@@ -1,0 +1,42 @@
+{
+  "lexicon": 1,
+  "id": "social.coves.moderation.previewServerBan",
+  "defs": {
+    "main": {
+      "type": "query",
+      "description": "Preview an instance-wide server ban as an instance admin. Supply exactly one hostname or indexed actor DID. No decision is written.",
+      "parameters": {
+        "type": "params",
+        "description": "Select a hostname directly or resolve it from an account.",
+        "properties": {
+          "hostname": {"type": "string", "description": "Exact host without scheme, port, path or wildcard."},
+          "actor": {"type": "string", "format": "did", "description": "Use the verified origin for a bridged user or the resolved PDS for a native user. A missing bridge origin never selects the shared PDS."}
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {"type": "ref", "ref": "#output"}
+      },
+      "errors": [
+        {"name": "AuthRequired", "description": "Authentication is required."},
+        {"name": "Forbidden", "description": "The authenticated caller is not an instance admin."},
+        {"name": "InvalidRequest", "description": "Supply exactly one valid target."},
+        {"name": "InvalidSubject", "description": "The indexed account has no verified server to preview."},
+        {"name": "ModerationUnavailable", "description": "The preview is temporarily unavailable."}
+      ]
+    },
+    "output": {
+      "type": "object",
+      "description": "Current local impact of the selected rule.",
+      "required": ["hostname", "scope", "knownAccountCount", "pdsAccountCount", "activityPubAccountCount", "sharedBridge"],
+      "properties": {
+        "hostname": {"type": "string", "description": "Normalized exact hostname."},
+        "scope": {"type": "string", "const": "instance", "description": "Only this Coves instance is affected."},
+        "knownAccountCount": {"type": "integer", "minimum": 0, "description": "Distinct indexed users matching either route. The two counts may overlap."},
+        "pdsAccountCount": {"type": "integer", "minimum": 0, "description": "Users whose resolved PDS matches this hostname."},
+        "activityPubAccountCount": {"type": "integer", "minimum": 0, "description": "Users whose trusted ActivityPub origin matches this hostname."},
+        "sharedBridge": {"type": "boolean", "description": "Banning this hostname affects every origin on a known trusted bridge."}
+      }
+    }
+  }
+}
